@@ -241,6 +241,26 @@ mod imp {
         None
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn apply_unicast_if<S: std::os::fd::AsFd>(socket: &S, local_ip: Ipv4Addr) {
+        if local_ip.is_unspecified() || local_ip.is_loopback() {
+            return;
+        }
+        let Ok(interfaces) = if_addrs::get_if_addrs() else {
+            return;
+        };
+        let mut matches = interfaces.iter().filter(|i| i.ip() == local_ip);
+        let Some(iface) = matches.next() else { return };
+        // An IP shared by several NICs cannot identify the intended egress device.
+        if matches.next().is_none()
+            && let Err(err) =
+                socket2::SockRef::from(socket).bind_device(Some(iface.name.as_bytes()))
+        {
+            tracing::debug!("SO_BINDTODEVICE unavailable, using source address only: {err}");
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub fn apply_unicast_if<S>(_socket: &S, _local_ip: Ipv4Addr) {}
 
     pub fn tune_tcp_stream_buffers(_stream: &tokio::net::TcpStream, _size_bytes: i32) {}

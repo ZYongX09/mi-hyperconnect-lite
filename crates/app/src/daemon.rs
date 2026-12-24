@@ -402,10 +402,15 @@ async fn connect_with_p2p(
     device_name: String,
     high_speed_transfer: bool,
 ) -> (DeviceEndpoint, Result<Session, String>) {
-    let wlan = tokio::task::spawn_blocking(mi_core::transport::p2p_win::detect_windows_wlan)
-        .await
-        .ok()
-        .flatten();
+    let wlan = mi_core::transport::p2p_win::detect_wlan().await;
+    #[cfg(target_os = "linux")]
+    tracing::info!(
+        "[p2p] Linux PhysicalSync: managed_wifi={} band_5ghz={} high_speed={high_speed_transfer}",
+        wlan.is_some(),
+        wlan.as_ref().is_some_and(|w| w.capabilities.flags
+            & mi_core::WifiCapabilities::SUPPORT_BAND_5G
+            != 0),
+    );
     if let Some(ref w) = wlan
         && let Some(wired_ip) = mi_core::discovery::prefer_other_interface_in_subnet(
             ep.ip,
@@ -423,9 +428,7 @@ async fn connect_with_p2p(
     }
     let opts = ConnectOptions {
         device_name,
-        wifi_capabilities: wlan
-            .as_ref()
-            .map(|_| mi_core::WifiCapabilities::gc_capable()),
+        wifi_capabilities: wlan.as_ref().map(|w| w.capabilities),
         p2p_device_address: wlan.as_ref().map(|w| w.mac_address.clone()),
         prefer_p2p_upgrade: high_speed_transfer,
         ..Default::default()

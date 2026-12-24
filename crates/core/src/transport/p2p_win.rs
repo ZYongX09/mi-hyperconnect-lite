@@ -1,4 +1,5 @@
-//! Native Windows Wi-Fi Direct GC (SoftAP client) joiner for inbound MiShare transfers.
+//! Wi-Fi Direct GC (SoftAP client) for inbound MiShare transfers.
+//! Linux uses NetworkManager via `p2p_linux.rs`; Windows uses the native WLAN API below.
 //!
 //! HyperOS (CN) phones insist on upgrading `pcmanager:miLyraShareTransfer` to `MEDIUM_P2P` (32):
 //! the phone starts a regular 5 GHz WPA2-PSK SoftAP (`DIRECT-...`) and sends credentials in
@@ -46,7 +47,7 @@ pub fn is_p2p_busy() -> bool {
     P2P_ACTIVE_COUNT.load(Ordering::Acquire) > 0
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 struct P2pBusyGuard;
 
 #[cfg(target_os = "windows")]
@@ -57,7 +58,7 @@ impl P2pBusyGuard {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 impl Drop for P2pBusyGuard {
     fn drop(&mut self) {
         P2P_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
@@ -69,6 +70,15 @@ pub struct WlanAdapterInfo {
     pub interface_name: String,
     pub mac_address: String,
     pub connected_ssid: Option<String>,
+    pub capabilities: crate::WifiCapabilities,
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn detect_wlan() -> Option<WlanAdapterInfo> {
+    tokio::task::spawn_blocking(imp::detect_windows_wlan)
+        .await
+        .ok()
+        .flatten()
 }
 
 #[cfg(target_os = "windows")]
@@ -761,6 +771,7 @@ mod imp {
             interface_name: iface?,
             mac_address: mac?,
             connected_ssid: ssid,
+            capabilities: crate::WifiCapabilities::gc_capable(),
         })
     }
 
@@ -1622,7 +1633,11 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+#[path = "p2p_linux.rs"]
+mod imp;
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 mod imp {
     use super::WlanAdapterInfo;
     use crate::session::Session;
@@ -1642,7 +1657,11 @@ mod imp {
     }
 }
 
-pub use imp::{cleanup_stale_p2p_state, detect_windows_wlan, spawn_inbound_p2p_handler};
+#[cfg(not(target_os = "linux"))]
+pub use imp::detect_windows_wlan;
+#[cfg(target_os = "linux")]
+pub use imp::detect_wlan;
+pub use imp::{cleanup_stale_p2p_state, spawn_inbound_p2p_handler};
 
 /// Helper for tests and diagnostics.
 pub const DEFAULT_P2P_JOIN_TIMEOUT: Duration = Duration::from_secs(14);

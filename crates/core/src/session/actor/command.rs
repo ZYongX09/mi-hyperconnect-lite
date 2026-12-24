@@ -15,6 +15,31 @@ use std::time::{Duration, Instant};
 impl PhysicalActor {
     pub(super) async fn command(&mut self, command: Command) -> Result<()> {
         match command {
+            #[cfg(target_os = "linux")]
+            Command::CheckInboundMiShareUpgrade {
+                full,
+                local,
+                remote,
+                reply,
+            } => {
+                // A broadcast may outlive its channel, particularly while a Wi-Fi scan is pending.
+                let pending = self.closing.is_none()
+                    && self.secondary.is_none()
+                    && self.upgrade.is_none()
+                    && self.connections.get(&full).is_some_and(|c| {
+                        !c.outgoing
+                            && !c.closing
+                            && c.physical == 0
+                            && c.local == local
+                            && c.remote == remote
+                            && c.service == crate::protocol::service::PC_MISHARE_TRANSFER
+                            && c.auth.complete()
+                            && c.phase == 3
+                            && c.upgrade.is_client()
+                            && !c.upgrade.is_expired(Instant::now())
+                    });
+                let _ = reply.send(pending);
+            }
             Command::BeginLinkUpgrade {
                 query,
                 timeout,

@@ -986,7 +986,9 @@ pub fn analyze_log_text(
 ) -> DiagnosticReport {
     let mut stats = LogStats::default();
 
-    let mut ev_36018 = String::new();
+    let mut closes_36018 = (0usize, "");
+    let mut legacy_36018 = (0usize, "");
+    let mut warnings_36018 = (0usize, "");
     let mut tcp_rx_timeouts = 0usize;
     let mut ev_tcp_rx = String::new();
     let mut tcp_tx_timeouts = 0usize;
@@ -1037,12 +1039,19 @@ pub fn analyze_log_text(
         {
             stats.clipboard_sync_count += 1;
         }
+        // One inbound Close also emits a conflict warning and a phase message.
+        // Keep the sources separate for older logs and filtered log levels.
         if line.contains("reason=Some(36018)")
             || line.contains("reason=36018")
             || line.contains("MISHARE_P2P_CONFLICT")
         {
-            stats.code_36018_count += 1;
-            ev_36018 = clip_line(line);
+            if line.contains("inbound Close ") {
+                closes_36018 = (closes_36018.0 + 1, line);
+            } else {
+                legacy_36018 = (legacy_36018.0 + 1, line);
+            }
+        } else if line.contains("MiShare P2P/LAN link conflict (36018)") {
+            warnings_36018 = (warnings_36018.0 + 1, line);
         }
         if line.contains("timed out waiting for phone to connect MiExpress TCP")
             || line.contains("超时 (1000000)")
@@ -1100,17 +1109,26 @@ pub fn analyze_log_text(
 
     let mut issues = extra_issues;
 
-    if stats.code_36018_count > 0 {
+    if let Some((count, line)) = [closes_36018, legacy_36018, warnings_36018]
+        .into_iter()
+        .find(|(count, _)| *count > 0)
+    {
+        stats.code_36018_count = count;
         issues.push(DiagnosticIssue {
             severity: Severity::Error,
             title: "平板/手机 → 电脑接收被中止（错误码 36018）".into(),
-            count: stats.code_36018_count,
-            evidence: ev_36018,
-            cause: "对端在认证完成后 5~36ms 内主动关闭了 pcmanager:miLyraShareTransfer（错误码 36018）。在 HyperOS 上常见于：电脑端未通过 PhysicalSync 声明 WifiCapabilities（v2.2.x 已自动检测本机 Wi-Fi 网卡并支持原生 P2P 接入）、电脑无可用 Wi-Fi 网卡/无线开关被关闭，或原版后台服务冲突。".into(),
+            count,
+            evidence: clip_line(line),
+            cause: "对端在发出传输请求前关闭了互传通道（pcmanager:miLyraShareTransfer），可能与 Wi-Fi 能力声明（WifiCapabilities）或 P2P / LAN 链路协商有关。".into(),
+            #[cfg(target_os = "windows")]
             suggestion: format!(
-                "1) 确认已升级至最新版本（当前 v{}）并开启本机 Wi-Fi 无线开关（无需断开有线网，软件会自动临时接入手机 5GHz SoftAP 并在传完后自动恢复原 Wi-Fi）；2) 确认已卸载/停用原版 micont_service 与 MiPcContinuityService；3) 若仍出现 36018，请点击下方「复制反馈报告」发送给我们。",
+                "1) 确认已升级至最新版本（当前 v{}）并开启本机 Wi-Fi（无需断开有线网），如需尝试接入手机临时 SoftAP，请开启「高速传输（Wi-Fi 直连）」；2) 确认已卸载/停用原版 micont_service 与 MiPcContinuityService，避免服务冲突；3) 若仍出现 36018，请点击下方「复制反馈报告」发送给我们。",
                 env!("CARGO_PKG_VERSION")
             ),
+            #[cfg(target_os = "linux")]
+            suggestion: "请保持局域网（LAN）互通，确认无线网卡已开启并由 NetworkManager 管理。程序通过 NetworkManager D-Bus 检测受管 Wi-Fi，只要可用，即使关闭「高速传输（Wi-Fi 直连）」也会声明 Wi-Fi 能力。仅在开启高速传输且对端不是手机热点网关时，才会尝试接入手机临时 SoftAP。单网卡切换可能短暂断网，建议保留有线连接。".into(),
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+            suggestion: "请确认 Wi-Fi 可用，并保持电脑与对端在同一局域网内互通。".into(),
         });
     }
     if tcp_rx_timeouts > 0 {
@@ -1119,8 +1137,11 @@ pub fn analyze_log_text(
             title: "入站 MiExpress 文件数据通道连接超时".into(),
             count: tcp_rx_timeouts,
             evidence: ev_tcp_rx,
-            cause: "手机/平板无法连回电脑随机开放的 TCP 数据端口，通常是 Windows 防火墙/杀软拦截、对端开启代理/VPN，或路由器开启了 AP 隔离。".into(),
+            cause: "手机/平板无法连回电脑随机开放的 TCP 数据端口，可能是本机防火墙/安全软件拦截、对端开启代理/VPN，或路由器开启了 AP 隔离。".into(),
+            #[cfg(target_os = "windows")]
             suggestion: "在 Windows 防火墙中仅针对 mi-hyperconnect.exe 放行「专用网络 / 本地子网」入站连接；对端关闭代理或启用绕过局域网（192.168.0.0/16）。".into(),
+            #[cfg(not(target_os = "windows"))]
+            suggestion: "检查本机防火墙是否允许来自可信局域网的 TCP 入站连接，确认对端代理或 VPN 已绕过局域网，路由器未开启 AP 隔离。".into(),
         });
     }
     if tcp_tx_timeouts > 0 {
@@ -1161,7 +1182,10 @@ pub fn analyze_log_text(
             count: mdns_empty,
             evidence: ev_mdns_empty,
             cause: "局域网 UDP 5353 组播可能被防火墙/路由器拦截，或虚拟网卡/代理接管了默认网卡。".into(),
+            #[cfg(target_os = "windows")]
             suggestion: "确认电脑网络为「专用网络」，关闭 Clash/Mihomo TUN 或添加局域网绕过，确认对端开启互传与 WLAN。".into(),
+            #[cfg(not(target_os = "windows"))]
+            suggestion: "确认双方在同一局域网，允许 UDP 5353 组播，让代理或 TUN 绕过局域网，并确认对端开启互传与 WLAN。".into(),
         });
     }
     if stats.disconnect_count >= 2 {
@@ -1244,6 +1268,14 @@ fn read_role_log(
         }
     }
     (labeled, size, true)
+}
+
+fn tun_note(interfaces: &str) -> String {
+    #[cfg(target_os = "windows")]
+    let hint = "尝试通过 IP_UNICAST_IF 绑定物理网卡绕过代理";
+    #[cfg(not(target_os = "windows"))]
+    let hint = "请检查系统路由，确认代理或 VPN 已绕过局域网";
+    format!("已检测到代理 / 虚拟 TUN 网卡（{hint}）：{interfaces}")
 }
 
 /// Inspect local log files plus lightweight read-only environment checks.
@@ -1337,10 +1369,7 @@ pub fn run_diagnostics(config: &AppConfig) -> DiagnosticReport {
             })
             .collect();
         if !suspects.is_empty() {
-            env_notes.push(format!(
-                "已检测到代理 / 虚拟 TUN 网卡（已自动启用物理网卡 IP_UNICAST_IF 绕过）：{}",
-                suspects.join(", ")
-            ));
+            env_notes.push(tun_note(&suspects.join(", ")));
         }
     }
 
@@ -1519,10 +1548,14 @@ pub fn demo_report() -> DiagnosticReport {
 2026-12-20T14:14:50Z INFO ui: 已同步来自对端的文本剪贴板。\n";
     analyze_log_text(
         sample,
+        #[cfg(target_os = "windows")]
         r"C:\Users\Demo\AppData\Local\aurum807\mi-hyperconnect-lite\data\logs\daemon.log".into(),
+        #[cfg(not(target_os = "windows"))]
+        "/home/demo/.local/share/mi-hyperconnect-lite/logs/daemon.log".into(),
         18 * 1024,
         vec![
             "可用局域网网卡：以太网 (192.168.1.10)".into(),
+            #[cfg(target_os = "windows")]
             "原版小米互联服务冲突检查：未检测到残留运行".into(),
         ],
         Vec::new(),
@@ -1559,6 +1592,67 @@ mod tests {
                 .iter()
                 .any(|i| i.title.contains("入站 MiExpress"))
         );
+    }
+
+    #[test]
+    fn counts_36018_once_per_inbound_close_not_per_log_line() {
+        let event = "\
+[session] inbound Close full=123 service=pcmanager:miLyraShareTransfer phase=2 reason=Some(36018)
+[session] MiShare P2P/LAN link conflict (36018) on service=pcmanager:miLyraShareTransfer (peer closed before transfer offer)
+[session] session=abc link=lan peer closed pcmanager:miLyraShareTransfer with reason=36018 (MISHARE_P2P_CONFLICT)
+";
+        for count in [1, 2] {
+            let log = event.repeat(count);
+            let report = analyze_log_text(&log, "daemon.log".into(), 512, vec![], vec![]);
+            assert_eq!(report.stats.code_36018_count, count);
+            assert_eq!(report.issues[0].count, count);
+            assert!(report.issues[0].evidence.contains("inbound Close full=123"));
+        }
+    }
+
+    #[test]
+    fn detects_36018_without_inbound_close() {
+        for log in [
+            "reason=Some(36018)",
+            "peer closed with reason=36018",
+            "MISHARE_P2P_CONFLICT",
+            "[session] MiShare P2P/LAN link conflict (36018)",
+        ] {
+            let report = analyze_log_text(log, "daemon.log".into(), 128, vec![], vec![]);
+            assert_eq!(report.stats.code_36018_count, 1, "{log}");
+            assert_eq!(report.issues[0].evidence, log);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_diagnostics_distinguish_wifi_capability_from_softap_access() {
+        let mut report = demo_report();
+        report.env_notes.push(tun_note("tun0"));
+        let md = report.to_feedback_markdown();
+        for expected in [
+            "NetworkManager D-Bus",
+            "即使关闭",
+            "高速传输",
+            "热点网关",
+            "SoftAP",
+            "单网卡",
+            "LAN",
+            "系统路由",
+        ] {
+            assert!(md.contains(expected), "missing {expected} in: {md}");
+        }
+        for stale in [
+            "IP_UNICAST_IF",
+            "原版",
+            "micont_service",
+            "MiPcContinuityService",
+            "5~36ms",
+            "自动临时接入",
+            "自动恢复",
+        ] {
+            assert!(!md.contains(stale), "unexpected {stale} in: {md}");
+        }
     }
 
     #[test]

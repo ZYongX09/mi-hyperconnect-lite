@@ -217,13 +217,20 @@ pub(crate) struct UpgradePhysicalParams {
 }
 
 enum Command {
+    #[cfg(target_os = "linux")]
+    CheckInboundMiShareUpgrade {
+        full: u32,
+        local: u8,
+        remote: u8,
+        reply: oneshot::Sender<bool>,
+    },
     #[allow(dead_code)]
     BeginLinkUpgrade {
         query: Vec<u8>,
         timeout: Duration,
         reply: oneshot::Sender<Result<u32>>,
     },
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
     CancelLinkUpgrade {
         full: u32,
         reply: oneshot::Sender<Result<()>>,
@@ -232,7 +239,7 @@ enum Command {
     CancelActiveLinkUpgrade {
         reply: oneshot::Sender<Result<()>>,
     },
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
     UpgradePhysical {
         params: UpgradePhysicalParams,
         reply: oneshot::Sender<Result<()>>,
