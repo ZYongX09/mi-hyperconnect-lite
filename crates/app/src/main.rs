@@ -57,7 +57,11 @@ struct Cli {
     #[arg(long)]
     update_payload: Option<PathBuf>,
 
-    /// Open directly on step 1..7 with synthetic demo preview data (6 = right-click Send UI, 7 = update window).
+    #[cfg(target_os = "linux")]
+    #[arg(long, hide = true)]
+    confirm_offer: bool,
+
+    /// Preview with demo data (6 = compact Send UI, 7 = update, 8 = Linux receive confirmation).
     #[arg(long)]
     preview_step: Option<u8>,
 }
@@ -65,6 +69,12 @@ struct Cli {
 fn main() -> Result<()> {
     win32_window::enable_dpi_awareness();
     let cli = Cli::parse();
+    #[cfg(target_os = "linux")]
+    if cli.confirm_offer {
+        return ui::receive_confirm::run_dialog();
+    } else if cli.preview_step == Some(8) {
+        return ui::receive_confirm::preview();
+    }
     // Attach parent console ONLY for CLI commands in Windows Release builds (fixes AUDIT 3.3).
     let is_cli = cli.status || !cli.send.is_empty();
     if is_cli {

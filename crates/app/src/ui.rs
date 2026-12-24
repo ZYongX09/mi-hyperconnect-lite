@@ -24,6 +24,9 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
+#[cfg(target_os = "linux")]
+pub(crate) mod receive_confirm;
+
 // Exact v1.4.2 Light-Mode palette
 const WIN_BG: Color32 = Color32::WHITE;
 const OUTER_BORDER: Color32 = Color32::from_rgb(203, 213, 225);

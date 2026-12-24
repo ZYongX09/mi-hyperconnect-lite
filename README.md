@@ -122,7 +122,8 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 | 接入手机临时 SoftAP 接收文件 | `wlanapi.dll` | NetworkManager（D-Bus，需兼容的无线网卡和频段） |
 | `Zone.Identifier`（Mark-of-the-Web）安全标记 | ✅（NTFS） | — |
 | 私有文件权限保护 | DPAPI 加密凭证 + 受保护 DACL（`D:P`） | 目录 `0700` / 文件 `0600` |
-| 原生高 DPI 圆角悬浮窗（`MiSans` + `ab_glyph`） | ✅ | —（日志输出） |
+| 文件接收确认（关闭自动接收时） | Win32 弹窗 | 独立确认窗口（Wayland / X11） |
+| 传输进度与剪贴板悬浮窗（`MiSans` + `ab_glyph`） | ✅ | —（日志输出） |
 | 资源管理器经典右键菜单 / 发送到入口 | ✅ | — |
 | 系统托盘交互 | 双击模式带右键菜单（打开/发送/退出）；右键模式直开设置 | 带菜单（支持显示图标） |
 
@@ -173,7 +174,8 @@ Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-rende
 - `mi-hyperconnect --send-ui [文件或文件夹...]`：打开浅色「发送文件」窗口（支持拖拽、多选合并与多设备选择）
 - `mi-hyperconnect --status`：打印配置、账号与局域网发现设备
 - `mi-hyperconnect --send <文件...>`：直发文件到局域网首个小米设备（无界面 CLI）
-- `mi-hyperconnect --preview-step 1|2|3|4|5|6`：示例数据预览全部 6 个界面（含诊断弹窗、完整/右键紧凑发送窗口）
+- `mi-hyperconnect --preview-step 1|2|3|4|5|6|7`：用示例数据预览登录、设置、启动、诊断、发送、紧凑发送或更新窗口
+- `mi-hyperconnect --preview-step 8`（Linux）：用模拟请求测试收件确认窗口，不接收真实文件。关闭「自动接收来文件」时，即使设置窗口已关闭，后台也会逐批询问。仅点击「接收」才会接收；拒绝、按 Esc、关闭窗口、超过 60 秒或无法显示窗口均不会放行。
 
 ---
 
