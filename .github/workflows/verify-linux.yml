@@ -1,0 +1,39 @@
+name: Verify Linux receive dialog
+on:
+  push:
+    branches: [verify/linux-receive-dialog]
+permissions:
+  contents: read
+concurrency:
+  group: verify-linux-receive-dialog
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -qq && sudo apt-get install -y protobuf-compiler pkg-config libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxdo-dev libssl-dev libwayland-dev libdbus-1-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Unit tests and network simulations
+        run: cargo test --locked --workspace
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings -W clippy::undocumented_unsafe_blocks
+      - name: Release
+        run: cargo build --locked --release
+      - name: Check that headless preview declines
+        run: |
+          env -u WAYLAND_DISPLAY -u DISPLAY timeout 12s target/release/mi-hyperconnect --preview-step 8 | grep -Fx '预览结果：拒绝'
