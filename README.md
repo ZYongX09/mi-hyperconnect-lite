@@ -118,8 +118,8 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 | :--- | :---: | :---: |
 | 局域网 mDNS 发现 / 多设备同时在线 | ✅ | ✅ |
 | 局域网双向互传 / 跨设备剪贴板 | ✅ | ✅ |
-| `IP_UNICAST_IF` 物理网卡直连绕过代理 | ✅ | —（按系统路由） |
-| 5 GHz Wi-Fi Direct SoftAP 接收（`wlanapi.dll`） | ✅ | —（仅 LAN 模式） |
+| 尝试将局域网套接字绑定到网卡 | `IP_UNICAST_IF` | `SO_BINDTODEVICE`（失败时保留源地址绑定） |
+| 接入手机临时 SoftAP 接收文件 | `wlanapi.dll` | NetworkManager（D-Bus，需兼容的无线网卡和频段） |
 | `Zone.Identifier`（Mark-of-the-Web）安全标记 | ✅（NTFS） | — |
 | 私有文件权限保护 | DPAPI 加密凭证 + 受保护 DACL（`D:P`） | 目录 `0700` / 文件 `0600` |
 | 原生高 DPI 圆角悬浮窗（`MiSans` + `ab_glyph`） | ✅ | —（日志输出） |
@@ -190,7 +190,8 @@ Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-rende
 ## 常见问题排查
 
 - **传输失败时如何快速定位？** 双击或右键托盘打开 **「功能与设置」** → 点击底部 **「解析日志」** → 查看自动诊断结果，点击 **「复制反馈报告」** 复核无敏感信息后粘贴至 GitHub Issue 或发送至 `lizijin542@gmail.com`。
-- **平板/手机 → 电脑发文件失败并提示 `36018`**：`v2.2.1+` 已通过 `WifiCapabilities` + 原生 Windows `wlanapi.dll` P2P 接入彻底修复（HyperOS CN 要求电脑具备 P2P GC 能力，手机开启临时 5 GHz SoftAP 后自动接入接收并在传完恢复原 Wi-Fi）。请确保电脑 **Wi-Fi 无线开关保持开启**（无需断开有线网），且已停用/卸载原版 `micont_service` / `MiPcContinuityService`。
+- **平板/手机 → 电脑发文件失败并提示 `36018`**：部分 HyperOS 设备要求电脑在握手时声明 Wi-Fi 客户端能力。保持 Wi-Fi 开启，重新连接设备。Windows 用户还应确认原版 `micont_service` / `MiPcContinuityService` 没有同时运行。
+- **Linux 接收文件**：需要 NetworkManager 管理的 WPA2 无线网卡和系统 D-Bus 访问权限。默认优先局域网；关闭「高速传输」不会移除握手中的 Wi-Fi 能力。仅在开启高速传输且对端不是当前热点网关时，才尝试接入手机可见的临时热点。单无线网卡可能短时断网；如需保持原连接，请关闭高速传输或保留有线网络。临时配置仅驻留内存，断开后由 NetworkManager 回收，程序会尝试恢复原连接。频段不兼容或缺少权限时无法保证手机接受 LAN 回退。
 - **连接超时 / 无法发现设备**：确认电脑与手机/平板同一局域网、无 AP 隔离、电脑网络为「专用网络」；`v2.2.x` 已在 Windows 上通过 `IP_UNICAST_IF` 自动绕过代理/TUN 走物理网卡直连，如路由器或软件防火墙仍拦截组播，可在 Clash/Mihomo 等代理中同时开启 **绕过局域网（`192.168.0.0/16`）**。
 - **Windows SmartScreen 提示「已保护你的电脑」**：个人开源项目暂未购买商业代码签名证书，核对 `SHA256SUMS.txt` 后右键解除锁定或点击「更多信息 → 仍要运行」即可。
 - **诊断日志位置**：`%LOCALAPPDATA%\aurum807\mi-hyperconnect-lite\data\logs\` 下按进程角色分别写入 `daemon.log`、`ui.log` 与 `cli.log`（单个文件超过 5 MB 自动轮转至 `.log.1`，避免多进程竞争同一句柄）。

@@ -1,0 +1,522 @@
+//! Linux MiShare GC: a phone GO is a temporary WPA2 infrastructure network.
+//! NetworkManager owns the volatile profile for the lifetime of a dedicated bus connection.
+use super::{DEFAULT_P2P_JOIN_TIMEOUT, P2P_ACTIVE_COUNT, P2pBusyGuard, WlanAdapterInfo};
+use crate::{
+    Result, WifiCapabilities,
+    protocol::messages::upgrade::{self, UpgradeOffer, WifiInfo},
+    session::{LinkKind, Session, SessionEvent, UpgradePhysicalParams},
+    transport::{lan::PhysicalIo, link::MEDIUM_P2P, net_bypass},
+};
+use anyhow::{Context, bail, ensure};
+use std::{collections::HashMap, net::Ipv4Addr, sync::atomic::Ordering, time::Duration};
+use tokio::{
+    sync::broadcast,
+    time::{sleep, timeout},
+};
+use zbus::{
+    Connection, Proxy,
+    proxy::{Builder, CacheProperties},
+    zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value},
+};
+
+const NM: &str = "org.freedesktop.NetworkManager";
+const MANAGER: &str = "/org/freedesktop/NetworkManager";
+const DEVICE: &str = "org.freedesktop.NetworkManager.Device";
+const WIRELESS: &str = "org.freedesktop.NetworkManager.Device.Wireless";
+const ACTIVE: &str = "org.freedesktop.NetworkManager.Connection.Active";
+const AP: &str = "org.freedesktop.NetworkManager.AccessPoint";
+const DISCONNECTED: u32 = 30;
+const ACTIVATED: u32 = 100;
+const INFRASTRUCTURE: u32 = 2;
+const CAP_RSN: u32 = 0x20;
+const CAP_5GHZ: u32 = 0x400;
+const RSN_PSK: u32 = 0x100;
+const POLL: Duration = Duration::from_millis(200);
+
+type Properties<'a> = HashMap<&'static str, Value<'a>>;
+type Settings<'a> = HashMap<&'static str, Properties<'a>>;
+
+async fn proxy<'a>(
+    bus: &Connection,
+    path: &'a str,
+    interface: &'static str,
+) -> zbus::Result<Proxy<'a>> {
+    Builder::new(bus)
+        .destination(NM)?
+        .path(path)?
+        .interface(interface)?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+}
+
+async fn system_bus() -> zbus::Result<Connection> {
+    zbus::connection::Builder::system()?
+        .method_timeout(Duration::from_secs(2))
+        .build()
+        .await
+}
+
+fn capabilities(flags: u32, active_frequency: u32) -> Option<WifiCapabilities> {
+    if flags & CAP_RSN == 0 {
+        return None;
+    }
+    // Some drivers omit frequency flags. Do not infer 5 GHz merely from WPA2 support.
+    let mut flags_out = WifiCapabilities::SUPPORT_P2P | WifiCapabilities::SUPPORT_GC;
+    if flags & CAP_5GHZ != 0 || (4900..5925).contains(&active_frequency) {
+        flags_out |= WifiCapabilities::SUPPORT_BAND_5G;
+    }
+    Some(WifiCapabilities { flags: flags_out })
+}
+
+fn valid_mac(mac: &str) -> bool {
+    let Ok(bytes) = hex::decode(mac.replace(':', "")) else {
+        return false;
+    };
+    mac.len() == 17
+        && mac.split(':').all(|part| part.len() == 2)
+        && bytes.len() == 6
+        && bytes[0] & 1 == 0
+        && bytes != [0; 6]
+}
+
+async fn adapter(bus: &Connection, path: &str) -> Result<(WlanAdapterInfo, bool)> {
+    let dev = proxy(bus, path, DEVICE).await?;
+    ensure!(
+        dev.get_property::<u32>("DeviceType").await? == 2
+            && dev.get_property::<bool>("Managed").await?,
+        "not a managed Wi-Fi adapter"
+    );
+    let state = dev.get_property::<u32>("State").await?;
+    ensure!(matches!(state, DISCONNECTED | ACTIVATED), "Wi-Fi not ready");
+    let wifi = proxy(bus, path, WIRELESS).await?;
+    let connected = state == ACTIVATED;
+    ensure!(
+        !connected || wifi.get_property::<u32>("Mode").await? == INFRASTRUCTURE,
+        "Wi-Fi is not in station mode"
+    );
+    let mac: String = wifi.get_property("HwAddress").await?;
+    ensure!(valid_mac(&mac), "invalid Wi-Fi address");
+    let flags = wifi.get_property("WirelessCapabilities").await?;
+    let mut frequency = 0;
+    if connected
+        && let Ok(ap) = wifi
+            .get_property::<OwnedObjectPath>("ActiveAccessPoint")
+            .await
+        && ap.as_str() != "/"
+    {
+        frequency = proxy(bus, ap.as_str(), AP)
+            .await?
+            .get_property("Frequency")
+            .await
+            .unwrap_or(0);
+    }
+    Ok((
+        WlanAdapterInfo {
+            interface_name: dev.get_property("Interface").await?,
+            mac_address: mac.to_ascii_lowercase(),
+            connected_ssid: None,
+            capabilities: capabilities(flags, frequency).context("Wi-Fi lacks WPA2")?,
+        },
+        connected,
+    ))
+}
+
+async fn find_adapter() -> Result<Option<WlanAdapterInfo>> {
+    let bus = system_bus().await?;
+    let nm = proxy(&bus, MANAGER, NM).await?;
+    if !nm.get_property::<bool>("WirelessEnabled").await? {
+        return Ok(None);
+    }
+    let permissions: HashMap<String, String> = nm.call("GetPermissions", &()).await?;
+    if [
+        "org.freedesktop.NetworkManager.network-control",
+        "org.freedesktop.NetworkManager.settings.modify.system",
+    ]
+    .iter()
+    .any(|key| permissions.get(*key).is_none_or(|p| p != "yes"))
+    {
+        tracing::debug!(
+            "[p2p] NetworkManager cannot activate a temporary Wi-Fi connection without prompting"
+        );
+        return Ok(None);
+    }
+    let devices: Vec<OwnedObjectPath> = nm.call("GetDevices", &()).await?;
+    let mut fallback = None;
+    for path in devices {
+        if let Ok((info, connected)) = adapter(&bus, path.as_str()).await {
+            if connected {
+                return Ok(Some(info));
+            }
+            fallback = Some(info);
+        }
+    }
+    Ok(fallback)
+}
+
+pub async fn detect_wlan() -> Option<WlanAdapterInfo> {
+    timeout(Duration::from_secs(2), find_adapter())
+        .await
+        .ok()?
+        .ok()
+        .flatten()
+}
+
+// Volatile connections bound to the bus client disappear on exit. Never delete profiles by name.
+pub fn cleanup_stale_p2p_state() {}
+
+fn validate_offer(wifi: &WifiInfo) -> Result<()> {
+    ensure!(
+        wifi.ssid.starts_with("DIRECT-")
+            && wifi.ssid.len() <= 32
+            && !wifi.ssid.chars().any(char::is_control),
+        "invalid phone GO SSID"
+    );
+    ensure!(
+        (8..=63).contains(&wifi.password.len()) && !wifi.password.chars().any(char::is_control),
+        "invalid WPA2 passphrase"
+    );
+    ensure!(
+        wifi.kcp_ip.is_private() && wifi.kcp_port != 0,
+        "invalid phone GO endpoint"
+    );
+    Ok(())
+}
+
+fn profile<'a>(iface: &'a str, wifi: &'a WifiInfo) -> Settings<'a> {
+    HashMap::from([
+        (
+            "connection",
+            HashMap::from([
+                ("id", Value::from("MiHyperConnect temporary Wi-Fi")),
+                ("type", Value::from("802-11-wireless")),
+                ("interface-name", Value::from(iface)),
+                ("autoconnect", Value::from(false)),
+            ]),
+        ),
+        (
+            "802-11-wireless",
+            HashMap::from([
+                ("ssid", Value::from(wifi.ssid.as_bytes())),
+                ("mode", Value::from("infrastructure")),
+                ("cloned-mac-address", Value::from("preserve")),
+            ]),
+        ),
+        (
+            "802-11-wireless-security",
+            HashMap::from([
+                ("key-mgmt", Value::from("wpa-psk")),
+                ("psk", Value::from(wifi.password.as_str())),
+            ]),
+        ),
+        (
+            "ipv4",
+            HashMap::from([
+                ("method", Value::from("auto")),
+                ("never-default", Value::from(true)),
+                ("ignore-auto-dns", Value::from(true)),
+                ("ignore-auto-routes", Value::from(true)),
+                ("may-fail", Value::from(false)),
+            ]),
+        ),
+        ("ipv6", HashMap::from([("method", Value::from("disabled"))])),
+    ])
+}
+
+fn activation_options() -> Properties<'static> {
+    HashMap::from([
+        ("persist", Value::from("volatile")),
+        ("bind-activation", Value::from("dbus-client")),
+    ])
+}
+
+async fn find_go(bus: &Connection, path: &str, ssid: &[u8]) -> Result<OwnedObjectPath> {
+    let wireless = proxy(bus, path, WIRELESS).await?;
+    let scan = HashMap::from([("ssids", Value::from(vec![ssid.to_vec()]))]);
+    // A scan can already be running. Wait for a visible WPA2 AP before disturbing the current LAN.
+    let _: zbus::Result<()> = wireless.call("RequestScan", &(scan,)).await;
+    loop {
+        let aps: Vec<OwnedObjectPath> = wireless.call("GetAllAccessPoints", &()).await?;
+        for path in aps {
+            let ap = proxy(bus, path.as_str(), AP).await?;
+            if ap
+                .get_property::<Vec<u8>>("Ssid")
+                .await
+                .is_ok_and(|s| s == ssid)
+                && ap
+                    .get_property::<u32>("RsnFlags")
+                    .await
+                    .is_ok_and(|f| f & RSN_PSK != 0)
+            {
+                return Ok(path);
+            }
+        }
+        sleep(Duration::from_millis(400)).await;
+    }
+}
+
+fn on_link(ip: Ipv4Addr, mask: Ipv4Addr, peer: Ipv4Addr) -> bool {
+    let host = u32::from(peer) & !u32::from(mask);
+    ip != peer
+        && crate::discovery::same_ipv4_subnet(ip, mask, peer)
+        && host != 0
+        && host != !u32::from(mask)
+}
+
+struct Lease {
+    bus: Connection,
+    device: OwnedObjectPath,
+    previous: Option<OwnedObjectPath>,
+    active: OwnedObjectPath,
+}
+
+impl Lease {
+    async fn wait_for_ip(&self, iface: &str, peer: Ipv4Addr) -> Result<Ipv4Addr> {
+        let active = proxy(&self.bus, self.active.as_str(), ACTIVE).await?;
+        loop {
+            match active.get_property::<u32>("State").await? {
+                0 | 1 => (),
+                2 => {
+                    for addr in if_addrs::get_if_addrs()? {
+                        if addr.name == iface
+                            && let if_addrs::IfAddr::V4(v4) = addr.addr
+                            && on_link(v4.ip, v4.netmask, peer)
+                        {
+                            return Ok(v4.ip);
+                        }
+                    }
+                }
+                _ => bail!("phone GO activation failed"),
+            }
+            sleep(POLL).await;
+        }
+    }
+
+    async fn restore(&self) -> Result<()> {
+        let dev = proxy(&self.bus, self.device.as_str(), DEVICE).await?;
+        let current = dev
+            .get_property::<OwnedObjectPath>("ActiveConnection")
+            .await?;
+        if current != self.active && current.as_str() != "/" {
+            // The user (or NetworkManager) already selected a different connection.
+            return Ok(());
+        }
+        let nm = proxy(&self.bus, MANAGER, NM).await?;
+        if let Some(previous) = &self.previous {
+            let _: OwnedObjectPath = nm
+                .call(
+                    "ActivateConnection",
+                    &(previous, &self.device, ObjectPath::from_static_str("/")?),
+                )
+                .await?;
+        } else if current == self.active {
+            let _: () = nm.call("DeactivateConnection", &(&self.active,)).await?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Channel {
+    full: u32,
+    local: u8,
+    remote: u8,
+}
+
+impl Channel {
+    async fn pending(self, session: &Session) -> bool {
+        session
+            .pending_mishare_upgrade(self.full, self.local, self.remote)
+            .await
+    }
+}
+
+async fn activate(
+    session: &Session,
+    channel: Channel,
+    iface: &str,
+    mac: &str,
+    wifi: &WifiInfo,
+) -> Result<Lease> {
+    let bus = system_bus().await?;
+    let nm = proxy(&bus, MANAGER, NM).await?;
+    let device: OwnedObjectPath = nm.call("GetDeviceByIpIface", &(iface,)).await?;
+    let ap = timeout(
+        Duration::from_secs(6),
+        find_go(&bus, device.as_str(), wifi.ssid.as_bytes()),
+    )
+    .await
+    .context("phone GO not visible")??;
+    let (adapter, connected) = adapter(&bus, device.as_str()).await?;
+    ensure!(adapter.mac_address == mac, "Wi-Fi adapter changed");
+    let dev = proxy(&bus, device.as_str(), DEVICE).await?;
+    let current: OwnedObjectPath = dev.get_property("ActiveConnection").await?;
+    let previous = if connected {
+        Some(
+            proxy(&bus, current.as_str(), ACTIVE)
+                .await?
+                .get_property("Connection")
+                .await?,
+        )
+    } else {
+        ensure!(
+            current.as_str() == "/",
+            "another connection is being activated"
+        );
+        None
+    };
+    ensure!(
+        channel.pending(session).await
+            && session.prefer_p2p_upgrade()
+            && session.link_kind() == Some(LinkKind::Lan)
+            && !crate::discovery::is_peer_default_gateway(session.local_ip(), session.peer_ip()),
+        "upgrade no longer requested"
+    );
+    let (_, active, _): (
+        OwnedObjectPath,
+        OwnedObjectPath,
+        HashMap<String, OwnedValue>,
+    ) = nm
+        .call(
+            "AddAndActivateConnection2",
+            &(profile(iface, wifi), &device, ap, activation_options()),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("NetworkManager rejected the temporary Wi-Fi connection"))?;
+    Ok(Lease {
+        bus,
+        device,
+        previous,
+        active,
+    })
+}
+
+async fn attach(
+    session: &Session,
+    channel: Channel,
+    offer: &UpgradeOffer,
+    mac: &str,
+    local: Ipv4Addr,
+) -> Result<()> {
+    ensure!(
+        channel.pending(session).await && session.prefer_p2p_upgrade(),
+        "transfer cancelled"
+    );
+    let socket = net_bypass::bind_udp_to_local(local).await?;
+    let tunnel_port = Some(socket.local_addr()?.port());
+    let peer = offer.wifi.kcp_ip;
+    session
+        .upgrade_physical(UpgradePhysicalParams {
+            io: PhysicalIo {
+                socket: socket.into(),
+                peer: (peer, offer.wifi.kcp_port).into(),
+                incoming: None,
+            },
+            medium: MEDIUM_P2P,
+            full: channel.full,
+            introduction: upgrade::introduction(
+                session.account().short_id().as_bytes(),
+                &offer.server_id,
+                mac,
+                offer.medium,
+            ),
+            tunnel_port,
+            local,
+            peer,
+            timeout: Duration::from_secs(5),
+        })
+        .await
+}
+
+async fn handle_offer(
+    session: &Session,
+    channel: Channel,
+    iface: &str,
+    mac: &str,
+    offer: UpgradeOffer,
+) -> Result<()> {
+    validate_offer(&offer.wifi)?;
+    ensure!(
+        session.prefer_p2p_upgrade() && session.link_kind() == Some(LinkKind::Lan),
+        "LAN preferred"
+    );
+    let _busy = P2P_ACTIVE_COUNT
+        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        .map(|_| P2pBusyGuard)
+        .map_err(|_| anyhow::anyhow!("another direct transfer is active"))?;
+    let deadline = tokio::time::Instant::now() + DEFAULT_P2P_JOIN_TIMEOUT;
+    let lease = tokio::time::timeout_at(
+        deadline,
+        activate(session, channel, iface, mac, &offer.wifi),
+    )
+    .await??;
+    let result: Result<()> = async {
+        let ip = tokio::time::timeout_at(deadline, lease.wait_for_ip(iface, offer.wifi.kcp_ip))
+            .await??;
+        attach(session, channel, &offer, mac, ip).await?;
+        tracing::info!("[p2p] Linux secondary link active");
+        while !session.is_closed() && session.link_kind() == Some(LinkKind::Direct) {
+            sleep(POLL).await;
+        }
+        Ok(())
+    }
+    .await;
+    if lease.restore().await.is_err() {
+        tracing::warn!("[p2p] could not restore previous Wi-Fi; check NetworkManager");
+    }
+    result
+}
+
+#[cfg(test)]
+#[path = "p2p_linux_tests.rs"]
+mod tests;
+
+pub fn spawn_inbound_p2p_handler(
+    session: Session,
+    iface: String,
+    mac: String,
+) -> tokio::task::JoinHandle<()> {
+    let mut events = session.events();
+    tokio::spawn(async move {
+        loop {
+            match events.recv().await {
+                Ok(SessionEvent::LinkUpgrade {
+                    full,
+                    local,
+                    remote,
+                    outgoing: false,
+                    frame,
+                }) => {
+                    let channel = Channel {
+                        full,
+                        local,
+                        remote,
+                    };
+                    if !channel.pending(&session).await {
+                        continue;
+                    }
+                    let result = match UpgradeOffer::decode(&frame) {
+                        Ok(Some(offer)) if offer.medium.is_p2p() => {
+                            handle_offer(&session, channel, &iface, &mac, offer).await
+                        }
+                        Ok(_) => continue,
+                        Err(_) => Err(anyhow::anyhow!("invalid upgrade offer")),
+                    };
+                    if let Err(err) = result {
+                        tracing::warn!(
+                            "[p2p] Linux Wi-Fi upgrade failed: {err}; attempting LAN fallback"
+                        );
+                        if channel.pending(&session).await {
+                            let _ = session.cancel_link_upgrade(full).await;
+                        }
+                    }
+                }
+                Ok(SessionEvent::Disconnected(_)) | Err(broadcast::error::RecvError::Closed) => {
+                    break;
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) if session.is_closed() => break,
+                _ => (),
+            }
+        }
+    })
+}

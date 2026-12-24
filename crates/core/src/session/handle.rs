@@ -486,7 +486,22 @@ impl Session {
             .await?;
         wait.await?
     }
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn pending_mishare_upgrade(&self, full: u32, local: u8, remote: u8) -> bool {
+        let (reply, wait) = oneshot::channel();
+        self.inner
+            .commands
+            .send(Command::CheckInboundMiShareUpgrade {
+                full,
+                local,
+                remote,
+                reply,
+            })
+            .await
+            .is_ok()
+            && wait.await.unwrap_or(false)
+    }
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
     pub(crate) async fn cancel_link_upgrade(&self, full: u32) -> Result<()> {
         let (reply, wait) = oneshot::channel();
         self.inner
@@ -504,7 +519,7 @@ impl Session {
             .await?;
         wait.await?
     }
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
     pub(crate) async fn upgrade_physical(
         &self,
         params: crate::session::UpgradePhysicalParams,

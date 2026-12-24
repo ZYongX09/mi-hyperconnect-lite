@@ -2323,6 +2323,7 @@ dependencies = [
  "sha1",
  "sha2",
  "signature",
+ "socket2 0.6.7",
  "spki",
  "subtle",
  "tokio",
@@ -2330,6 +2331,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "x509-cert",
+ "zbus",
  "zeroize",
 ]
 

@@ -67,6 +67,10 @@ fn decide_inbound_p2p(
     prefer_p2p_upgrade: bool,
     peer_is_hotspot_gateway: bool,
 ) -> InboundP2pDecision {
+    #[cfg(target_os = "linux")]
+    if service != crate::protocol::service::PC_MISHARE_TRANSFER {
+        return InboundP2pDecision::None;
+    }
     let requested = can_upgrade
         && (request_medium == Some(crate::session::MEDIUM_P2P)
             || (service == crate::protocol::service::PC_MISHARE_TRANSFER
@@ -728,6 +732,22 @@ mod tests {
         );
         assert!(
             super::super::UPGRADE_LAN_FALLBACK_DEADLINE <= super::super::UPGRADE_CLIENT_DEADLINE
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unrelated_services_cannot_switch_linux_wifi() {
+        assert_eq!(
+            decide_inbound_p2p(
+                true,
+                LinkKind::Lan,
+                service::CLIPBOARD_LOCAL,
+                Some(MEDIUM_P2P),
+                true,
+                false
+            ),
+            InboundP2pDecision::None
         );
     }
 
