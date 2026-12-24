@@ -199,7 +199,8 @@ fn profile<'a>(iface: &'a str, wifi: &'a WifiInfo) -> Settings<'a> {
             HashMap::from([
                 ("ssid", Value::from(wifi.ssid.as_bytes())),
                 ("mode", Value::from("infrastructure")),
-                ("cloned-mac-address", Value::from("preserve")),
+                // The legacy D-Bus property `cloned-mac-address` accepts only a byte array.
+                ("assigned-mac-address", Value::from("preserve")),
             ]),
         ),
         (
@@ -303,12 +304,22 @@ impl Lease {
         }
         let nm = proxy(&self.bus, MANAGER, NM).await?;
         if let Some(previous) = &self.previous {
-            let _: OwnedObjectPath = nm
+            let restored: OwnedObjectPath = nm
                 .call(
                     "ActivateConnection",
                     &(previous, &self.device, ObjectPath::from_static_str("/")?),
                 )
                 .await?;
+            // ActivateConnection returns before DHCP. Keep discovery from tearing down
+            // the LAN carrier until the previous profile is usable again.
+            let active = proxy(&self.bus, restored.as_str(), ACTIVE).await?;
+            loop {
+                match active.get_property::<u32>("State").await? {
+                    0 | 1 => sleep(POLL).await,
+                    2 => break,
+                    _ => bail!("previous Wi-Fi activation failed"),
+                }
+            }
         } else if current == self.active {
             let _: () = nm.call("DeactivateConnection", &(&self.active,)).await?;
         }
@@ -341,6 +352,8 @@ async fn activate(
     let bus = system_bus().await?;
     let nm = proxy(&bus, MANAGER, NM).await?;
     let device: OwnedObjectPath = nm.call("GetDeviceByIpIface", &(iface,)).await?;
+    let dev = proxy(&bus, device.as_str(), DEVICE).await?;
+    let current: OwnedObjectPath = dev.get_property("ActiveConnection").await?;
     let ap = timeout(
         Duration::from_secs(6),
         find_go(&bus, device.as_str(), wifi.ssid.as_bytes()),
@@ -348,9 +361,14 @@ async fn activate(
     .await
     .context("phone GO not visible")??;
     let (adapter, connected) = adapter(&bus, device.as_str()).await?;
-    ensure!(adapter.mac_address == mac, "Wi-Fi adapter changed");
-    let dev = proxy(&bus, device.as_str(), DEVICE).await?;
-    let current: OwnedObjectPath = dev.get_property("ActiveConnection").await?;
+    ensure!(
+        adapter.mac_address == mac
+            && dev
+                .get_property::<OwnedObjectPath>("ActiveConnection")
+                .await?
+                == current,
+        "Wi-Fi connection changed during scan"
+    );
     let previous = if connected {
         Some(
             proxy(&bus, current.as_str(), ACTIVE)
@@ -461,7 +479,10 @@ async fn handle_offer(
         Ok(())
     }
     .await;
-    if lease.restore().await.is_err() {
+    if !matches!(
+        timeout(Duration::from_secs(12), lease.restore()).await,
+        Ok(Ok(()))
+    ) {
         tracing::warn!("[p2p] could not restore previous Wi-Fi; check NetworkManager");
     }
     result

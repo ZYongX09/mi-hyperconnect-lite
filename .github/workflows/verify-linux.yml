@@ -34,12 +34,14 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings -W clippy::undocumented_unsafe_blocks
       - name: Release
         run: cargo build --locked --release
-      - name: Package verified binary
+      - name: Package verified binary and locally runnable tests
         run: |
           mkdir -p dist
           cp target/release/mi-hyperconnect LICENSE THIRD_PARTY_NOTICES.md dist/
+          cargo test --workspace --locked --no-run --message-format=json | python3 -c 'import sys,json,shutil; [shutil.copy(x["executable"],"dist/"+x["target"]["name"]+"-tests") for l in sys.stdin if (x:=json.loads(l)).get("executable") and x["profile"]["test"]]'
+          test -f dist/mi_core-tests
           git rev-parse HEAD > dist/build-commit.txt
-          cd dist && sha256sum mi-hyperconnect > SHA256SUMS.txt
+          cd dist && sha256sum mi-hyperconnect *-tests > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: linux-x86_64

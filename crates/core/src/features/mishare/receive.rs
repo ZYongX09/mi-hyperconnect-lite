@@ -931,6 +931,54 @@ async fn read_lane(
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_miexpress_loopback_receives_out_of_order_chunks_and_eof() -> Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let socket = crate::transport::net_bypass::bind_tcp_to_local(Ipv4Addr::LOCALHOST)?;
+        let mut sender = socket.connect(listener.local_addr()?).await?;
+        let (stream, _) = listener.accept().await?;
+        let key = rand::random::<[u8; 16]>();
+        let (tx, mut rx) = mpsc::channel(3);
+        let (_active, active_rx) = tokio::sync::watch::channel(true);
+        let reader = tokio::spawn(async move { read_lane(stream, &key, &tx, active_rx).await });
+        let dir = std::env::temp_dir().join(format!("mishare-loopback-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).await?;
+        let temporary = dir.join("test.partial");
+        let payload: Vec<_> = (0..131_073).map(|i| (i % 251) as u8).collect();
+        let mut receiver = FileReceiver {
+            file: OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .await?,
+            id: 7,
+            size: payload.len() as u64,
+            written: 0,
+            cursor: 0,
+            eof: false,
+            ranges: BTreeMap::new(),
+        };
+        let (first, last) = payload.split_at(65_536);
+        for (offset, data) in [(first.len(), last), (payload.len(), &[][..]), (0, first)] {
+            let packet = express::tcp_packet(&key, 7, offset as i64, data)?;
+            sender.write_all(&packet).await?;
+        }
+        sender.shutdown().await?;
+        timeout(Duration::from_secs(5), reader).await???;
+        while let Some(chunk) = rx.recv().await {
+            receiver.write_chunk(chunk?).await?;
+        }
+        assert!(receiver.complete());
+        receiver.file.flush().await?;
+        drop(receiver);
+        let output = finalize_received_file(&dir, &temporary, "互传测试.bin").await?;
+        assert_eq!(fs::read(&output).await?, payload);
+        fs::remove_file(output).await?;
+        fs::remove_dir(dir).await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn finalize_received_file_deduplicates_without_overwriting() {
         let dir = std::env::temp_dir().join(format!("hyperclix-flat-{}", Uuid::new_v4()));

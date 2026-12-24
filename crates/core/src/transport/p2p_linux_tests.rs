@@ -52,6 +52,11 @@ fn ephemeral_profile_uses_networkmanager_wire_types_and_no_default_route() {
         "ay"
     );
     assert_eq!(settings["connection"]["autoconnect"], Value::from(false));
+    assert_eq!(
+        settings["802-11-wireless"]["assigned-mac-address"],
+        Value::from("preserve")
+    );
+    assert!(!settings["802-11-wireless"].contains_key("cloned-mac-address"));
     for name in ["never-default", "ignore-auto-dns", "ignore-auto-routes"] {
         assert_eq!(settings["ipv4"][name], Value::from(true));
     }
@@ -116,6 +121,35 @@ fn invalid_offers_are_rejected_before_wifi_activation() {
     ] {
         assert!(!valid_mac(mac));
     }
+}
+
+#[tokio::test]
+#[ignore = "requires a local NetworkManager-managed, connected Wi-Fi adapter"]
+async fn probe_linux_wifi_and_bound_sockets_without_switching_networks() -> Result<()> {
+    let info = detect_wlan().await.context("no eligible Wi-Fi interface")?;
+    let local = if_addrs::get_if_addrs()?
+        .into_iter()
+        .find_map(|i| match i.addr {
+            if_addrs::IfAddr::V4(v4) if i.name == info.interface_name => Some(v4.ip),
+            _ => None,
+        })
+        .context("no Wi-Fi IPv4 address")?;
+    let udp = net_bypass::bind_udp_to_local(local).await?;
+    let tcp = net_bypass::bind_tcp_to_local(local)?;
+    assert!(info.capabilities.supports_gc());
+    assert_eq!(
+        udp.device()?.as_deref(),
+        Some(info.interface_name.as_bytes())
+    );
+    assert_eq!(
+        tcp.device()?.as_deref(),
+        Some(info.interface_name.as_bytes())
+    );
+    println!(
+        "Wi-Fi GC enabled, flags={:#010x}; UDP and TCP pinned",
+        info.capabilities.flags
+    );
+    Ok(())
 }
 
 #[test]
