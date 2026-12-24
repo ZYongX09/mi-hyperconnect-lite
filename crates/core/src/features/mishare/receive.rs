@@ -334,6 +334,7 @@ impl MiShare {
         );
         let result = receive_express_task(
             &mut control,
+            &channel,
             &mut lanes,
             &destination,
             flat,
@@ -503,6 +504,7 @@ async fn finalize_received_file(
 #[allow(clippy::too_many_arguments)]
 async fn receive_express_task(
     control: &mut Control,
+    channel: &Channel,
     lanes: &mut ReceiveLanes,
     destination: &Path,
     flat: bool,
@@ -524,18 +526,17 @@ async fn receive_express_task(
     );
     context.emit(TransferEvent::Offer(offer_files.to_vec()));
     if let ReceivePolicy::Confirm(confirm_fn) = policy {
+        // Subscribe separately so a pending prompt cannot consume the next control frame.
+        let mut events = channel.subscribe();
+        ensure!(!channel.is_closed(), "incoming transfer channel closed");
         let rx = confirm_fn(offer_files);
         let accepted = tokio::select! {
-            res = tokio::time::timeout(Duration::from_secs(60), rx) => {
-                matches!(res, Ok(Ok(true)))
-            }
+            biased;
             _ = context.cancelled() => false,
+            _ = wait_channel_closed(&mut events) => bail!("incoming transfer channel closed during confirmation"),
+            res = timeout(Duration::from_secs(60), rx) => matches!(res, Ok(Ok(true))),
         };
-        if !accepted {
-            let cancel = mishare::cancel_request(request_id);
-            let _ = timeout(Duration::from_secs(1), control.send_bytes(&cancel)).await;
-            bail!("incoming transfer declined by user or timed out");
-        }
+        ensure!(accepted, "incoming transfer declined by user or timed out");
     }
     fs::create_dir_all(destination).await?;
     let largest_file = offer_files.iter().map(|f| f.size).max().unwrap_or(0);
@@ -930,6 +931,18 @@ async fn read_lane(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn confirm_watcher_ignores_data_and_observes_peer_close() {
+        let (events, mut watcher) = broadcast::channel(4);
+        let mut control = events.subscribe();
+        events.send(ChannelEvent::Data(vec![42])).unwrap();
+        events
+            .send(ChannelEvent::Closed("peer closed".into()))
+            .unwrap();
+        assert_eq!(wait_channel_closed(&mut watcher).await, "peer closed");
+        assert!(matches!(control.recv().await, Ok(ChannelEvent::Data(bytes)) if bytes == [42]));
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

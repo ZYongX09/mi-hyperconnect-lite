@@ -9,12 +9,16 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone)]
 pub struct OfferResponder {
     tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<bool>>>>,
+    #[cfg(target_os = "linux")]
+    deadline: std::time::Instant,
 }
 
 impl OfferResponder {
     pub fn new(tx: tokio::sync::oneshot::Sender<bool>) -> Self {
         Self {
             tx: Arc::new(Mutex::new(Some(tx))),
+            #[cfg(target_os = "linux")]
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
         }
     }
 
@@ -58,6 +62,8 @@ pub enum PopupUpdate {
     ConfirmOffer {
         peer_label: String,
         files_summary: String,
+        #[cfg(target_os = "linux")]
+        file_count: usize,
         total_bytes: u64,
         reply: OfferResponder,
     },
@@ -2489,6 +2495,12 @@ pub struct PopupSender(std::sync::mpsc::SyncSender<PopupUpdate>);
 #[cfg(not(target_os = "windows"))]
 impl PopupSender {
     pub fn send(&self, msg: PopupUpdate) -> Result<(), std::sync::mpsc::SendError<PopupUpdate>> {
+        // Logging-only updates must not fill the confirmation queue while a dialog is open.
+        #[cfg(target_os = "linux")]
+        if !matches!(msg, PopupUpdate::ConfirmOffer { .. }) {
+            tracing::debug!("non-interactive popup update");
+            return Ok(());
+        }
         match self.0.try_send(msg) {
             Ok(()) => Ok(()),
             Err(std::sync::mpsc::TrySendError::Full(m)) => {
@@ -2506,10 +2518,17 @@ impl PopupSender {
 pub fn spawn_popup_thread() -> PopupSender {
     let (tx, rx) = std::sync::mpsc::sync_channel::<PopupUpdate>(MAX_POPUP_CHANNEL);
     let _ = std::thread::Builder::new()
-        .name("mi-popup-stub".into())
+        .name("mi-popup".into())
         .spawn(move || {
             while let Ok(ev) = rx.recv() {
                 match ev {
+                    #[cfg(target_os = "linux")]
+                    PopupUpdate::ConfirmOffer {
+                        peer_label, files_summary, file_count, total_bytes, reply,
+                    } => {
+                        crate::ui::receive_confirm::prompt(peer_label, files_summary, file_count, total_bytes, reply.deadline, &reply);
+                    }
+                    #[cfg(not(target_os = "linux"))]
                     PopupUpdate::ConfirmOffer {
                         peer_label, reply, ..
                     } => {
@@ -2550,6 +2569,9 @@ pub fn make_confirm_offer_fn(popup: PopupSender) -> crate::daemon::PeerConfirmOf
     Arc::new(move |peer_label, files| {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let total_bytes: u64 = files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size));
+        #[cfg(target_os = "linux")]
+        let files_summary = files.first().map(|f| f.name.clone()).unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
         let files_summary = if files.len() == 1 {
             files[0].name.clone()
         } else {
@@ -2564,6 +2586,8 @@ pub fn make_confirm_offer_fn(popup: PopupSender) -> crate::daemon::PeerConfirmOf
             .send(PopupUpdate::ConfirmOffer {
                 peer_label,
                 files_summary,
+                #[cfg(target_os = "linux")]
+                file_count: files.len(),
                 total_bytes,
                 reply: responder.clone(),
             })
