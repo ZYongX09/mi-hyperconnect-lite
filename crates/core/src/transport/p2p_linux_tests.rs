@@ -124,6 +124,35 @@ fn invalid_offers_are_rejected_before_wifi_activation() {
 }
 
 #[tokio::test]
+#[ignore = "requests a real Wi-Fi scan on a connected NetworkManager adapter"]
+async fn probe_wifi_refresh_without_changing_connection() -> Result<()> {
+    let info = detect_wlan().await.context("no managed Wi-Fi interface")?;
+    let bus = system_bus().await?;
+    let nm = proxy(&bus, MANAGER, NM).await?;
+    let path: OwnedObjectPath = nm
+        .call("GetDeviceByIpIface", &(info.interface_name,))
+        .await?;
+    let dev = proxy(&bus, path.as_str(), DEVICE).await?;
+    let wifi = proxy(&bus, path.as_str(), WIRELESS).await?;
+    let current: OwnedObjectPath = dev.get_property("ActiveConnection").await?;
+    let last: i64 = wifi.get_property("LastScan").await?;
+    refresh_wifi(&wifi).await?;
+    timeout(Duration::from_secs(8), async {
+        while wifi.get_property::<i64>("LastScan").await? == last {
+            sleep(POLL).await;
+        }
+        Ok::<_, zbus::Error>(())
+    })
+    .await??;
+    assert_eq!(
+        dev.get_property::<OwnedObjectPath>("ActiveConnection")
+            .await?,
+        current
+    );
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires a local NetworkManager-managed, connected Wi-Fi adapter"]
 async fn probe_linux_wifi_and_bound_sockets_without_switching_networks() -> Result<()> {
     let info = detect_wlan().await.context("no eligible Wi-Fi interface")?;

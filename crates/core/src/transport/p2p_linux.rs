@@ -231,12 +231,24 @@ fn activation_options() -> Properties<'static> {
     ])
 }
 
+async fn refresh_wifi(wireless: &Proxy<'_>) -> zbus::Result<()> {
+    // NetworkManager's iwd backend rejects the `ssids` option. The phone GO broadcasts
+    // its SSID, so an ordinary scan works on both iwd and wpa_supplicant.
+    wireless.call("RequestScan", &(Properties::new(),)).await
+}
+
 async fn find_go(bus: &Connection, path: &str, ssid: &[u8]) -> Result<OwnedObjectPath> {
     let wireless = proxy(bus, path, WIRELESS).await?;
-    let scan = HashMap::from([("ssids", Value::from(vec![ssid.to_vec()]))]);
-    // A scan can already be running. Wait for a visible WPA2 AP before disturbing the current LAN.
-    let _: zbus::Result<()> = wireless.call("RequestScan", &(scan,)).await;
+    let mut next_scan = tokio::time::Instant::now();
     loop {
+        // The offer can arrive before the first beacon. A busy scanner may also
+        // reject RequestScan while still updating the cache, so keep polling it.
+        if tokio::time::Instant::now() >= next_scan {
+            if refresh_wifi(&wireless).await.is_err() {
+                tracing::debug!("[p2p] Wi-Fi refresh unavailable; checking NetworkManager cache");
+            }
+            next_scan = tokio::time::Instant::now() + Duration::from_secs(3);
+        }
         let aps: Vec<OwnedObjectPath> = wireless.call("GetAllAccessPoints", &()).await?;
         for path in aps {
             let ap = proxy(bus, path.as_str(), AP).await?;
