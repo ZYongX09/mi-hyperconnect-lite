@@ -1122,7 +1122,7 @@ pub fn analyze_log_text(
             cause: "对端在发出传输请求前关闭了互传通道（pcmanager:miLyraShareTransfer），可能与 Wi-Fi 能力声明（WifiCapabilities）或 P2P / LAN 链路协商有关。".into(),
             #[cfg(target_os = "windows")]
             suggestion: format!(
-                "1) 确认已升级至最新版本（当前 v{}）并开启本机 Wi-Fi（无需断开有线网），如需尝试接入手机临时 SoftAP，请开启「高速传输（Wi-Fi 直连）」；2) 确认已卸载/停用原版 micont_service 与 MiPcContinuityService，避免服务冲突；3) 若仍出现 36018，请点击下方「复制反馈报告」发送给我们。",
+                "1) 确认已升级至最新版本（当前 v{}）并开启本机 Wi-Fi。若仅插有线以太网且无可用 Wi-Fi 网卡，部分 HyperOS 机型会立即返回 36018。有 Wi-Fi 时无需断开有线网，可开启「高速传输（Wi-Fi 直连）」尝试接入手机临时 SoftAP；2) 确认已卸载/停用原版 micont_service 与 MiPcContinuityService；3) 若仍出现 36018，请点击下方「复制反馈报告」发送给我们。",
                 env!("CARGO_PKG_VERSION")
             ),
             #[cfg(target_os = "linux")]

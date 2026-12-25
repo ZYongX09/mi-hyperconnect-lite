@@ -61,7 +61,11 @@ struct Cli {
     #[arg(long, hide = true)]
     confirm_offer: bool,
 
-    /// Preview with demo data (6 = compact Send UI, 7 = update, 8 = Linux receive confirmation).
+    /// Print detailed version including short Git commit SHA.
+    #[arg(long)]
+    version_verbose: bool,
+
+    /// Preview with demo data (6 = compact Send UI, 7 = update, 8 = Linux receive confirmation or Star on Windows, 9 = Star).
     #[arg(long)]
     preview_step: Option<u8>,
 }
@@ -76,9 +80,14 @@ fn main() -> Result<()> {
         return ui::receive_confirm::preview();
     }
     // Attach parent console ONLY for CLI commands in Windows Release builds (fixes AUDIT 3.3).
-    let is_cli = cli.status || !cli.send.is_empty();
+    let is_cli = cli.status || !cli.send.is_empty() || cli.version_verbose;
     if is_cli {
         win32_window::attach_parent_console();
+    }
+    if cli.version_verbose {
+        let sha = option_env!("MI_HC_BUILD_SHA").unwrap_or("unknown");
+        println!("mi-hyperconnect {} ({sha})", env!("CARGO_PKG_VERSION"));
+        return Ok(());
     }
     let log_role = if is_cli {
         "cli"
@@ -161,9 +170,12 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Keep Explorer classic context menu + SendTo shortcut synced to the current exe path.
+    // Keep Explorer classic context menu, SendTo shortcut, and autostart synced to current exe.
     if cli.preview_step.is_none() {
         shell_menu::ensure_registered(config.show_shell_menu);
+        if config.auto_start {
+            let _ = autostart::set_enabled(true);
+        }
     }
 
     if cli.daemon {
@@ -226,6 +238,9 @@ fn main() -> Result<()> {
 
     // Normal launch / --settings: single settings window instance.
     if cli.preview_step.is_none() {
+        // If an older version's daemon/tray is still running, shut it down and clean up its exe
+        // before acquiring the settings lock so the newly launched binary fully takes over.
+        let _ = ipc::takeover_older_daemon_if_needed();
         let Some(_settings_guard) = single_instance::acquire_settings() else {
             let _ = win32_window::focus_existing_window_by_title("小米互联轻量版");
             let _ = ipc::ping_existing_show();
@@ -249,7 +264,7 @@ fn main() -> Result<()> {
             Some(1) => Screen::Login,
             Some(2) | Some(4) | Some(7) => Screen::Settings,
             Some(3) => Screen::Launch,
-            Some(5) | Some(6) => Screen::SendFiles,
+            Some(5 | 6 | 8 | 9) => Screen::SendFiles,
             _ => Screen::Settings,
         };
         let dummy = single_instance::acquire_settings();
@@ -287,22 +302,26 @@ fn open_gui(
     } else {
         "小米互联轻量版"
     };
-    let win_h = ui::clamped_window_height(match initial_screen {
-        Screen::SendFiles => send_mode.window_height(),
-        other => other.window_height(),
-    });
+    let [win_w, win_h] = ui::clamped_window_size([
+        ui::WIN_W,
+        match initial_screen {
+            Screen::SendFiles => send_mode.window_height(),
+            other => other.window_height(),
+        },
+    ]);
     let saved_pos = if initial_screen == Screen::SendFiles {
         config.send_window_pos
     } else {
         config.settings_window_pos
     };
     let valid_pos =
-        saved_pos.and_then(|p| win32_window::clamp_pos_to_virtual_screen(p, ui::WIN_W, win_h));
+        saved_pos.and_then(|p| win32_window::clamp_pos_to_virtual_screen(p, win_w, win_h));
     let (rgba, iw, ih) = icon::build_brand_rgba(64);
+    let native_titlebar = ui::should_use_native_titlebar(&config);
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([ui::WIN_W, win_h])
+        .with_inner_size([win_w, win_h])
         .with_resizable(false)
-        .with_decorations(false)
+        .with_decorations(native_titlebar)
         .with_drag_and_drop(true)
         .with_icon(egui::IconData {
             rgba,
@@ -310,6 +329,11 @@ fn open_gui(
             height: ih,
         })
         .with_title(title);
+    if !native_titlebar {
+        // Transparent borderless viewport avoids winit 0.30's Win10 WM_NCCALCSIZE
+        // rendering/cursor offset on affected GPU drivers (#5).
+        viewport = viewport.with_transparent(true);
+    }
     if let Some([x, y]) = valid_pos {
         viewport = viewport.with_position([x, y]);
     }
@@ -343,19 +367,21 @@ fn open_update_gui(
 ) -> Result<()> {
     let title = "发现新版本 · 小米互联轻量版";
     let (rgba, iw, ih) = icon::build_brand_rgba(64);
-    let viewport = egui::ViewportBuilder::default()
-        .with_inner_size([
-            ui::UPDATE_WIN_W,
-            ui::clamped_window_height(ui::UPDATE_WIN_H),
-        ])
+    let native_titlebar = ui::should_use_native_titlebar(&config);
+    let [win_w, win_h] = ui::clamped_window_size([ui::UPDATE_WIN_W, ui::UPDATE_WIN_H]);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([win_w, win_h])
         .with_resizable(false)
-        .with_decorations(false)
+        .with_decorations(native_titlebar)
         .with_icon(egui::IconData {
             rgba,
             width: iw,
             height: ih,
         })
         .with_title(title);
+    if !native_titlebar {
+        viewport = viewport.with_transparent(true);
+    }
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
@@ -379,6 +405,7 @@ fn open_update_gui(
 /// True lightweight background host (~22 MB RAM):
 /// single-instance mutex + multi-device Tokio daemon + IPC server + Win32 tray + crisp rounded popups.
 fn run_daemon_host(config: AppConfig) {
+    let _ = ipc::takeover_older_daemon_if_needed();
     let Some(_daemon_guard) = single_instance::acquire_daemon() else {
         tracing::info!("daemon already running; exiting duplicate instance");
         return;

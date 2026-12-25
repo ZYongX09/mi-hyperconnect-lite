@@ -2524,17 +2524,28 @@ pub fn spawn_popup_thread() -> PopupSender {
                 match ev {
                     #[cfg(target_os = "linux")]
                     PopupUpdate::ConfirmOffer {
-                        peer_label, files_summary, file_count, total_bytes, reply,
+                        peer_label,
+                        files_summary,
+                        file_count,
+                        total_bytes,
+                        reply,
                     } => {
-                        crate::ui::receive_confirm::prompt(peer_label, files_summary, file_count, total_bytes, reply.deadline, &reply);
+                        crate::ui::receive_confirm::prompt(
+                            peer_label,
+                            files_summary,
+                            file_count,
+                            total_bytes,
+                            reply.deadline,
+                            &reply,
+                        );
                     }
                     #[cfg(not(target_os = "linux"))]
                     PopupUpdate::ConfirmOffer {
                         peer_label, reply, ..
                     } => {
-                        // Fail-closed when `auto_accept_incoming = false` and no interactive UI exists.
                         tracing::warn!(
-                            "non-Windows interactive confirm popup unavailable; declining incoming offer from {peer_label} (enable auto_accept_incoming to accept automatically)"
+                            "{}",
+                            crate::daemon::incoming_offer_declined_message(&peer_label)
                         );
                         reply.reply(false);
                     }
