@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest">下载最新版</a> ·
+  <a href="https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest">上游发行版</a> ·
   <a href="#界面预览">界面预览</a> ·
   <a href="#核心亮点">核心亮点</a> ·
   <a href="#架构与性能基准">性能基准</a> ·
@@ -29,12 +29,13 @@
 </p>
 
 <p align="center">
-  <b>反馈与建议</b>：使用过程中有任何问题、Bug 反馈或功能建议，欢迎在设置页点击「解析日志 → 复制反馈报告」后发邮件至 <a href="mailto:lizijin542@gmail.com"><b>lizijin542@gmail.com</b></a>，或在 GitHub 提交 Issue。
+  <b>反馈与建议</b>：使用过程中有任何问题、Bug 反馈或功能建议，欢迎在「关于与帮助」点击「日志诊断与反馈 → 复制反馈报告」后发邮件至 <a href="mailto:lizijin542@gmail.com"><b>lizijin542@gmail.com</b></a>，或在 GitHub 提交 Issue。
 </p>
 
 > [!WARNING]
 > **非官方 / 合规与定位说明**
 > - 本项目为**个人开源、非商业**的独立协议兼容实现，与小米公司无任何隶属、授权或合作关系。
+> - 本 fork 的新版桌面界面与 Linux 补丁请从当前分支编译，或使用本仓库 Actions 中对应提交的产物。下方上游 Release、软件内更新和旧截图并不代表本分支。
 > - 仓库与 Release **不包含**任何小米官方闭源二进制、DLL、驱动或官方 Logo 商标资产；使用本项目自绘双向箭头图标（`docs/images/logo.svg`）。
 > - **与旧版 `v1.4.x` 的明确边界**：旧版 `v1.4.x` 是基于官方 `MiPcContinuity.exe`（约 1 GB 安装体）的轻量外壳；自 `v2.0.0` 起已用 **Rust 原生协议栈** 重写（零官方闭源依赖，仅内置 `skywind3000/kcp` 单文件 C 实现 `ikcp.c`），**完全脱离原版独立运行**。若电脑仍安装原版小米互联，建议先停用/卸载原版，避免双服务端口与会话冲突。
 > - **官方来源与签名说明**：本项目仅通过 [GitHub Releases](https://github.com/Aurum807/mi-hyperconnect-lite/releases) 发布，无任何第三方下载站。因暂未购买商业代码签名证书，下载后可能触发 Windows SmartScreen 提示；请先核对 Release 附带的 **`SHA256SUMS.txt`**，右键 `.zip` 属性勾选「解除锁定」后再解压，也可从源码本机编译。
@@ -48,7 +49,16 @@
 
 ## 界面预览
 
-延续简洁清爽的 **浅色模式三步向导 + 可扩展设置中心**，新增独立 **发送文件** 窗口（支持拖拽、文件夹与多设备直发）；全部窗口启用 Windows 11 原生 DWM 圆角与 `Per-Monitor V2` 高 DPI 抗锯齿渲染。
+当前分支使用原生 egui 重绘桌面界面：分栏设置、扫码登录、独立发送选择器和 Linux 手动收件卡片。无需运行 Windows 程序。**[界面、可选图片与 Niri 定位](docs/desktop-ui.md)** · **[Linux 同方案移植评估与静态依据](docs/hyperconnect-linux.md)**
+
+```sh
+mi-hyperconnect --preview-step 10  # 互联设置
+mi-hyperconnect --preview-step 6   # 预选文件的独立发送窗口
+mi-hyperconnect --preview-step 8   # Linux 手动收件（模拟请求）
+```
+
+<details>
+<summary>旧版浅色向导截图（改版前，仅供对照）</summary>
 
 <table>
   <tr>
@@ -75,6 +85,8 @@
 </table>
 
 <sub>*预览图为内置 <code>--preview-step 1|2|3|4|5|6</code> 导出的真实渲染界面（<code>6</code> 为右键紧凑发送模式），采用示例演示数据，不含任何个人隐私信息。*</sub>
+
+</details>
 
 ---
 
@@ -139,7 +151,7 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 
 ## 快速安装（推荐）
 
-### 方式一：下载 Release 一键包（无需配置环境）
+### 方式一：下载上游 Release（不含本 fork 的新界面和 Linux 补丁）
 
 1. **建议先停用/卸载原版小米互联**（如无安装可跳过），避免原版 `micont_service` / `MiPcContinuityService` 冲突。
 2. 前往 [**GitHub Releases**](https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest) 下载 **`mi-hyperconnect-win64.zip`**（Linux 用户下载 **`mi-hyperconnect-linux-x86_64.tar.gz`**）与 **`SHA256SUMS.txt`**（本地打包脚本产物为 `MiHyperConnectLite-v2.4.4-win64.zip`；完整变更见 [CHANGELOG.md](CHANGELOG.md)）。
@@ -156,7 +168,7 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 需要 **Rust ≥ 1.92**（`edition = "2024"`、`rust-version = "1.92"`）、`protoc`（Protobuf 编译器）与 C 编译器（编译内置 `skywind3000/kcp` 的 `ikcp.c`）：
 
 ```powershell
-git clone https://github.com/Aurum807/mi-hyperconnect-lite.git
+git clone https://github.com/ZYongX09/mi-hyperconnect-lite.git
 cd mi-hyperconnect-lite
 cargo test --workspace
 cargo build --release
@@ -174,14 +186,14 @@ Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-rende
 - `mi-hyperconnect --send-ui [文件或文件夹...]`：打开浅色「发送文件」窗口（支持拖拽、多选合并与多设备选择）
 - `mi-hyperconnect --status`：打印配置、账号和本次 3 秒 mDNS 查询发现的设备，不代表后台已连接的设备数。发送窗口会合并仍在线的已认证会话与附近设备；打开窗口自动刷新，连续点击合并为一次查询，不阻塞收件或退出。
 - `mi-hyperconnect --send <文件...>`：直发文件到局域网首个小米设备（无界面 CLI）
-- `mi-hyperconnect --preview-step 1|2|3|4|5|6|7`：用示例数据预览登录、设置、启动、诊断、发送、紧凑发送或更新窗口。`--preview-step 9` 预览 Star 提示（Windows 也可用 `8`）。
-- `mi-hyperconnect --preview-step 8`（Linux）：用模拟请求测试收件确认窗口，不接收真实文件。关闭「自动接收来文件」时，即使设置窗口已关闭，后台也会逐批询问。仅点击「接收」才会接收；拒绝、按 Esc、关闭窗口、超过 60 秒或无法显示窗口均不会放行。
+- `mi-hyperconnect --preview-step 1|2|3|4|5|6|7`：用示例数据预览登录、设置、启动、诊断、发送队列、独立发送或更新窗口。`9` 预览 Star 提示（Windows 也可用 `8`）；`10`、`11`、`12`、`13` 分别预览设置主页、扫码、通用、关于与帮助。
+- `mi-hyperconnect --preview-step 8`（Linux）：用模拟请求测试收件确认窗口，不接收真实文件。关闭「自动接收文件」时，即使设置窗口已关闭，后台也会逐批询问。仅点击「接收」才会接收；拒绝、按 Esc、关闭窗口、超过 60 秒或无法显示窗口均不会放行。
 
 ---
 
 ## 一键卸载与还原
 
-1. 打开设置中心（双击或右键托盘图标，依设置而定）→ 点击底部 **「退出程序」**，或双击包内 **`一键卸载还原.bat`**（自动结束进程并清理 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\MiHyperConnectLite` 自启项、经典右键菜单与「发送到」快捷方式）。
+1. 打开设置中心（双击或右键托盘图标，依设置而定）→ 点击 **「关于与帮助」→「退出程序」**，或双击包内 **`一键卸载还原.bat`**（自动结束进程并清理 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\MiHyperConnectLite` 自启项、经典右键菜单与「发送到」快捷方式）。
 2. 如曾运行 `配置防火墙放行(可选).bat`，可在管理员 PowerShell 运行 `scripts\config-firewall.ps1 -Remove` 移除规则。
 3. 如需彻底删除本地凭证、配置与日志，手动删除以下目录即可：
    - `%LOCALAPPDATA%\aurum807\mi-hyperconnect-lite`
@@ -191,7 +203,7 @@ Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-rende
 
 ## 常见问题排查
 
-- **传输失败时如何快速定位？** 双击或右键托盘打开 **「功能与设置」** → 点击底部 **「解析日志」** → 查看自动诊断结果，点击 **「复制反馈报告」** 复核无敏感信息后粘贴至 GitHub Issue 或发送至 `lizijin542@gmail.com`。
+- **传输失败时如何快速定位？** 双击或右键托盘打开设置 → **「关于与帮助」→「日志诊断与反馈」** → 查看自动诊断结果，点击 **「复制反馈报告」** 复核无敏感信息后粘贴至 GitHub Issue 或发送至 `lizijin542@gmail.com`。
 - **平板/手机 → 电脑发文件失败并提示 `36018`**：部分 HyperOS 设备要求电脑在握手时声明 Wi-Fi 客户端能力。保持 Wi-Fi 开启，重新连接设备。Windows 用户还应确认原版 `micont_service` / `MiPcContinuityService` 没有同时运行。
 - **Linux 接收文件**：需要 NetworkManager 管理的 WPA2 无线网卡和系统 D-Bus 访问权限。默认优先局域网；关闭「高速传输」不会移除握手中的 Wi-Fi 能力。仅在开启高速传输且对端不是当前热点网关时，才尝试接入手机可见的临时热点。单无线网卡可能短时断网；如需保持原连接，请关闭高速传输或保留有线网络。临时配置仅驻留内存，断开后由 NetworkManager 回收，程序会尝试恢复原连接。频段不兼容或缺少权限时无法保证手机接受 LAN 回退。
 - **直连结束后手机暂时消失**：Linux 单网卡切回原 Wi-Fi 时，会给被切走的局域网会话一次最多 20 秒的恢复时间。若仍断开，后台只在内存中保留最近 8 个已认证设备的重连线索，最长 3 分钟，每个最多尝试 4 次。仅在 NetworkManager 原连接配置、本机地址及对端所在子网均匹配时尝试，重新认证且完整设备标识匹配后才恢复在线。退出账号、切换账号或退出后台即清空；不会重发已提交的文件。
