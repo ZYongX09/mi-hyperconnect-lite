@@ -425,7 +425,11 @@ impl MiApp {
                         );
                         FileKind::for_name(&file).paint(ui, icon);
                         let meta = if self.preview_mode {
-                            size_text([1_310_720, 3_245_670][i % 2])
+                            size_text(if file.ends_with(".pdf") {
+                                1_310_720
+                            } else {
+                                3_245_670
+                            })
                         } else {
                             match path.metadata() {
                                 Ok(m) if m.is_dir() => "文件夹".into(),

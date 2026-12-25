@@ -66,8 +66,32 @@ struct Cli {
     version_verbose: bool,
 
     /// Preview with demo data (6 = standalone Send UI, 7 = update, 8 = Linux receive or Windows Star, 9 = Star, 10 = settings hub, 11 = QR, 12 = general, 13 = about).
-    #[arg(long)]
+    #[arg(long, exclusive = true)]
     preview_step: Option<u8>,
+}
+
+#[test]
+fn preview_cannot_dispatch_a_real_operation() {
+    assert!(Cli::try_parse_from(["mi-hyperconnect", "--preview-step", "10"]).is_ok());
+    for action in [
+        "--daemon",
+        "--send-ui",
+        "--status",
+        "--settings",
+        "--update-ui",
+    ] {
+        assert!(Cli::try_parse_from(["mi-hyperconnect", "--preview-step", "10", action]).is_err());
+    }
+    assert!(
+        Cli::try_parse_from([
+            "mi-hyperconnect",
+            "--preview-step",
+            "5",
+            "--send",
+            "demo.pdf"
+        ])
+        .is_err()
+    );
 }
 
 fn main() -> Result<()> {
@@ -101,7 +125,6 @@ fn main() -> Result<()> {
         mi_core::common::logging::init_logging_for(log_role, "info");
         AppConfig::load()
     } else {
-        mi_core::common::logging::init_logging_for(log_role, "info");
         AppConfig::default()
     };
 
@@ -266,7 +289,6 @@ fn main() -> Result<()> {
             Some(5 | 6 | 8 | 9) => Screen::SendFiles,
             _ => Screen::Settings,
         };
-        let dummy = single_instance::acquire_settings();
         let demo_files = match cli.preview_step {
             Some(5) => vec![PathBuf::from("报告文档.pdf"), PathBuf::from("照片合影.jpg")],
             Some(6) => vec![PathBuf::from("报告文档.pdf")],
@@ -283,7 +305,7 @@ fn main() -> Result<()> {
             cli.preview_step,
             demo_files,
             mode,
-            dummy,
+            (),
         )
     }
 }
@@ -318,6 +340,11 @@ fn open_gui(
         .with_inner_size([win_w, win_h])
         .with_resizable(false)
         .with_decorations(native_titlebar)
+        .with_app_id(if initial_screen == Screen::SendFiles {
+            "mi-hyperconnect-send"
+        } else {
+            "mi-hyperconnect"
+        })
         .with_drag_and_drop(true)
         .with_icon(egui::IconData {
             rgba,
@@ -369,6 +396,7 @@ fn open_update_gui(
         .with_inner_size([win_w, win_h])
         .with_resizable(false)
         .with_decorations(native_titlebar)
+        .with_app_id("mi-hyperconnect-update")
         .with_icon(egui::IconData {
             rgba,
             width: iw,

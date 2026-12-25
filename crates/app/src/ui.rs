@@ -247,7 +247,12 @@ impl MiApp {
         let preview_mode = preview_step.is_some();
         let mut config = config;
         if preview_mode {
-            config.device_name = "Linux PC".into();
+            config.device_name = if cfg!(windows) {
+                "Windows PC"
+            } else {
+                "Linux PC"
+            }
+            .into();
             config.receive_dir = PathBuf::from("~/Downloads/MiHyperConnect");
         }
         let feature_hub_mode = config.setup_completed && preview_step.is_none();
@@ -493,6 +498,7 @@ impl MiApp {
             self.refresh_devices();
         }
         self.screen = next;
+        ctx.request_repaint();
         self.feature_hub_mode = hub_mode;
         self.show_devices_modal = false;
         self.show_logs_modal = false;
@@ -1008,7 +1014,7 @@ impl MiApp {
                             self.start_diagnostics(ctx);
                             self.show_diagnostics_modal = true;
                         }
-                        if ui.link("打开日志目录").clicked() {
+                        if ui.link("打开日志目录").clicked() && !self.preview_mode {
                             let _ = std::fs::create_dir_all(paths::logs_dir());
                             let _ = open::that(paths::logs_dir());
                         }
@@ -1020,12 +1026,17 @@ impl MiApp {
         }
         if self.show_diagnostics_modal {
             let mut open = true;
+            let modal_size = Vec2::new(
+                (ctx.screen_rect().width() - 52.0).clamp(260.0, 448.0),
+                (ctx.screen_rect().height() - 76.0).clamp(204.0, 436.0),
+            );
+            let report_height = (ctx.screen_rect().height() - 248.0).clamp(85.0, 266.0);
             egui::Window::new("日志诊断与反馈")
                 .open(&mut open)
                 .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
-                .fixed_size(Vec2::new((ctx.screen_rect().width()-52.0).clamp(260.0,448.0), (ctx.screen_rect().height()-76.0).clamp(204.0,436.0)))
+                .fixed_size(modal_size)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     let mut reanalyze = false;
@@ -1104,7 +1115,7 @@ impl MiApp {
                             .color(TEXT_SECONDARY),
                         );
                         ui.separator();
-                        egui::ScrollArea::vertical().max_height((ctx.screen_rect().height()-248.0).clamp(85.0,266.0)).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(report_height).show(ui, |ui| {
                             if report.issues.is_empty() {
                                 Frame::new()
                                     .fill(GREEN_BG)
@@ -1210,11 +1221,11 @@ impl MiApp {
                             if soft_button(ui, label, Vec2::new(108.0, 28.0)).clicked() {
                                 copy_md = Some(report.to_feedback_markdown());
                             }
-                            if soft_button(ui, "打开日志目录", Vec2::new(96.0, 28.0)).clicked() {
+                            if soft_button(ui, "打开日志目录", Vec2::new(96.0, 28.0)).clicked() && !self.preview_mode {
                                 let _ = std::fs::create_dir_all(paths::logs_dir());
                                 let _ = open::that(paths::logs_dir());
                             }
-                            if ui.link("邮件反馈").clicked() {
+                            if ui.link("邮件反馈").clicked() && !self.preview_mode {
                                 let _ = open::that(format!(
                                     "mailto:lizijin542@gmail.com?subject=MiHyperConnect%20v{}%20Feedback",
                                     env!("CARGO_PKG_VERSION")
@@ -1306,7 +1317,7 @@ impl MiApp {
                         dismiss = true;
                     }
                 });
-            if open_repo {
+            if open_repo && !self.preview_mode {
                 let _ = open::that(GITHUB_REPO_URL);
             }
             if snooze {
@@ -2184,7 +2195,7 @@ impl eframe::App for UpdateWindowApp {
                 if cancel_dl && let Some(flag) = &self.dl_cancel {
                     flag.store(true, std::sync::atomic::Ordering::Release);
                 }
-                if open_browser {
+                if open_browser && !self.preview_mode {
                     let _ = open::that(&self.info.html_url);
                 }
                 if let Some(zip_path) = install_now {
@@ -2951,8 +2962,11 @@ fn fit_line(ui: &egui::Ui, text: &str, width: f32, size: f32) -> String {
         return text;
     }
     let chars: Vec<_> = text.chars().collect();
-    let mut len = chars.len().min(96);
-    while len > 0 {
+    let mut good = String::from("…");
+    let mut low = 1;
+    let mut high = chars.len().min(96);
+    while low <= high {
+        let len = low + (high - low) / 2;
         let suffix = (len / 2).min(12);
         let abbreviated = format!(
             "{}…{}",
@@ -2960,11 +2974,13 @@ fn fit_line(ui: &egui::Ui, text: &str, width: f32, size: f32) -> String {
             chars[chars.len() - suffix..].iter().collect::<String>()
         );
         if fits(&abbreviated) {
-            return abbreviated;
+            good = abbreviated;
+            low = len + 1;
+        } else {
+            high = len - 1;
         }
-        len -= 1;
     }
-    "…".into()
+    good
 }
 
 #[allow(dead_code)]
@@ -3022,7 +3038,7 @@ fn build_dir_presets() -> Vec<(&'static str, PathBuf)> {
             .unwrap_or_else(|| dl.clone());
         vec![
             ("D:\\小米互联", PathBuf::from(r"D:\小米互联服务")),
-            ("下载\\接收", dl.join("MiHyperConnect")),
+            ("下载 / 接收", dl.join("MiHyperConnect")),
             ("桌面", desk),
             ("下载目录", dl),
         ]
@@ -3039,8 +3055,8 @@ fn build_dir_presets() -> Vec<(&'static str, PathBuf)> {
             .and_then(|u| u.desktop_dir().map(|p| p.to_path_buf()))
             .unwrap_or_else(|| home.join("Desktop"));
         vec![
-            ("主目录\\互传", home.join("MiHyperConnect")),
-            ("下载\\接收", dl.join("MiHyperConnect")),
+            ("主目录 / 互传", home.join("MiHyperConnect")),
+            ("下载 / 接收", dl.join("MiHyperConnect")),
             ("桌面", desk),
             ("下载目录", dl),
         ]

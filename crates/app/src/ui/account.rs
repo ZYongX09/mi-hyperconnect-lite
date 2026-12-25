@@ -170,7 +170,7 @@ impl MiApp {
                 self.show_qr_panel = false;
             }
         }
-        ui.add_space(24.0);
+        ui.add_space(if self.show_qr_panel { 10.0 } else { 24.0 });
         ui.with_layout(Layout::top_down(Align::Center), |ui| {
             if primary_button(
                 ui,
