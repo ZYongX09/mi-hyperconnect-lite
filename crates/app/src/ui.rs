@@ -177,6 +177,7 @@ pub struct MiApp {
     qr_status: String,
     session_status: String,
     devices: Vec<DeviceEndpoint>,
+    refreshing: bool,
     connected_peers: Vec<(std::net::Ipv4Addr, u16)>,
     send_queue: Vec<PathBuf>,
     send_mode: SendUiMode,
@@ -387,6 +388,7 @@ impl MiApp {
             qr_status,
             session_status,
             devices,
+            refreshing: false,
             connected_peers,
             send_queue: initial_send_files,
             send_mode,
@@ -443,7 +445,9 @@ impl MiApp {
             update_status_banner: None,
             update_available: None,
         };
-        if !preview_mode && initial_screen != Screen::SendFiles {
+        if initial_screen == Screen::SendFiles {
+            app.refresh_devices();
+        } else if !preview_mode {
             app.start_update_check(&cc.egui_ctx, false);
         }
         app
@@ -481,7 +485,18 @@ impl MiApp {
         self.apply_clamped_window_size(ctx, desired, work_area);
     }
 
+    fn refresh_devices(&self) {
+        if !self.refreshing
+            && let Some(daemon) = &self.daemon
+        {
+            let _ = daemon.tx.try_send(DaemonCommand::RefreshDevices);
+        }
+    }
+
     fn navigate(&mut self, ctx: &egui::Context, next: Screen, hub_mode: bool) {
+        if next == Screen::SendFiles {
+            self.refresh_devices();
+        }
         self.screen = next;
         self.feature_hub_mode = hub_mode;
         self.show_devices_modal = false;
@@ -721,6 +736,7 @@ impl MiApp {
                 }
                 DaemonEvent::QrStatus(s) => self.qr_status = s,
                 DaemonEvent::DevicesUpdated(list) => self.devices = list,
+                DaemonEvent::DiscoveryRefreshing(active) => self.refreshing = active,
                 DaemonEvent::ConnectedPeersUpdated(keys) => self.connected_peers = keys,
                 DaemonEvent::AppendSendFiles(paths) => {
                     // External appends (e.g. Explorer right-click) are kept
@@ -1194,11 +1210,7 @@ impl MiApp {
                         let _ = d.tx.try_send(DaemonCommand::Logout);
                     }
                 }
-                2 => {
-                    if let Some(d) = &self.daemon {
-                        let _ = d.tx.try_send(DaemonCommand::RefreshDevices);
-                    }
-                }
+                2 => self.refresh_devices(),
                 _ => {}
             }
         }
@@ -1326,9 +1338,6 @@ impl MiApp {
                 } else {
                     self.send_mode = SendUiMode::InApp;
                     self.navigate(ctx, Screen::SendFiles, true);
-                    if let Some(d) = &self.daemon {
-                        let _ = d.tx.try_send(DaemonCommand::RefreshDevices);
-                    }
                 }
             }
         } else {
@@ -1743,9 +1752,7 @@ impl MiApp {
                 match idx {
                     0 => {
                         self.show_devices_modal = true;
-                        if let Some(d) = &self.daemon {
-                            let _ = d.tx.try_send(DaemonCommand::RefreshDevices);
-                        }
+                        self.refresh_devices();
                     }
                     1 => {
                         self.start_diagnostics(ctx);
@@ -2397,14 +2404,22 @@ impl MiApp {
         ui.painter().text(
             Pos2::new(refresh_rect.right(), refresh_rect.center().y),
             Align2::RIGHT_CENTER,
-            "刷新扫描",
+            if self.refreshing {
+                "扫描中…"
+            } else {
+                "刷新扫描"
+            },
             FontId::proportional(12.0),
-            if rf.hovered() { BLUE_HOVER } else { BLUE_LINK },
+            if self.refreshing {
+                TEXT_MUTED
+            } else if rf.hovered() {
+                BLUE_HOVER
+            } else {
+                BLUE_LINK
+            },
         );
-        if rf.clicked()
-            && let Some(d) = &self.daemon
-        {
-            let _ = d.tx.try_send(DaemonCommand::RefreshDevices);
+        if rf.clicked() {
+            self.refresh_devices();
         }
 
         let orb_area = Rect::from_min_size(
@@ -2415,7 +2430,11 @@ impl MiApp {
             ui.painter().text(
                 orb_area.center(),
                 Align2::CENTER_CENTER,
-                "暂未发现小米设备\n请确认手机/平板同一局域网并已开启互传",
+                if self.refreshing {
+                    "正在查找局域网中的小米设备…"
+                } else {
+                    "暂未发现小米设备\n请确认手机/平板同一局域网并已开启互传"
+                },
                 FontId::proportional(12.0),
                 TEXT_MUTED,
             );
@@ -2687,10 +2706,13 @@ impl MiApp {
                                 .size(12.0)
                                 .color(TEXT_MUTED),
                         );
-                        if soft_button(ui, "刷新扫描", Vec2::new(76.0, 26.0)).clicked()
-                            && let Some(d) = &self.daemon
-                        {
-                            let _ = d.tx.try_send(DaemonCommand::RefreshDevices);
+                        let label = if self.refreshing {
+                            "扫描中…"
+                        } else {
+                            "刷新扫描"
+                        };
+                        if soft_button(ui, label, Vec2::new(76.0, 26.0)).clicked() {
+                            self.refresh_devices();
                         }
                     });
                     ui.separator();

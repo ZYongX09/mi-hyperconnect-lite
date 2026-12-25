@@ -202,6 +202,7 @@ pub fn remove_endpoint() {
 pub struct DaemonSnapshot {
     pub account: Option<mi_core::AccountRecord>,
     pub devices: Vec<mi_core::discovery::DeviceEndpoint>,
+    pub refreshing: bool,
     pub connected_peers: Vec<(Ipv4Addr, u16)>,
     pub pending_send_files: Vec<PathBuf>,
     pub session_state: String,
@@ -213,6 +214,7 @@ impl DaemonSnapshot {
         match ev {
             DaemonEvent::AccountUpdated(a) => self.account = a.clone(),
             DaemonEvent::DevicesUpdated(d) => self.devices = d.clone(),
+            DaemonEvent::DiscoveryRefreshing(active) => self.refreshing = *active,
             DaemonEvent::ConnectedPeersUpdated(c) => self.connected_peers = c.clone(),
             DaemonEvent::SessionState(s) => self.session_state = s.clone(),
             DaemonEvent::Log(l) => {
@@ -230,6 +232,7 @@ impl DaemonSnapshot {
             DaemonEvent::AccountUpdated(self.account.clone()),
             DaemonEvent::DevicesUpdated(self.devices.clone()),
             DaemonEvent::ConnectedPeersUpdated(self.connected_peers.clone()),
+            DaemonEvent::DiscoveryRefreshing(self.refreshing),
         ];
         if !self.session_state.is_empty() {
             out.push(DaemonEvent::SessionState(self.session_state.clone()));
@@ -1213,6 +1216,21 @@ pub fn ensure_daemon_and_connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_replays_current_scan_without_dropping_connected_peers() {
+        let mut snapshot = DaemonSnapshot::default();
+        let key = (Ipv4Addr::new(192, 168, 1, 7), 4100);
+        snapshot.apply(&DaemonEvent::ConnectedPeersUpdated(vec![key]));
+        for active in [true, false] {
+            snapshot.apply(&DaemonEvent::DiscoveryRefreshing(active));
+            let events = snapshot.events();
+            assert!(events.iter().any(
+                |ev| matches!(ev, DaemonEvent::DiscoveryRefreshing(value) if *value == active)
+            ));
+            assert!(events.iter().any(|ev| matches!(ev, DaemonEvent::ConnectedPeersUpdated(peers) if peers.as_slice() == [key])));
+        }
+    }
 
     #[test]
     fn ipc_token_comparison_matches_exact_values_only() {

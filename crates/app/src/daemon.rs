@@ -31,6 +31,28 @@ use recovery::{ConnectReason, RecentPeers};
 
 type PeerKey = (Ipv4Addr, u16);
 
+#[derive(Default)]
+struct DiscoveryRefresh {
+    until: Option<tokio::time::Instant>,
+}
+
+impl DiscoveryRefresh {
+    fn start(&mut self, now: tokio::time::Instant) -> bool {
+        if self.until.is_some() {
+            return false;
+        }
+        self.until = Some(now + Duration::from_millis(1800));
+        true
+    }
+
+    async fn finished(&self) {
+        match self.until {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
 struct ConnectResult {
     epoch: u64,
     endpoint: DeviceEndpoint,
@@ -93,6 +115,7 @@ pub enum DaemonEvent {
     },
     QrStatus(String),
     DevicesUpdated(Vec<DeviceEndpoint>),
+    DiscoveryRefreshing(bool),
     ConnectedPeersUpdated(Vec<PeerKey>),
     AppendSendFiles(Vec<PathBuf>),
     SessionState(String),
@@ -1456,6 +1479,8 @@ where
                 let (connect_done_tx, mut connect_done_rx) = tmpsc::channel::<ConnectResult>(16);
 
                 let (mut mdns_watcher, mut mdns_rx) = MdnsWatcher::start();
+                let mut refresh = DiscoveryRefresh::default();
+                let mut last_empty_refresh = Instant::now();
                 let mut net_check_tick = tokio::time::interval(Duration::from_secs(3));
                 net_check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut reconnect_tick = tokio::time::interval(Duration::from_secs(2));
@@ -1629,6 +1654,13 @@ where
                     }
 
                     tokio::select! {
+                        _ = refresh.finished() => {
+                            refresh.until = None;
+                            let count = devices_by_instance.values().map(|ep| (ep.ip, ep.port)).collect::<BTreeSet<_>>().len();
+                            let live = sessions.values().filter(|p| !p.session.is_closed()).count();
+                            emit(DaemonEvent::DiscoveryRefreshing(false));
+                            emit(DaemonEvent::Log(format!("当前已发现 {count} 台局域网设备，已连接 {live} 台。")));
+                        }
                         Some(done) = connect_done_rx.recv() => {
                             let ConnectResult { epoch, endpoint: ep, profile, recovered, result } = done;
                             let key = (ep.ip, ep.port);
@@ -1966,12 +1998,14 @@ where
                                 broadcast_devices(&devices_by_instance, &sessions);
                             }
                             let changed = mdns_watcher.sync_interfaces(false);
-                            if !changed && service_running && devices_by_instance.is_empty() {
-                                static EMPTY_COUNTER: AtomicU32 = AtomicU32::new(0);
-                                let n = EMPTY_COUNTER.fetch_add(1, Ordering::Relaxed);
-                                if n % 4 == 3 {
-                                    mdns_watcher.refresh();
-                                }
+                            if changed {
+                                last_empty_refresh = now;
+                            } else if service_running && devices_by_instance.is_empty() && sessions.is_empty()
+                                && refresh.until.is_none() && !mdns_watcher.local_ips().is_empty()
+                                && now.duration_since(last_empty_refresh) >= Duration::from_secs(12)
+                            {
+                                mdns_watcher.refresh();
+                                last_empty_refresh = now;
                             }
                         }
                         _ = reconnect_tick.tick(), if service_running => {
@@ -2196,26 +2230,17 @@ where
                                     emit(DaemonEvent::Log(logout_outcome.log_message));
                                 }
                                 DaemonCommand::RefreshDevices => {
-                                    emit(DaemonEvent::Log("正在刷新局域网小米设备…".into()));
-                                    mdns_watcher.sync_interfaces(false);
-                                    mdns_watcher.refresh();
-                                    connect_backoff.clear();
-                                    if devices_by_instance.is_empty() {
-                                        let found = discovery::discover_all(Duration::from_millis(1800)).await.unwrap_or_default();
-                                        let now = Instant::now();
-                                        for ep in found {
-                                            if ep.ip.octets()[..3] == [192, 168, 49] {
-                                                continue;
-                                            }
-                                            if !devices_by_instance.contains_key(&ep.instance)
-                                                && devices_by_instance.len() >= MAX_DEVICES
-                                            {
-                                                break;
-                                            }
-                                            device_last_seen.insert(ep.instance.clone(), now);
-                                            devices_by_instance.insert(ep.instance.clone(), ep);
-                                        }
+                                    if !refresh.start(tokio::time::Instant::now()) {
+                                        continue;
                                     }
+                                    emit(DaemonEvent::DiscoveryRefreshing(true));
+                                    emit(DaemonEvent::Log("正在刷新局域网小米设备…".into()));
+                                    // The persistent browser forwards results as soon as they arrive.
+                                    // Never block account changes, transfer events or shutdown on a second scan.
+                                    if !mdns_watcher.sync_interfaces(false) {
+                                        mdns_watcher.refresh();
+                                    }
+                                    last_empty_refresh = Instant::now();
                                     broadcast_devices(&devices_by_instance, &sessions);
                                     if service_running
                                         && let Some((_, acc)) = &active_account
@@ -2228,11 +2253,6 @@ where
                                             schedule_connect(account_epoch, ep, acc, &cfg, &sessions, &mut connecting, &connect_backoff, ConnectReason::Discovery);
                                         }
                                     }
-                                    emit(DaemonEvent::Log(format!(
-                                        "当前已发现 {} 台局域网设备，已连接 {} 台。",
-                                        devices_by_instance.len(),
-                                        sessions.len()
-                                    )));
                                 }
                                 DaemonCommand::ConnectDevice(ep) => {
                                     let Some((_, acc)) = &active_account else {
@@ -3931,6 +3951,31 @@ mod win_clip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn refresh_coalesces_repeated_clicks_without_blocking_commands() {
+        let mut refresh = DiscoveryRefresh::default();
+        let now = tokio::time::Instant::now();
+        assert!(refresh.start(now));
+        let deadline = refresh.until;
+        for _ in 0..11 {
+            assert!(!refresh.start(now + Duration::from_secs(1)));
+        }
+        assert_eq!(refresh.until, deadline);
+        let (tx, mut rx) = tmpsc::channel(1);
+        tx.send(DaemonCommand::Shutdown).await.unwrap();
+        tokio::select! {
+            biased;
+            _ = refresh.finished() => panic!("scan timer preempted a ready shutdown"),
+            cmd = rx.recv() => assert!(matches!(cmd, Some(DaemonCommand::Shutdown))),
+        }
+        refresh.until = Some(now);
+        tokio::time::timeout(Duration::from_secs(1), refresh.finished())
+            .await
+            .unwrap();
+        refresh.until = None;
+        assert!(refresh.start(tokio::time::Instant::now()));
+    }
 
     #[test]
     fn active_peer_remains_sendable_without_advertisements() {
