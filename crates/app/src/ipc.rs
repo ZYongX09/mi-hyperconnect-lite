@@ -853,7 +853,8 @@ fn is_dev_build_path(path: &Path) -> bool {
 }
 
 fn is_safe_old_exe_to_delete(old_exe: &Path, current_exe: &Path) -> bool {
-    if paths_refer_to_same_exe(old_exe, current_exe) {
+    // Linux launchers and package managers can own separate, versioned rollback copies.
+    if cfg!(target_os = "linux") || paths_refer_to_same_exe(old_exe, current_exe) {
         return false;
     }
     let Ok(meta) = std::fs::symlink_metadata(old_exe) else {
@@ -1086,8 +1087,7 @@ fn force_stop_windows_pids(targets: &[(u32, PathBuf)]) {
 /// If an older version of Mi HyperConnect Lite is currently running as the
 /// background daemon, gracefully shut it down over IPC (falling back to
 /// stopping its exact process on Windows), wait for the daemon mutex to
-/// release, and delete the superseded old executable so the new version
-/// fully takes over the tray icon and background service.
+/// release and take over the tray. Linux keeps the previous installation intact.
 pub fn takeover_older_daemon_if_needed() -> bool {
     let Some(ep) = load_endpoint() else {
         return false;
@@ -1686,9 +1686,11 @@ mod tests {
         assert!(!is_safe_old_exe_to_delete(&new_exe, &new_exe));
         assert!(!is_safe_old_exe_to_delete(&other_exe, &new_exe));
         assert!(!is_safe_old_exe_to_delete(&dev_exe, &new_exe));
-        assert!(is_safe_old_exe_to_delete(&old_exe, &new_exe));
-        assert!(remove_old_exe_with_retry(&old_exe, &new_exe));
-        assert!(!old_exe.exists());
+        let cleanup = !cfg!(target_os = "linux");
+        assert_eq!(is_safe_old_exe_to_delete(&old_exe, &new_exe), cleanup);
+        assert_eq!(remove_old_exe_with_retry(&old_exe, &new_exe), cleanup);
+        assert_eq!(old_exe.exists(), !cleanup);
+        assert!(new_exe.exists());
         assert!(dev_exe.exists());
 
         let _ = std::fs::remove_dir_all(&root);

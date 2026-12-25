@@ -238,8 +238,7 @@ fn main() -> Result<()> {
 
     // Normal launch / --settings: single settings window instance.
     if cli.preview_step.is_none() {
-        // If an older version's daemon/tray is still running, shut it down and clean up its exe
-        // before acquiring the settings lock so the newly launched binary fully takes over.
+        // Take over the tray before acquiring the settings lock.
         let _ = ipc::takeover_older_daemon_if_needed();
         let Some(_settings_guard) = single_instance::acquire_settings() else {
             let _ = win32_window::focus_existing_window_by_title("小米互联轻量版");
