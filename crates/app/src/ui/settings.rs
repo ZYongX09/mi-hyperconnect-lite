@@ -320,7 +320,6 @@ impl MiApp {
             ui.ctx().request_repaint();
         }
         ui.add_space(12.0);
-        heading(ui, "接收文件夹");
         self.directory_settings(ui);
         dirty
     }
@@ -724,16 +723,26 @@ impl MiApp {
         let context = ui.ctx().clone();
         let ctx = &context;
         let width = ui.available_width();
-        let c1 = group(ui, 130.0);
+        let c1 = group(ui, 110.0);
         let pad = 16.0_f32;
         let inner_w = width - pad * 2.0;
 
+        let mut title = c1.left_top() + vec2(pad, 18.0);
+        let icon = Rect::from_center_size(title + vec2(10.0, 0.0), Vec2::splat(20.0));
+        if artwork::paint(ui, "folder", icon) {
+            title.x += 26.0;
+        }
+        let label = if self.dir_exists {
+            "接收文件夹"
+        } else {
+            "接收文件夹（收到文件时创建）"
+        };
         ui.painter().text(
-            Pos2::new(c1.left() + pad, c1.top() + 18.0),
+            title,
             Align2::LEFT_CENTER,
-            "保存位置",
+            fit_line(ui, label, c1.right() - pad - 80.0 - title.x, 13.0),
             FontId::proportional(13.0),
-            TEXT_PRIMARY,
+            if self.dir_exists { TEXT_PRIMARY } else { AMBER },
         );
         let open_rect = Rect::from_min_size(
             Pos2::new(c1.right() - pad - 72.0, c1.top() + 6.0),
@@ -804,25 +813,12 @@ impl MiApp {
             self.save_config(ctx);
         }
 
-        let exists = self.dir_exists;
-        ui.painter().text(
-            Pos2::new(c1.left() + pad, c1.top() + 78.0),
-            Align2::LEFT_CENTER,
-            if exists {
-                "接收的文件将保存在这里"
-            } else {
-                "收到文件时会自动创建文件夹"
-            },
-            FontId::proportional(10.8),
-            if exists { TEXT_MUTED } else { AMBER },
-        );
-
         let presets = self.dir_presets.clone();
         let gap = 6.0_f32;
         let pw = (inner_w - gap * 3.0) / 4.0;
         for (i, (label, path)) in presets.into_iter().enumerate() {
             let pr = Rect::from_min_size(
-                Pos2::new(c1.left() + pad + i as f32 * (pw + gap), c1.top() + 94.0),
+                Pos2::new(c1.left() + pad + i as f32 * (pw + gap), c1.top() + 74.0),
                 Vec2::new(pw, 24.0),
             );
             if paint_preset_button(ui, pr, label, ("preset_dir", i)).clicked() {

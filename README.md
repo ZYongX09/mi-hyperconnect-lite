@@ -53,6 +53,8 @@
 
 ```sh
 mi-hyperconnect --preview-step 10  # 互联设置
+mi-hyperconnect --preview-step 14  # 剪贴板同步范围
+mi-hyperconnect --preview-step 15  # 局域网电脑互传（实验性，默认关闭）
 mi-hyperconnect --preview-step 6   # 预选文件的独立发送窗口
 mi-hyperconnect --preview-step 8   # Linux 手动收件（模拟请求）
 ```
@@ -130,6 +132,8 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 | :--- | :---: | :---: |
 | 局域网 mDNS 发现 / 多设备同时在线 | ✅ | ✅ |
 | 局域网双向互传 / 跨设备剪贴板 | ✅ | ✅ |
+| 剪贴板定向同步 | 所有设备 / 仅指定设备 | 所有设备 / 仅指定设备 |
+| 局域网电脑互传 | 实验性，默认关闭 | 实验性，默认关闭 |
 | 尝试将局域网套接字绑定到网卡 | `IP_UNICAST_IF` | `SO_BINDTODEVICE`（失败时保留源地址绑定） |
 | 接入手机临时 SoftAP 接收文件 | `wlanapi.dll` | NetworkManager（D-Bus，需兼容的无线网卡和频段） |
 | `Zone.Identifier`（Mark-of-the-Web）安全标记 | ✅（NTFS） | — |
@@ -186,7 +190,7 @@ Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-rende
 - `mi-hyperconnect --send-ui [文件或文件夹...]`：打开浅色「发送文件」窗口（支持拖拽、多选合并与多设备选择）
 - `mi-hyperconnect --status`：打印配置、账号和本次 3 秒 mDNS 查询发现的设备，不代表后台已连接的设备数。发送窗口会合并仍在线的已认证会话与附近设备；打开窗口自动刷新，连续点击合并为一次查询，不阻塞收件或退出。
 - `mi-hyperconnect --send <文件...>`：直发文件到局域网首个小米设备（无界面 CLI）
-- `mi-hyperconnect --preview-step 1|2|3|4|5|6|7`：用示例数据预览登录、设置、启动、诊断、发送队列、独立发送或更新窗口。`9` 预览 Star 提示（Windows 也可用 `8`）；`10`、`11`、`12`、`13` 分别预览设置主页、扫码、通用、关于与帮助。
+- `mi-hyperconnect --preview-step 1|2|3|4|5|6|7`：用示例数据预览登录、设置、启动、诊断、发送队列、独立发送或更新窗口。`9` 预览 Star 提示（Windows 也可用 `8`）；`10`、`11`、`12`、`13` 分别预览设置主页、扫码、通用、关于与帮助。`14` 和 `15` 预览[剪贴板同步范围与电脑互传](docs/desktop-ui.md)。
 - `mi-hyperconnect --preview-step 8`（Linux）：用模拟请求测试收件确认窗口，不接收真实文件。关闭「自动接收文件」时，即使设置窗口已关闭，后台也会逐批询问。仅点击「接收」才会接收；拒绝、按 Esc、关闭窗口、超过 60 秒或无法显示窗口均不会放行。
 
 ---

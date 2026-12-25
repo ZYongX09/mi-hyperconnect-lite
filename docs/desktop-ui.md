@@ -10,7 +10,7 @@
 python3 scripts/import-hyperconnect-art.py "$HOME/Downloads/HyperConnect_AI.exe"
 ```
 
-只支持 [评估报告](hyperconnect-linux.md) 所列 x64 2.0.6.644 样本。脚本按安装包和 ASAR 摘要固定版本，在 `${XDG_DATA_HOME:-$HOME/.local/share}/mi-hyperconnect-lite/artwork/hc644/` 生成本地 PNG。不会运行安装包、前端脚本或 Windows 插件。已有旧版素材时，在命令末尾添加 `--add-missing`，只补齐缺失图片，不覆盖已有文件。该目录不属于本仓库的 MIT 许可分发物，请勿提交。
+只支持 [评估报告](hyperconnect-linux.md) 所列 x64 2.0.6.644 样本。脚本按安装包和 ASAR 摘要固定版本，在 `${XDG_DATA_HOME:-$HOME/.local/share}/mi-hyperconnect-lite/artwork/hc644/` 生成 31 张本地 PNG（含窗口、托盘、文件夹、导航、默认头像及操作图形）。不会运行安装包、前端脚本或 Windows 插件。已有旧版素材时，在命令末尾添加 `--add-missing`，只补齐缺失图片，不覆盖已有文件。该目录不属于本仓库的 MIT 许可分发物，请勿提交。
 
 原生窗口和托盘分别使用 `launcher.png`（`smart_share.ico` 中与主程序资源相同的 256px 帧）、`transfer.png`（`midrop_logo.ico` 的 256px 帧）和 `tray.png`（`resources/tray/tray-icon.png`，48px）。菜单的打开与发送操作分别选用应用和互传图标。Linux 应用菜单可将个人 `.desktop` 文件的 `Icon=` 设为 `launcher.png` 的绝对路径；Wayland 按 app-id 查找图标的桌面还可在用户图标主题中注册 `mi-hyperconnect`、`mi-hyperconnect-update`、`mi-hyperconnect-send` 和 `mi-hyperconnect-receive`。导入脚本不改桌面配置。
 
@@ -26,6 +26,7 @@ python3 scripts/import-hyperconnect-art.py "$HOME/Downloads/HyperConnect_AI.exe"
 | 5、6 | 可编辑的发送队列、带预选文件的独立发送窗口 |
 | 8 | Linux 手动收件确认；Windows 保留原有 Star 演示 |
 | 10、12、13 | 互联设置、通用、关于与帮助 |
+| 14、15 | 剪贴板同步范围、局域网电脑互传（实验性） |
 
 ```sh
 mi-hyperconnect --preview-step 8
@@ -34,6 +35,11 @@ mi-hyperconnect --preview-step 10
 ```
 
 每次单独运行一条。预览使用合成数据，不代表真实设备、速度或当前开关状态。正常使用时，`--settings` 打开设置；`--send-ui` 可添加文件、文件夹、拖入文件或点击设备球选择文件；`--send-ui <文件路径>` 显示独立发送窗口。切换版本前先结束传输，并在托盘退出旧后台，以免两个不同版本共享同一 IPC 和账号配置。Linux 后台接管保留旧程序文件，不等于能同时运行两个版本。
+
+## 2.4.5 的两个新设置
+
+- **互联设置 → 剪贴板同步范围**：保持原先的全局开关；旧配置默认同步所有已连接设备。切到“仅指定设备”后按保存的列表双向同步，列表为空时不收发。全选在线只选已经连接的设备，不把仅被发现的设备算作在线。设备选择沿用上游实例标识或名称匹配，不替代会话认证；同名设备和更名后需复核勾选状态。
+- **互联设置 → 局域网电脑互传（实验性）**：默认关闭；只有在可信局域网中、两台设备均有需要时再开启。此开关不改变自动接收设置。启用后，已登录且运行服务的电脑尝试监听 UDP 并请求 mDNS 注册；这个状态不表示另一台电脑已经发现它。关闭后停止该监听与注册，取消在途的电脑连接，保留手机互传。界面预览中的开关只影响示例数据。
 
 ## 核对基准与差异
 
