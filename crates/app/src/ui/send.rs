@@ -72,15 +72,17 @@ fn text_button(ui: &Ui, rect: Rect, title: &str, pill: bool) -> bool {
 fn summary(ui: &Ui, side: Rect, files: &[PathBuf], preview: bool) {
     let Some(path) = files.first() else { return };
     let file = name(path);
+    let meta = if preview { None } else { path.metadata().ok() };
+    let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
     let detail = if files.len() > 1 {
         format!("{} 个文件", files.len())
     } else if preview {
         size_text(1_310_720)
     } else {
-        match path.metadata() {
-            Ok(m) if m.is_dir() => "文件夹".into(),
-            Ok(m) => size_text(m.len()),
-            Err(_) => "文件不可用".into(),
+        match meta {
+            Some(m) if m.is_dir() => "文件夹".into(),
+            Some(m) => size_text(m.len()),
+            None => "文件不可用".into(),
         }
     };
     let width = (side.width() - 48.0).max(66.0);
@@ -120,7 +122,12 @@ fn summary(ui: &Ui, side: Rect, files: &[PathBuf], preview: bool) {
     let top =
         center.y - (128.0 + galley.size().y + if detail.is_empty() { 0.0 } else { 22.0 }) * 0.5;
     let rect = Rect::from_center_size(pos2(center.x, top + 60.0), Vec2::splat(88.0));
-    FileKind::for_name(&file).paint(ui, rect);
+    let kind = if is_dir {
+        FileKind::Folder
+    } else {
+        FileKind::for_name(&file)
+    };
+    kind.paint(ui, rect);
     let line_bottom = top + 128.0 + galley.size().y;
     ui.painter()
         .galley(pos2(center.x, top + 128.0), galley, TEXT_PRIMARY);
@@ -423,7 +430,7 @@ impl MiApp {
                             row.left_center() + vec2(15.0, 0.0),
                             Vec2::splat(30.0),
                         );
-                        FileKind::for_name(&file).paint(ui, icon);
+                        let mut kind = FileKind::for_name(&file);
                         let meta = if self.preview_mode {
                             size_text(if file.ends_with(".pdf") {
                                 1_310_720
@@ -432,11 +439,15 @@ impl MiApp {
                             })
                         } else {
                             match path.metadata() {
-                                Ok(m) if m.is_dir() => "文件夹".into(),
+                                Ok(m) if m.is_dir() => {
+                                    kind = FileKind::Folder;
+                                    "文件夹".into()
+                                }
                                 Ok(m) => crate::daemon::format_bytes(m.len()),
                                 Err(_) => "文件不可用".into(),
                             }
                         };
+                        kind.paint(ui, icon);
                         let text = super::fit_line(ui, &file, row.width() - 62.0, 13.0);
                         label(
                             ui,
@@ -462,13 +473,13 @@ impl MiApp {
                             let x = ui
                                 .interact(rect, ui.id().with(("remove", path)), Sense::click())
                                 .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            label(
+                            artwork::glyph(
                                 ui,
+                                "x",
                                 rect.center(),
-                                Align2::CENTER_CENTER,
-                                "×",
                                 16.0,
                                 if x.hovered() { RED } else { TEXT_SECONDARY },
+                                "×",
                             );
                             if x.clicked() {
                                 remove = Some(i);
@@ -533,18 +544,14 @@ impl MiApp {
                 let center = area.center() - vec2(0.0, 24.0);
                 ui.painter()
                     .circle_filled(center, 32.0, if *success { BLUE } else { RED });
-                if *success {
-                    ui.painter().add(egui::Shape::line(
-                        vec![
-                            center + vec2(-13.0, 0.0),
-                            center + vec2(-4.0, 9.0),
-                            center + vec2(14.0, -10.0),
-                        ],
-                        Stroke::new(3.5_f32, Color32::WHITE),
-                    ));
-                } else {
-                    label(ui, center, Align2::CENTER_CENTER, "×", 32.0, Color32::WHITE);
-                }
+                artwork::glyph(
+                    ui,
+                    if *success { "check" } else { "x" },
+                    center,
+                    36.0,
+                    Color32::WHITE,
+                    if *success { "✓" } else { "×" },
+                );
                 label(
                     ui,
                     center + vec2(0.0, 56.0),
@@ -720,14 +727,7 @@ impl MiApp {
                         if resp.hovered() {
                             ui.painter().circle_filled(close.center(), 14.0, RULE);
                         }
-                        label(
-                            ui,
-                            close.center(),
-                            Align2::CENTER_CENTER,
-                            "×",
-                            18.0,
-                            TEXT_SECONDARY,
-                        );
+                        artwork::glyph(ui, "x", close.center(), 18.0, TEXT_SECONDARY, "×");
                         if resp.clicked() {
                             self.close_or_hide(ctx);
                         }
@@ -745,7 +745,18 @@ impl MiApp {
                     vec2(84.0, 28.0),
                 );
                 let device = format!("本机名称：{}", self.config.device_name);
-                let left = footer.left_center() + vec2(20.0, 0.0);
+                let mut left = footer.left_center() + vec2(20.0, 0.0);
+                if !compact
+                    && footer.width() > 310.0
+                    && artwork::tinted(
+                        ui,
+                        "monitor",
+                        Rect::from_center_size(left + vec2(8.0, 0.0), Vec2::splat(16.0)),
+                        TEXT_SECONDARY,
+                    )
+                {
+                    left.x += 22.0;
+                }
                 let shown = super::fit_line(ui, &device, button.left() - left.x - 8.0, 12.0);
                 label(
                     ui,

@@ -334,20 +334,25 @@ impl eframe::App for Dialog {
                     let strip = Rect::from_min_max(pos(288.0, 76.0), pos(328.0, 77.0));
                     ui.painter()
                         .rect_filled(strip, 0.0, Color32::WHITE.gamma_multiply(fade));
-                    let fg = if close.is_pointer_button_down_on() {
+                    let alpha = if close.has_focus() { 1.0 } else { fade };
+                    let ink = if close.is_pointer_button_down_on() {
                         Color32::from_rgb(255, 51, 65)
                     } else {
-                        Color32::from_gray(163)
+                        Color32::from_gray(102)
                     };
-                    for dy in [-4.33, 4.33] {
-                        let d = Vec2::new(4.33, dy);
-                        ui.painter().line_segment(
-                            [center - d, center + d],
-                            Stroke::new(
-                                1.33_f32,
-                                fg.gamma_multiply(if close.has_focus() { 1.0 } else { fade }),
-                            ),
-                        );
+                    if !artwork::tinted(
+                        ui,
+                        "card-close",
+                        Rect::from_center_size(center, Vec2::new(17.0, 16.0)),
+                        ink.gamma_multiply(alpha),
+                    ) {
+                        for dy in [-4.33, 4.33] {
+                            let d = Vec2::new(4.33, dy);
+                            ui.painter().line_segment(
+                                [center - d, center + d],
+                                Stroke::new(1.33_f32, ink.gamma_multiply(alpha * 0.6)),
+                            );
+                        }
                     }
                 }
                 if reject || close.clicked() {

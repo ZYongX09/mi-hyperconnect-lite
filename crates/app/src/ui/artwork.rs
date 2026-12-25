@@ -28,6 +28,10 @@ fn load(ctx: &egui::Context, name: &'static str) -> Option<TextureHandle> {
 }
 
 pub(super) fn paint(ui: &Ui, name: &'static str, rect: Rect) -> bool {
+    tinted(ui, name, rect, Color32::WHITE)
+}
+
+pub(super) fn tinted(ui: &Ui, name: &'static str, rect: Rect, tint: Color32) -> bool {
     let key = egui::Id::new(("artwork", name));
     let texture = ui
         .ctx()
@@ -42,7 +46,7 @@ pub(super) fn paint(ui: &Ui, name: &'static str, rect: Rect) -> bool {
             texture.id(),
             rect,
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
+            tint,
         );
         true
     } else {
@@ -50,9 +54,34 @@ pub(super) fn paint(ui: &Ui, name: &'static str, rect: Rect) -> bool {
     }
 }
 
+pub(super) fn glyph(
+    ui: &Ui,
+    name: &'static str,
+    center: Pos2,
+    side: f32,
+    tint: Color32,
+    fallback: &str,
+) {
+    if !tinted(
+        ui,
+        name,
+        Rect::from_center_size(center, Vec2::splat(side)),
+        tint,
+    ) {
+        ui.painter().text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            fallback,
+            FontId::proportional(side),
+            tint,
+        );
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum FileKind {
+    Folder,
     Picture,
     Video,
     Music,
@@ -104,6 +133,7 @@ impl FileKind {
 
     pub(super) fn paint(self, ui: &Ui, rect: Rect) {
         let (name, label, color) = match self {
+            Self::Folder => ("folder", "DIR", [255, 181, 43]),
             Self::Picture => ("picture", "IMG", [132, 130, 255]),
             Self::Video => ("video", "▶", [132, 130, 255]),
             Self::Music => ("music", "♪", [48, 205, 144]),

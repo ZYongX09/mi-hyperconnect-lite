@@ -1276,17 +1276,7 @@ impl MiApp {
                     let close_resp = ui
                         .interact(close_rect, ui.id().with("star_prompt_close"), Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    ui.painter().text(
-                        close_rect.center(),
-                        Align2::CENTER_CENTER,
-                        "×",
-                        FontId::proportional(16.0),
-                        if close_resp.hovered() {
-                            TEXT_PRIMARY
-                        } else {
-                            TEXT_MUTED
-                        },
-                    );
+                    artwork::glyph(ui,"x",close_rect.center(),16.0,if close_resp.hovered() {TEXT_PRIMARY} else {TEXT_MUTED},"×");
                     if close_resp.clicked() {
                         snooze = true;
                     }
@@ -2583,20 +2573,18 @@ fn chrome(ui: &mut egui::Ui, _frame: &eframe::Frame, row: Rect, native: bool, ti
         ui.painter()
             .circle_filled(close.center(), 14.0, Color32::from_black_alpha(14));
     }
-    for y in [-5.0, 5.0] {
-        let v = Vec2::new(5.0, y);
-        ui.painter().line_segment(
-            [close.center() - v, close.center() + v],
-            Stroke::new(
-                1.4_f32,
-                if r.hovered() {
-                    TEXT_PRIMARY
-                } else {
-                    TEXT_SECONDARY
-                },
-            ),
-        );
-    }
+    artwork::glyph(
+        ui,
+        "x",
+        close.center(),
+        18.0,
+        if r.hovered() {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        },
+        "×",
+    );
     r.clicked()
 }
 
@@ -2996,6 +2984,9 @@ fn draw_device_icon(ui: &egui::Ui, rect: Rect, device_type: u32, connected: bool
 }
 
 fn draw_default_avatar(ui: &egui::Ui, rect: Rect) {
+    if artwork::paint(ui, "avatar", rect) {
+        return;
+    }
     let c = rect.center();
     let rad = rect.width() * 0.5;
     ui.painter()

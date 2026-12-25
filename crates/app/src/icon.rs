@@ -164,6 +164,12 @@ mod tests {
         assert_eq!(prev.len(), 16 * 16 * 4);
         assert_eq!(&prev[..4], &[4, 5, 6, 255]);
         assert!(Role::Tray.pixels(48, |_| None).is_none());
-        assert!(build_brand_rgba(48).chunks_exact(4).any(|p| p[3] != 0));
+        assert!(
+            build_brand_rgba(48)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[3] != 0)
+        );
     }
 }

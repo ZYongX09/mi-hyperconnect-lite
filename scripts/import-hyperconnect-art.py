@@ -74,26 +74,59 @@ def read_assets(archive, output):
     render('badge', member('assets/icons/midrop-badge.svg'), 64)
     render('intro', member('dist/assets/unauth-slide-transfer-D-F6NKSs.svg'), 840)
 
-    # This build inlines the file art as SVGs consisting solely of groups and literal paths.
+    render('folder', member('dist/assets/folder-CTDbanOu.svg'), 192)
     text = member('dist/assets/index-Gip6Zao7.js').decode('utf-8')
-    icons = text[text.index('const Oht=e=>'):text.index(',qht={word:')]
-    names = ['excel', 'music', 'pdf', 'picture', 'ppt', 'txt', 'unknown', 'video', 'word', 'zip']
-    chunks = icons.split('=e=>d.createElement("svg",')[1:]
-    for name, chunk in zip(names, chunks, strict=True):
+    card = member('dist/assets/AdaptiveNotificationCard-DplTvt01.js').decode('utf-8')
+
+    # Only literal geometry is read; no script or event attributes are evaluated.
+    def shapes(svg, source):
+        for tag, raw in re.findall(r'"(path|circle|rect|line)",\{([^{}]+)\}', source):
+            node = ET.SubElement(svg, tag)
+            for key, value in re.findall(r'(\w+):("[^"]*"|[.\d]+)', raw):
+                if key in ('d', 'fill', 'stroke', 'strokeWidth', 'strokeLinecap', 'strokeOpacity',
+                           'fillOpacity', 'fillRule', 'clipRule', 'cx', 'cy', 'r', 'x', 'y',
+                           'x1', 'x2', 'y1', 'y2', 'width', 'height', 'rx', 'ry'):
+                    attr = re.sub('[A-Z]', lambda m: '-' + m.group().lower(), key)
+                    value = value.strip('"')
+                    node.set(attr, 'white' if value == 'currentColor' else value)
+            if tag == 'path' and not node.get('d'):
+                raise ValueError('Invalid icon path')
+        if not len(svg):
+            raise ValueError('Missing icon geometry')
+        return ET.tostring(svg)
+
+    def component(bundle, symbol, name, width, height=None):
+        start = bundle.index(symbol + '=>')
+        src = bundle[start:bundle.index('))', start) + 2]
+        height = height or width
+        svg = ET.Element('svg', xmlns='http://www.w3.org/2000/svg', fill='none',
+                         viewBox=f'0 0 {width} {height}', width=str(width), height=str(height))
+        render(name, shapes(svg, src), width * 4)
+
+    for name, symbol in [('excel', 'Oht'), ('music', 'Fht'), ('pdf', 'jht'), ('picture', 'N2e'),
+                         ('ppt', 'Hht'), ('txt', 'Bht'), ('unknown', 'Uht'), ('video', 'zht'),
+                         ('word', '$ht'), ('zip', 'Vht')]:
+        start = text.index(symbol + '=e=>d.createElement("svg"')
+        stop = text.index(',qht={word:', start)
+        next_icon = re.search(r',[$\w]+=e=>d.createElement\("svg"', text[start:stop])
+        src = text[start:start + next_icon.start()] if next_icon else text[start:stop]
         svg = ET.Element('svg', xmlns='http://www.w3.org/2000/svg', viewBox='0 0 48 48',
                          width='48', height='48', fill='none')
-        for raw in re.findall(r'createElement\("path",\{([^{}]+)\}', chunk):
-            path = ET.SubElement(svg, 'path')
-            for key, value in re.findall(r'(\w+):("[^"]*"|[.\d]+)', raw):
-                if key in ('d', 'fill', 'stroke', 'strokeWidth', 'strokeLinecap',
-                           'fillOpacity', 'fillRule', 'clipRule'):
-                    attr = re.sub('[A-Z]', lambda m: '-' + m.group().lower(), key)
-                    path.set(attr, value.strip('"'))
-            if not path.get('d'):
-                raise ValueError(f'Invalid SVG path: {name}')
-        if not len(svg):
-            raise ValueError(f'Missing artwork: {name}')
-        render(name, ET.tostring(svg), 192)
+        render(name, shapes(svg, src), 192)
+
+    component(text, 'udt=e', 'interconnect', 22)
+    component(text, 'ddt=e', 'midrop', 22)
+    component(text, 'Fdt=e', 'settings', 20)
+    component(text, 'zlt=e', 'avatar', 28)
+    component(card, 'K=i', 'card-close', 17, 16)
+    for name in ('chevron-right', 'chevron-left', 'info', 'x', 'check', 'monitor'):
+        end = text.index(f'Rn("{name}",')
+        start = text.rindex('const ', 0, end)
+        svg = ET.Element('svg', xmlns='http://www.w3.org/2000/svg', viewBox='0 0 24 24',
+                         width='24', height='24', fill='none', stroke='white',
+                         **{'stroke-width': '3' if name == 'check' else '2',
+                            'stroke-linecap': 'round', 'stroke-linejoin': 'round'})
+        render(name, shapes(svg, text[start:end]), 96)
 
 
 def main():

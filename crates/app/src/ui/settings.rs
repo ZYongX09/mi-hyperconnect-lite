@@ -76,6 +76,14 @@ fn link(ui: &Ui, rect: Rect, title: &str, color: Color32) -> bool {
 }
 
 fn nav_symbol(ui: &Ui, tab: Tab, r: Rect, fg: Color32) {
+    let icon = match tab {
+        Tab::Connect => "interconnect",
+        Tab::General => "settings",
+        Tab::About => "info",
+    };
+    if artwork::tinted(ui, icon, r, fg) {
+        return;
+    }
     let center = r.center();
     let line = Stroke::new(1.5_f32, fg);
     match tab {
@@ -213,7 +221,9 @@ impl MiApp {
             }
             let icon =
                 Rect::from_center_size(quick.left_center() + vec2(22.0, 0.0), Vec2::splat(20.0));
-            if !artwork::paint(ui, "badge", icon) {
+            if !artwork::tinted(ui, "midrop", icon, TEXT_SECONDARY)
+                && !artwork::paint(ui, "badge", icon)
+            {
                 draw_device_glyph(ui, icon.center(), 1, BLUE, 0.9);
             }
             ui.painter().text(
@@ -383,12 +393,13 @@ impl MiApp {
                 FontId::proportional(13.0),
                 if resp.hovered() { BLUE } else { TEXT_PRIMARY },
             );
-            ui.painter().text(
-                row.right_center() - vec2(16.0, 0.0),
-                Align2::RIGHT_CENTER,
-                "›",
-                FontId::proportional(18.0),
+            artwork::glyph(
+                ui,
+                "chevron-right",
+                row.right_center() - vec2(24.0, 0.0),
+                16.0,
                 TEXT_MUTED,
+                "›",
             );
             if resp.clicked() {
                 match i {
