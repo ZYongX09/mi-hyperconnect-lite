@@ -28,6 +28,21 @@ use tokio::sync::mpsc as tmpsc;
 
 type PeerKey = (Ipv4Addr, u16);
 
+fn send_targets<'a>(
+    discovered: impl Iterator<Item = &'a DeviceEndpoint>,
+    connected: impl Iterator<Item = &'a DeviceEndpoint>,
+) -> Vec<DeviceEndpoint> {
+    // mDNS can disappear during a Wi-Fi switch. Prefer the authenticated
+    // session's route and label over a new advertisement for the same endpoint.
+    let mut targets = BTreeMap::new();
+    for ep in connected.chain(discovered) {
+        targets
+            .entry((ep.ip, ep.port))
+            .or_insert_with(|| ep.clone());
+    }
+    targets.into_values().collect()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum DaemonCommand {
     StartQrLogin,
@@ -974,43 +989,28 @@ where
                 let (login_done_tx, mut login_done_rx) =
                     tmpsc::channel::<(u64, AccountRecord, Account)>(4);
 
-                let broadcast_devices =
-                    |map: &BTreeMap<String, DeviceEndpoint>, emit_fn: &dyn Fn(DaemonEvent)| {
-                        let mut dedup: BTreeMap<PeerKey, DeviceEndpoint> = BTreeMap::new();
-                        for ep in map.values() {
-                            dedup.entry((ep.ip, ep.port)).or_insert_with(|| ep.clone());
-                        }
-                        emit_fn(DaemonEvent::DevicesUpdated(dedup.into_values().collect()));
-                    };
+                let broadcast_devices = |map: &BTreeMap<String, DeviceEndpoint>,
+                                         pool: &BTreeMap<PeerKey, ConnectedPeer>| {
+                    let connected = pool.values().filter(|p| !p.session.is_closed()).map(|p| &p.endpoint);
+                    emit(DaemonEvent::DevicesUpdated(send_targets(map.values(), connected)));
+                };
 
-                let broadcast_connected =
-                    |pool: &BTreeMap<PeerKey, ConnectedPeer>, emit_fn: &dyn Fn(DaemonEvent)| {
-                        let keys: Vec<PeerKey> = pool.keys().copied().collect();
-                        emit_fn(DaemonEvent::ConnectedPeersUpdated(keys));
-                        if pool.is_empty() {
-                            emit_fn(DaemonEvent::SessionState(
-                                "后台服务运行中，正在监听附近设备…".into(),
-                            ));
-                        } else if let Some(first) = pool.values().next()
-                            && pool.len() == 1
-                        {
-                            let ep = &first.endpoint;
-                            emit_fn(DaemonEvent::SessionState(format!(
-                                "已连接：{} ({})",
-                                ep.name, ep.ip
-                            )));
-                        } else {
-                            let names: Vec<String> = pool
-                                .values()
-                                .map(|p| p.endpoint.name.clone())
-                                .collect();
-                            emit_fn(DaemonEvent::SessionState(format!(
-                                "已同时连接 {} 台设备：{}",
-                                pool.len(),
-                                names.join("、")
-                            )));
+                let broadcast_connected = |map: &BTreeMap<String, DeviceEndpoint>,
+                                           pool: &BTreeMap<PeerKey, ConnectedPeer>| {
+                    broadcast_devices(map, pool);
+                    let live: Vec<_> = pool.values().filter(|p| !p.session.is_closed()).map(|p| &p.endpoint).collect();
+                    let keys = live.iter().map(|ep| (ep.ip, ep.port)).collect();
+                    emit(DaemonEvent::ConnectedPeersUpdated(keys));
+                    let status = match live.as_slice() {
+                        [] => "后台服务运行中，正在监听附近设备…".into(),
+                        [ep] => format!("已连接：{} ({})", ep.name, ep.ip),
+                        peers => {
+                            let names: Vec<_> = peers.iter().map(|p| p.name.as_str()).collect();
+                            format!("已同时连接 {} 台设备：{}", peers.len(), names.join("、"))
                         }
                     };
+                    emit(DaemonEvent::SessionState(status));
+                };
 
                 let schedule_connect = |epoch: u64,
                                         ep: DeviceEndpoint,
@@ -1090,7 +1090,7 @@ where
                             tracing::warn!("peer disconnected: {name} ({}:{}): {reason}", key.0, key.1);
                             emit(DaemonEvent::Log(format!("设备 {name} 已断开：{reason}")));
                         }
-                        broadcast_connected(&sessions, &emit);
+                        broadcast_connected(&devices_by_instance, &sessions);
                         mdns_watcher.refresh();
                     }
 
@@ -1141,7 +1141,7 @@ where
                                             clipboard_task,
                                         },
                                     );
-                                    broadcast_connected(&sessions, &emit);
+                                    broadcast_connected(&devices_by_instance, &sessions);
                                 }
                                 Err(err) => {
                                     let attempts = connect_backoff.get(&key).map(|(n, _)| *n + 1).unwrap_or(1);
@@ -1193,6 +1193,7 @@ where
                             cb_state.last_img_hash.store(0, Ordering::Release);
                             cb_state.reset_baseline();
                             connecting.clear();
+                            broadcast_connected(&devices_by_instance, &sessions);
                             emit(DaemonEvent::AccountUpdated(Some(rec.clone())));
                             emit(DaemonEvent::QrStatus("登录成功，设备证书已签发。".into()));
                             emit(DaemonEvent::Log(format!(
@@ -1255,7 +1256,7 @@ where
                                     }
                                     device_last_seen.insert(ep.instance.clone(), Instant::now());
                                     devices_by_instance.insert(ep.instance.clone(), ep.clone());
-                                    broadcast_devices(&devices_by_instance, &emit);
+                                    broadcast_devices(&devices_by_instance, &sessions);
                                     if service_running
                                         && let Some((_, acc)) = &active_account
                                     {
@@ -1285,7 +1286,7 @@ where
                                             )));
                                             device_last_seen.remove(&instance);
                                             connect_backoff.remove(&key);
-                                            broadcast_devices(&devices_by_instance, &emit);
+                                            broadcast_devices(&devices_by_instance, &sessions);
                                         }
                                     }
                                 }
@@ -1331,7 +1332,6 @@ where
                                                 .collect();
                                         connect_backoff
                                             .retain(|key, _| retained_peers.contains(key));
-                                        broadcast_devices(&devices_by_instance, &emit);
                                     }
                                     if !new_ips.is_empty() {
                                         let stale: Vec<PeerKey> = sessions
@@ -1352,12 +1352,13 @@ where
                                         }
                                     }
                                     if sessions.is_empty() {
+                                        broadcast_devices(&devices_by_instance, &sessions);
                                         emit(DaemonEvent::ConnectedPeersUpdated(Vec::new()));
                                         emit(DaemonEvent::SessionState(
                                             "网络已切换，正在重新搜索设备…".into(),
                                         ));
                                     } else {
-                                        broadcast_connected(&sessions, &emit);
+                                        broadcast_connected(&devices_by_instance, &sessions);
                                     }
                                 }
                             }
@@ -1403,7 +1404,7 @@ where
                                     }
                                     device_last_seen.remove(&inst);
                                 }
-                                broadcast_devices(&devices_by_instance, &emit);
+                                broadcast_devices(&devices_by_instance, &sessions);
                             }
                             let changed = mdns_watcher.sync_interfaces(false);
                             if !changed && service_running && devices_by_instance.is_empty() {
@@ -1551,6 +1552,7 @@ where
                                         mi_core::warn_on_err!(store.remove(&rec.id), "删除本机账号凭证失败");
                                     }
                                     emit(DaemonEvent::AccountUpdated(None));
+                                    broadcast_devices(&devices_by_instance, &sessions);
                                     emit(DaemonEvent::ConnectedPeersUpdated(Vec::new()));
                                     emit(DaemonEvent::SessionState("未登录".into()));
                                     emit(DaemonEvent::Log("已退出当前小米账号并清理本机证书。".into()));
@@ -1576,7 +1578,7 @@ where
                                             devices_by_instance.insert(ep.instance.clone(), ep);
                                         }
                                     }
-                                    broadcast_devices(&devices_by_instance, &emit);
+                                    broadcast_devices(&devices_by_instance, &sessions);
                                     if service_running
                                         && let Some((_, acc)) = &active_account
                                     {
@@ -3235,6 +3237,38 @@ mod win_clip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_peer_remains_sendable_without_advertisements() {
+        let phone =
+            DeviceEndpoint::new(Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 3), 4100);
+        assert_eq!(
+            send_targets(std::iter::empty(), std::iter::once(&phone)),
+            [phone]
+        );
+        assert!(send_targets(std::iter::empty(), std::iter::empty()).is_empty());
+    }
+
+    #[test]
+    fn live_route_wins_over_duplicates_without_hiding_other_devices() {
+        let mut phone =
+            DeviceEndpoint::new(Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 3), 4100);
+        phone.name = "Phone".into();
+        let mut advert = phone.clone();
+        advert.local_ip = Ipv4Addr::new(10, 0, 0, 4);
+        advert.name = "Other name".into();
+        let mut tablet = phone.clone();
+        tablet.port += 1;
+        let advertised = [tablet.clone(), advert.clone(), advert.clone()];
+        assert_eq!(
+            send_targets(advertised.iter(), std::iter::once(&phone)),
+            [phone, tablet.clone()]
+        );
+        assert_eq!(
+            send_targets(advertised.iter(), std::iter::empty()),
+            [advert, tablet]
+        );
+    }
 
     #[test]
     fn expand_send_paths_recursively_collects_regular_files() {

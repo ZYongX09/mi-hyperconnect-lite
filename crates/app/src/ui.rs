@@ -975,19 +975,15 @@ impl MiApp {
             );
 
             child_ui.add_space(14.0);
-            let pill_text = if self.devices.is_empty() {
-                "纯 Rust 引擎就绪 · 剪贴板已开启".to_string()
-            } else {
-                format!(
-                    "在线可互传设备：{} 台 · 剪贴板{}",
-                    self.devices.len(),
-                    if self.config.clipboard_sync_enabled {
-                        "已开启"
-                    } else {
-                        "已关闭"
-                    }
-                )
-            };
+            let pill_text = format!(
+                "已连接 {} 台设备 · 剪贴板{}",
+                self.connected_peers.len(),
+                if self.config.clipboard_sync_enabled {
+                    "已开启"
+                } else {
+                    "已关闭"
+                }
+            );
             let pill_rect = Rect::from_center_size(
                 Pos2::new(child_rect.center().x, child_ui.cursor().top() + 14.0),
                 Vec2::new((child_rect.width() - 28.0).min(276.0), 28.0),
@@ -1721,7 +1717,11 @@ impl MiApp {
         let engine_label = if self.devices.is_empty() {
             "纯 Rust 就绪 · 等待设备发现".to_string()
         } else {
-            format!("纯 Rust 就绪 · 在线 {} 台设备", self.devices.len())
+            format!(
+                "附近 {} 台 · 已连接 {} 台",
+                self.devices.len(),
+                self.connected_peers.len()
+            )
         };
         let rows = [
             ("登录账号", acc_label, TEXT_PRIMARY),
@@ -2219,7 +2219,11 @@ impl MiApp {
             if self.devices.is_empty() {
                 "附近小米设备".to_string()
             } else {
-                format!("点击设备发送（在线 {} 台）", self.devices.len())
+                format!(
+                    "点击设备发送（已连接 {}/{}）",
+                    self.connected_peers.len(),
+                    self.devices.len()
+                )
             },
             FontId::proportional(13.0),
             TEXT_PRIMARY,
@@ -2291,7 +2295,6 @@ impl MiApp {
                         let total_row_w = chunk.len() as f32 * cell_w;
                         let start_x = grid_rect.center().x - total_row_w * 0.5;
                         for (c_idx, ep) in chunk.iter().enumerate() {
-                            let idx = r_idx * cols + c_idx;
                             let is_conn = self.connected_peers.contains(&(ep.ip, ep.port));
                             let cell_rect = Rect::from_min_size(
                                 Pos2::new(start_x + c_idx as f32 * cell_w, y),
@@ -2303,7 +2306,7 @@ impl MiApp {
                             let resp = ui
                                 .interact(
                                     cell_rect,
-                                    ui.id().with(("send_orb", idx)),
+                                    ui.id().with(("send_orb", ep.ip, ep.port, &ep.instance)),
                                     Sense::click(),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
