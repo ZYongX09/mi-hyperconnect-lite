@@ -15,7 +15,7 @@
 | Electron | `package.json` 为 `2.0.6-644.production`，入口 `dist-electron/quickLock.js`；业务主包 `dist-electron/main.js` |
 | 原生宿主 | `resources/native-interconnect/win32/manifest.json` 声明 `@mi/native-interconnect-win32`、`1.2.0-43`、`protocolVersion: 1.0`、`MiPcContinuity.exe`。这是本机宿主接口版本，不是手机协议版本。 |
 
-核对了主进程脚本、渲染主包、样式、账号、收件和发送组件的 ASAR 内部摘要。67 个外置伴随文件中，11 个 DLL / Node 插件与包内声明有差异，其中解析器对 `DataStorage.dll` 提示可能是打包后签名。没有把这些文件当作可信执行依赖。摘要是样本定位，不是厂商签名或完整供应链的验证。所有包、脚本副本、图片和分析数据库仅留在本机，未随本文提交。
+核对了主进程脚本、渲染主包、样式、账号、收件和发送组件的 ASAR 内部摘要。67 个外置伴随文件中，11 个 DLL / Node 插件与包内声明有差异，其中解析器对 `DataStorage.dll` 提示可能是打包后签名。没有把这些文件当作可信执行依赖。摘要是样本定位，不是厂商签名或完整供应链的验证。本 fork 仅收录了提取或渲染的 [31 张可选界面图片](../artwork/hc644/)。安装包、ASAR、脚本副本、原生模块和分析数据库均未提交。
 
 ## 2. 先分开三层
 

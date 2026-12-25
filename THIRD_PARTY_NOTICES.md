@@ -38,7 +38,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-No proprietary Xiaomi binaries, DLLs, SDKs, or copyrighted assets are included in this repository or its release packages.
+## Optional HyperConnect artwork
+
+This fork includes 31 optional PNGs in [artwork/hc644](artwork/hc644/), extracted or rendered from Xiaomi HyperConnect for Windows 2.0.6.644. Xiaomi artwork and trademarks belong to their respective rights holders and are not licensed under this project's MIT license. This project grants no rights to those assets. No Xiaomi executables, DLLs, drivers or SDKs are included.
+
+The `check`, `chevron-left`, `chevron-right`, `info`, `monitor` and `x` PNGs are rasterized versions of [Lucide](https://github.com/lucide-icons/lucide) icons derived from Feather, with strokes adapted for tinting. See [LICENSE.lucide](artwork/hc644/LICENSE.lucide) for the ISC and MIT notices.
 
 ## skywind3000/kcp
 - Repository: https://github.com/skywind3000/kcp

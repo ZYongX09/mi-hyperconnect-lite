@@ -36,7 +36,7 @@
 > **非官方 / 合规与定位说明**
 > - 本项目为**个人开源、非商业**的独立协议兼容实现，与小米公司无任何隶属、授权或合作关系。
 > - 本 fork 的新版桌面界面与 Linux 补丁请从当前分支编译，或使用本仓库 Actions 中对应提交的产物。下方上游 Release、软件内更新和旧截图并不代表本分支。
-> - 仓库与 Release **不包含**任何小米官方闭源二进制、DLL、驱动或官方 Logo 商标资产；使用本项目自绘双向箭头图标（`docs/images/logo.svg`）。
+> - 本 fork 在 [artwork/hc644](artwork/hc644/) 提供 31 张可选界面图片，包含小米互联的图标和插图。[安装方法](docs/desktop-ui.md)无需 Windows 安装包。图片不内嵌到可执行文件中；项目不包含小米的程序、DLL 或驱动。
 > - **与旧版 `v1.4.x` 的明确边界**：旧版 `v1.4.x` 是基于官方 `MiPcContinuity.exe`（约 1 GB 安装体）的轻量外壳；自 `v2.0.0` 起已用 **Rust 原生协议栈** 重写（零官方闭源依赖，仅内置 `skywind3000/kcp` 单文件 C 实现 `ikcp.c`），**完全脱离原版独立运行**。若电脑仍安装原版小米互联，建议先停用/卸载原版，避免双服务端口与会话冲突。
 > - **官方来源与签名说明（杀毒软件误报说明）**：本项目仅通过 [GitHub Releases](https://github.com/Aurum807/mi-hyperconnect-lite/releases) 发布，无任何第三方下载站。因暂未购买商业代码签名证书，且应用内自动更新会调用临时脚本完成旧进程退出与覆盖重启，部分杀毒软件（如 **卡巴斯基**、Windows Defender 等）可能对新版本产生**启发式误报**或提示 SmartScreen。处理建议：先核对 Release 附带的 **`SHA256SUMS.txt`** 确认文件完整未被篡改；右键 `.zip` 属性勾选「解除锁定」后再解压，或将程序目录加入杀毒软件信任/排除列表；若应用内更新被拦截，可手动从 Releases 下载压缩包校验后覆盖。也可将误报文件提交至 [Kaspersky OpenTIP](https://opentip.kaspersky.com/) 反馈，或从源码本机编译。
 > - **隐私与最小权限**：账号凭证、设备私钥与配置保存在本机私有目录（`%LOCALAPPDATA%\aurum807\mi-hyperconnect-lite\`）。私有**文件**写入（`write_private_file_sync` / `open_private_append_file`）在 Windows 上会为该文件句柄设置受保护 DACL（`D:P(A;;FA;;;SY)(A;;FA;;;{sid})`，若设置失败会记录告警并继续），并拒绝符号链接/重解析点；Windows 下**目录**创建仅校验非重解析点，未单独对目录本身设置受保护 DACL（Linux/Unix 下目录为 `0700` 并校验属主与权限位，私有文件为 `0600`，支持架构上的追加文件附加 `O_NOFOLLOW | O_CLOEXEC`）。接收落盘的文件在 NTFS 分区自动写入 `Zone.Identifier`（Mark-of-the-Web，`ZoneId=3`）以保留 SmartScreen 提示。mDNS 发现会过滤虚拟/TUN/VPN/PPP/`198.18.0.0/15`/`192.168.49.0/24` 接口，仅绑定可用局域网 IPv4 接口；出站 LAN UDP/KCP 与 MiExpress TCP 绑定本机物理网卡 IPv4（Windows 附加 `IP_UNICAST_IF`）。**入站 MiExpress TCP** 监听 `0.0.0.0:0` 临时端口，但在 `accept` 层严格限制来源仅允许当前会话已认证对端 IPv4、本机地址/可用局域网接口（兼容 Clash/Mihomo 等本地透明代理）与 `198.18.0.0/15` fake-IP 代理来源，且每个分块仍经临时密钥 `AES-128-GCM` 认证加密。
@@ -221,8 +221,8 @@ Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-rende
 
 - 本项目为个人开源、非商业的独立实现，与小米科技有限责任公司无任何隶属或授权关系。
 - 「小米」「小米互联」等相关商标与版权归小米科技有限责任公司所有。
-- 本项目不包含任何小米官方专有二进制文件、DLL 或商标 Logo；作者不运营任何后端服务器，绝不向作者或第三方收集/上传文件、剪贴板或账号凭据，程序仅与同局域网/直连设备及小米官方登录/资料接口通信。
+- 本项目不包含小米官方可执行程序或 DLL；作者不运营任何后端服务器，绝不向作者或第三方收集/上传文件、剪贴板或账号凭据，程序仅与同局域网/直连设备及小米官方登录/资料接口通信。
 
 ## License
 
-[MIT](LICENSE)
+项目代码采用 [MIT](LICENSE) 许可。小米相关图片和商标不适用该许可，第三方图形的来源与许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md#optional-hyperconnect-artwork)。

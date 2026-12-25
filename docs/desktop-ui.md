@@ -2,7 +2,21 @@
 
 这是非官方 Rust 轻量版。版本号沿用工作区，使用 `mi-hyperconnect --version-verbose` 区分不同构建。不要用上游同版本下载包覆盖本 fork。项目仍能在不安装小米软件、不导入图片时独立运行。
 
-## 从本地安装包导入图片（可选）
+## 从仓库安装图片（可选）
+
+[artwork/hc644](../artwork/hc644/) 包含 31 张 PNG，无需下载或运行 Windows 安装包。程序从用户数据目录读取图片，不直接读取源码目录。Linux 使用 GNU coreutils 时，在仓库根目录运行以下命令，只补齐缺失文件：
+
+```sh
+(
+  umask 077
+  dst="${XDG_DATA_HOME:-$HOME/.local/share}/mi-hyperconnect-lite/artwork/hc644"
+  mkdir -p -- "$dst" && cp --update=none -- artwork/hc644/*.png artwork/hc644/LICENSE.lucide "$dst/"
+)
+```
+
+重新打开窗口即可加载图片。托盘图标在后台启动时加载，请等传输结束后再退出并重启后台。小米相关素材不适用项目的 MIT 许可，使用前请查看[第三方声明](../THIRD_PARTY_NOTICES.md#optional-hyperconnect-artwork)。
+
+## 从本地安装包重新提取（可选）
 
 仅用于有权使用的本地副本。Linux 需要 Python 3.11+、`7z` 和 `rsvg-convert`，在项目根目录运行：
 
@@ -10,7 +24,7 @@
 python3 scripts/import-hyperconnect-art.py "$HOME/Downloads/HyperConnect_AI.exe"
 ```
 
-只支持 [评估报告](hyperconnect-linux.md) 所列 x64 2.0.6.644 样本。脚本按安装包和 ASAR 摘要固定版本，在 `${XDG_DATA_HOME:-$HOME/.local/share}/mi-hyperconnect-lite/artwork/hc644/` 生成 31 张本地 PNG（含窗口、托盘、文件夹、导航、默认头像及操作图形）。不会运行安装包、前端脚本或 Windows 插件。已有旧版素材时，在命令末尾添加 `--add-missing`，只补齐缺失图片，不覆盖已有文件。该目录不属于本仓库的 MIT 许可分发物，请勿提交。
+只支持 [评估报告](hyperconnect-linux.md) 所列 x64 2.0.6.644 样本。脚本按安装包和 ASAR 摘要固定版本，在 `${XDG_DATA_HOME:-$HOME/.local/share}/mi-hyperconnect-lite/artwork/hc644/` 生成 31 张本地 PNG（含窗口、托盘、文件夹、导航、默认头像及操作图形）。不会运行安装包、前端脚本或 Windows 插件。已有旧版素材时，在命令末尾添加 `--add-missing`，只补齐缺失图片，不覆盖已有文件。
 
 原生窗口和托盘分别使用 `launcher.png`（`smart_share.ico` 中与主程序资源相同的 256px 帧）、`transfer.png`（`midrop_logo.ico` 的 256px 帧）和 `tray.png`（`resources/tray/tray-icon.png`，48px）。菜单的打开与发送操作分别选用应用和互传图标。Linux 应用菜单可将个人 `.desktop` 文件的 `Icon=` 设为 `launcher.png` 的绝对路径；Wayland 按 app-id 查找图标的桌面还可在用户图标主题中注册 `mi-hyperconnect`、`mi-hyperconnect-update`、`mi-hyperconnect-send` 和 `mi-hyperconnect-receive`。导入脚本不改桌面配置。
 
