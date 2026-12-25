@@ -26,7 +26,18 @@ use std::{
 };
 use tokio::sync::mpsc as tmpsc;
 
+mod recovery;
+use recovery::{ConnectReason, RecentPeers};
+
 type PeerKey = (Ipv4Addr, u16);
+
+struct ConnectResult {
+    epoch: u64,
+    endpoint: DeviceEndpoint,
+    profile: Option<String>,
+    recovered: bool,
+    result: Result<Session, String>,
+}
 
 fn send_targets<'a>(
     discovered: impl Iterator<Item = &'a DeviceEndpoint>,
@@ -152,6 +163,7 @@ impl Drop for SupervisedTask {
 
 struct ConnectedPeer {
     endpoint: DeviceEndpoint,
+    lan_profile: Option<String>,
     session: Session,
     events: tokio::sync::broadcast::Receiver<SessionEvent>,
     receive_task: SupervisedTask,
@@ -824,12 +836,51 @@ fn emit_send_terminal(
     })));
 }
 
+async fn network_profile(ep: &DeviceEndpoint) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        mi_core::transport::p2p_win::lan_profile(ep.local_ip, ep.ip).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ep;
+        None
+    }
+}
+
+async fn connect_for_send(
+    acc: &Account,
+    ep: DeviceEndpoint,
+    device_name: String,
+    high_speed: bool,
+    expected_id: Option<&str>,
+) -> Result<Session, String> {
+    let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+    let (_, result, _) = connect_with_p2p(
+        acc,
+        ep,
+        device_name,
+        high_speed,
+        &ConnectReason::Send,
+        cancelled,
+    )
+    .await;
+    let session = result?;
+    if expected_id.is_some() && session.peer_device_id() != expected_id {
+        let _ = session.close().await;
+        return Err("接收设备身份已改变，请重新选择设备".into());
+    }
+    Ok(session)
+}
+
 async fn connect_with_p2p(
     acc: &Account,
     mut ep: DeviceEndpoint,
     device_name: String,
     high_speed_transfer: bool,
-) -> (DeviceEndpoint, Result<Session, String>) {
+    reason: &ConnectReason,
+    cancelled: tokio::sync::watch::Receiver<bool>,
+) -> (DeviceEndpoint, Result<Session, String>, Option<String>) {
     let wlan = mi_core::transport::p2p_win::detect_wlan().await;
     #[cfg(target_os = "linux")]
     tracing::info!(
@@ -839,7 +890,8 @@ async fn connect_with_p2p(
             & mi_core::WifiCapabilities::SUPPORT_BAND_5G
             != 0),
     );
-    if let Some(ref w) = wlan
+    if !matches!(reason, ConnectReason::Recover(_))
+        && let Some(ref w) = wlan
         && let Some(wired_ip) = mi_core::discovery::prefer_other_interface_in_subnet(
             ep.ip,
             ep.local_ip,
@@ -861,9 +913,30 @@ async fn connect_with_p2p(
         prefer_p2p_upgrade: high_speed_transfer,
         ..Default::default()
     };
-    let res = Session::connect(acc, &ep, opts)
+    let profile = if matches!(reason, ConnectReason::Send) {
+        None
+    } else {
+        network_profile(&ep).await
+    };
+    if let ConnectReason::Recover(expected) = reason
+        && (!expected.on_network(profile.as_deref(), Instant::now())
+            || mi_core::transport::p2p_win::is_p2p_busy())
+    {
+        return (ep, Err("原网络尚未恢复".into()), None);
+    }
+    let res = Session::connect_cancellable(acc, &ep, opts, cancelled)
         .await
         .map_err(|e| format!("{e:#}"));
+    if let (ConnectReason::Recover(expected), Ok(sess)) = (reason, &res)
+        && !expected.matches(
+            sess.peer_device_id(),
+            network_profile(&ep).await.as_deref(),
+            Instant::now(),
+        )
+    {
+        let _ = sess.close().await;
+        return (ep, Err("已忽略身份或网络不匹配的历史设备".into()), None);
+    }
     if let Ok(ref sess) = res
         && let Some(w) = wlan
     {
@@ -873,7 +946,7 @@ async fn connect_with_p2p(
             w.mac_address,
         );
     }
-    (ep, res)
+    (ep, res, profile)
 }
 
 impl SharedClipboardState {
@@ -1351,9 +1424,8 @@ where
                 let mut account_epoch: u64 = 1;
                 let account_epoch_shared = Arc::new(AtomicU64::new(account_epoch));
                 let mut sessions: BTreeMap<PeerKey, ConnectedPeer> = BTreeMap::new();
-                let mut connecting: BTreeSet<PeerKey> = BTreeSet::new();
-                let mut active_connect_aborts: BTreeMap<PeerKey, tokio::task::AbortHandle> =
-                    BTreeMap::new();
+                let mut connecting: BTreeMap<PeerKey, tokio::sync::watch::Sender<bool>> = BTreeMap::new();
+                let mut recent = RecentPeers::default();
                 let mut active_send_aborts: Vec<tokio::task::AbortHandle> = Vec::new();
                 let mut last_manual_connect: Option<Instant> = None;
                 let mut connect_backoff: BTreeMap<PeerKey, (u32, Instant)> = BTreeMap::new();
@@ -1381,8 +1453,7 @@ where
                     },
                 );
 
-                let (connect_done_tx, mut connect_done_rx) =
-                    tmpsc::channel::<(u64, PeerKey, DeviceEndpoint, Result<Session, String>)>(16);
+                let (connect_done_tx, mut connect_done_rx) = tmpsc::channel::<ConnectResult>(16);
 
                 let (mut mdns_watcher, mut mdns_rx) = MdnsWatcher::start();
                 let mut net_check_tick = tokio::time::interval(Duration::from_secs(3));
@@ -1468,44 +1539,48 @@ where
                                         acc: &Account,
                                         cfg_arc: &Arc<Mutex<AppConfig>>,
                                         sessions_ref: &BTreeMap<PeerKey, ConnectedPeer>,
-                                        connecting_ref: &mut BTreeSet<PeerKey>,
-                                        connect_aborts_ref: &mut BTreeMap<PeerKey, tokio::task::AbortHandle>,
+                                        connecting_ref: &mut BTreeMap<PeerKey, tokio::sync::watch::Sender<bool>>,
                                         backoff_ref: &BTreeMap<PeerKey, (u32, Instant)>,
-                                        done_tx: &tmpsc::Sender<(u64, PeerKey, DeviceEndpoint, Result<Session, String>)>,
-                                        force: bool| {
+                                        reason: ConnectReason| {
+                    let force = matches!(reason, ConnectReason::Manual);
                     let key = (ep.ip, ep.port);
                     // Ignore the temporary Wi-Fi Direct SoftAP subnet (192.168.49.0/24) so
                     // we do not open a duplicate LAN session while a secondary P2P transfer runs.
                     if ep.ip.octets()[..3] == [192, 168, 49] {
                         return;
                     }
-                    if !force && connecting_ref.len() >= MAX_CONCURRENT_CONNECTS {
+                    if connecting_ref.len() >= MAX_CONCURRENT_CONNECTS || connecting_ref.contains_key(&key) {
                         return;
                     }
-                    if !force {
-                        if sessions_ref.contains_key(&key) || connecting_ref.contains(&key) {
-                            return;
-                        }
-                        if let Some((_, retry_after)) = backoff_ref.get(&key)
-                            && Instant::now() < *retry_after
-                        {
-                            return;
-                        }
-                    } else if connecting_ref.contains(&key) {
+                    if !force && (sessions_ref.contains_key(&key) || backoff_ref.get(&key).is_some_and(|(_, until)| Instant::now() < *until)) {
                         return;
                     }
-                    connecting_ref.insert(key);
+                    let (cancel, cancelled) = tokio::sync::watch::channel(false);
+                    connecting_ref.insert(key, cancel.clone());
                     let acc_c = acc.clone();
                     let (dev_name, high_speed) = {
                         let g = lock_unpoisoned(cfg_arc);
                         (g.device_name.clone(), g.high_speed_transfer)
                     };
-                    let tx_c = done_tx.clone();
-                    let handle = tokio::spawn(async move {
-                        let (ep, res) = connect_with_p2p(&acc_c, ep, dev_name, high_speed).await;
-                        let _ = tx_c.send((epoch, key, ep, res)).await;
+                    let tx_c = connect_done_tx.clone();
+                    tokio::spawn(async move {
+                        let recovered = matches!(reason, ConnectReason::Recover(_));
+                        let attempt = connect_with_p2p(&acc_c, ep, dev_name, high_speed, &reason, cancelled);
+                        tokio::pin!(attempt);
+                        // Cancel the handshake, not the actor. Never shorten subsequent file operations.
+                        let (endpoint, result, profile) = tokio::select! {
+                            out = &mut attempt => out,
+                            _ = tokio::time::sleep(Duration::from_secs(6)), if recovered => {
+                                cancel.send_replace(true);
+                                attempt.await
+                            }
+                        };
+                        if let Err(err) = tx_c.send(ConnectResult { epoch, endpoint, result, profile, recovered }).await
+                            && let Ok(session) = err.0.result
+                        {
+                            let _ = session.close().await;
+                        }
                     });
-                    connect_aborts_ref.insert(key, handle.abort_handle());
                 };
 
                 loop {
@@ -1535,7 +1610,15 @@ where
                     if !dropped_keys.is_empty() {
                         for (key, name, reason) in dropped_keys {
                             if let Some(peer) = sessions.remove(&key) {
-                                let _ = peer.abort_workers();
+                                if recent.remember(&peer.endpoint, peer.session.peer_device_id(), peer.lan_profile.as_deref(), Instant::now()) {
+                                    // Withdraw stale send targets; a hint is for reconnection only.
+                                    devices_by_instance.retain(|_, ep| (ep.ip, ep.port) != key);
+                                    device_last_seen.retain(|instance, _| devices_by_instance.contains_key(instance));
+                                }
+                                let closed = peer.abort_workers();
+                                if !closed.is_closed() {
+                                    tokio::spawn(async move { let _ = closed.close().await; });
+                                }
                             }
                             lock_unpoisoned(&cb_state.peers).remove(&key);
                             tracing::warn!("peer disconnected: {name} ({}:{}): {reason}", key.0, key.1);
@@ -1546,17 +1629,29 @@ where
                     }
 
                     tokio::select! {
-                        Some((epoch, key, ep, res)) = connect_done_rx.recv() => {
-                            connecting.remove(&key);
-                            active_connect_aborts.remove(&key);
+                        Some(done) = connect_done_rx.recv() => {
+                            let ConnectResult { epoch, endpoint: ep, profile, recovered, result } = done;
+                            let key = (ep.ip, ep.port);
                             if epoch != account_epoch || active_account.is_none() {
-                                if let Ok(stale_sess) = res {
+                                if let Ok(stale_sess) = result {
                                     tokio::spawn(async move { let _ = stale_sess.close().await; });
                                 }
                                 continue;
                             }
-                            match res {
+                            connecting.remove(&key);
+                            match result {
                                 Ok(sess) => {
+                                    if recovered && (sessions.contains_key(&key) || sessions.values().any(|p| {
+                                        !p.session.is_closed() && p.session.peer_device_id() == sess.peer_device_id()
+                                    })) {
+                                        recent.forget(&ep, sess.peer_device_id());
+                                        tokio::spawn(async move { let _ = sess.close().await; });
+                                        continue;
+                                    }
+                                    recent.forget(&ep, sess.peer_device_id());
+                                    if recovered {
+                                        emit(DaemonEvent::Log("已在原局域网重新认证并连接近期设备。".into()));
+                                    }
                                     connect_backoff.remove(&key);
                                     if let Some(old) = sessions.remove(&key) {
                                         let old_sess = old.abort_workers();
@@ -1587,6 +1682,7 @@ where
                                         key,
                                         ConnectedPeer {
                                             endpoint: ep,
+                                            lan_profile: profile,
                                             session: sess,
                                             events,
                                             receive_task,
@@ -1594,6 +1690,9 @@ where
                                         },
                                     );
                                     broadcast_connected(&devices_by_instance, &sessions);
+                                }
+                                Err(_) if recovered => {
+                                    tracing::debug!("recent peer unavailable; keeping normal discovery active");
                                 }
                                 Err(err) => {
                                     let attempts = connect_backoff.get(&key).map(|(n, _)| *n + 1).unwrap_or(1);
@@ -1621,9 +1720,10 @@ where
                             }
                             account_epoch = account_epoch.wrapping_add(1);
                             account_epoch_shared.store(account_epoch, Ordering::Release);
-                            for (_, h) in std::mem::take(&mut active_connect_aborts) {
-                                h.abort();
+                            for cancel in std::mem::take(&mut connecting).into_values() {
+                                cancel.send_replace(true);
                             }
+                            recent = RecentPeers::default();
                             let mut aborted_sends = 0usize;
                             for h in active_send_aborts.drain(..) {
                                 h.abort();
@@ -1650,7 +1750,6 @@ where
                             *lock_unpoisoned(&cb_state.last_text) = String::new();
                             cb_state.last_img_hash.store(0, Ordering::Release);
                             cb_state.reset_baseline();
-                            connecting.clear();
                             broadcast_connected(&devices_by_instance, &sessions);
                             emit(DaemonEvent::AccountUpdated(Some(rec.clone())));
                             emit(DaemonEvent::QrStatus("登录成功，设备证书已签发。".into()));
@@ -1668,7 +1767,7 @@ where
                                     .map(|e| ((e.ip, e.port), e.clone()))
                                     .collect();
                                 for ep in unique.into_values() {
-                                    schedule_connect(account_epoch, ep, &acc, &cfg, &sessions, &mut connecting, &mut active_connect_aborts, &connect_backoff, &connect_done_tx, false);
+                                    schedule_connect(account_epoch, ep, &acc, &cfg, &sessions, &mut connecting, &connect_backoff, ConnectReason::Discovery);
                                 }
                             }
                         }
@@ -1712,13 +1811,14 @@ where
                                         )));
                                         connect_backoff.remove(&key);
                                     }
+                                    recent.forget(&ep, None);
                                     device_last_seen.insert(ep.instance.clone(), Instant::now());
                                     devices_by_instance.insert(ep.instance.clone(), ep.clone());
                                     broadcast_devices(&devices_by_instance, &sessions);
                                     if service_running
                                         && let Some((_, acc)) = &active_account
                                     {
-                                        schedule_connect(account_epoch, ep, acc, &cfg, &sessions, &mut connecting, &mut active_connect_aborts, &connect_backoff, &connect_done_tx, false);
+                                        schedule_connect(account_epoch, ep, acc, &cfg, &sessions, &mut connecting, &connect_backoff, ConnectReason::Discovery);
                                     }
                                 }
                                 MdnsEvent::Removed { instance } => {
@@ -1803,6 +1903,7 @@ where
                                             .collect();
                                         for key in stale {
                                             if let Some(peer) = sessions.remove(&key) {
+                                                recent.remember(&peer.endpoint, peer.session.peer_device_id(), peer.lan_profile.as_deref(), Instant::now());
                                                 let s = peer.abort_workers();
                                                 lock_unpoisoned(&cb_state.peers).remove(&key);
                                                 tokio::spawn(async move { let _ = s.close().await; });
@@ -1879,8 +1980,21 @@ where
                                     .values()
                                     .map(|e| ((e.ip, e.port), e.clone()))
                                     .collect();
-                                for ep in unique.into_values() {
-                                    schedule_connect(account_epoch, ep, acc, &cfg, &sessions, &mut connecting, &mut active_connect_aborts, &connect_backoff, &connect_done_tx, false);
+                                for ep in unique.values() {
+                                    schedule_connect(account_epoch, ep.clone(), acc, &cfg, &sessions, &mut connecting, &connect_backoff, ConnectReason::Discovery);
+                                }
+                                let now = Instant::now();
+                                if connecting.len() < MAX_CONCURRENT_CONNECTS
+                                    && !mi_core::transport::p2p_win::is_p2p_busy()
+                                    && let Some((ep, expected)) = recent.next(now, |ep| {
+                                        let key = (ep.ip, ep.port);
+                                        mdns_watcher.local_ips().contains(&ep.local_ip)
+                                            && !sessions.contains_key(&key) && !connecting.contains_key(&key)
+                                            && !unique.contains_key(&key)
+                                            && connect_backoff.get(&key).is_none_or(|(_, until)| now >= *until)
+                                    })
+                                {
+                                    schedule_connect(account_epoch, ep, acc, &cfg, &sessions, &mut connecting, &connect_backoff, ConnectReason::Recover(expected));
                                 }
                             }
                         }
@@ -1975,8 +2089,8 @@ where
                                     if let Some(h) = qr_abort.take() {
                                         h.abort();
                                     }
-                                    for (_, h) in std::mem::take(&mut active_connect_aborts) {
-                                        h.abort();
+                                    for cancel in std::mem::take(&mut connecting).into_values() {
+                                        cancel.send_replace(true);
                                     }
                                     let mut aborted_sends = 0usize;
                                     for h in active_send_aborts.drain(..) {
@@ -2004,7 +2118,7 @@ where
                                     *lock_unpoisoned(&cb_state.last_text) = String::new();
                                     cb_state.last_img_hash.store(0, Ordering::Release);
                                     cb_state.reset_baseline();
-                                    connecting.clear();
+                                    recent = RecentPeers::default();
                                     connect_backoff.clear();
                                     // Remove the account that would auto-online
                                     // on next startup: normally the in-memory
@@ -2111,7 +2225,7 @@ where
                                             .map(|e| ((e.ip, e.port), e.clone()))
                                             .collect();
                                         for ep in unique.into_values() {
-                                            schedule_connect(account_epoch, ep, acc, &cfg, &sessions, &mut connecting, &mut active_connect_aborts, &connect_backoff, &connect_done_tx, false);
+                                            schedule_connect(account_epoch, ep, acc, &cfg, &sessions, &mut connecting, &connect_backoff, ConnectReason::Discovery);
                                         }
                                     }
                                     emit(DaemonEvent::Log(format!(
@@ -2136,7 +2250,7 @@ where
                                     let key = (ep.ip, ep.port);
                                     connect_backoff.remove(&key);
                                     emit(DaemonEvent::Log(format!("正在连接 {} ({})…", ep.name, ep.ip)));
-                                    schedule_connect(account_epoch, ep, acc, &cfg, &sessions, &mut connecting, &mut active_connect_aborts, &connect_backoff, &connect_done_tx, true);
+                                    schedule_connect(account_epoch, ep, acc, &cfg, &sessions, &mut connecting, &connect_backoff, ConnectReason::Manual);
                                 }
                                 DaemonCommand::SendFiles(ep, raw_paths) => {
                                     let Some((_, acc)) = active_account.clone() else {
@@ -2167,10 +2281,15 @@ where
                                     let send_epoch = account_epoch;
                                     let epoch_check = account_epoch_shared.clone();
                                     let key = (ep.ip, ep.port);
-                                    let cached_live = sessions
-                                        .get(&key)
-                                        .filter(|p| !p.session.is_closed())
-                                        .map(|p| p.session.clone());
+                                    let selected = sessions.get(&key);
+                                    if !selected.is_some_and(|p| p.endpoint == ep && !p.session.is_closed())
+                                        && devices_by_instance.get(&ep.instance) != Some(&ep)
+                                    {
+                                        emit_send_terminal(&emit, &cfg, "发送", "设备已变化", "请刷新列表并重新选择设备", false);
+                                        continue;
+                                    }
+                                    let expected_id = selected.and_then(|p| p.session.peer_device_id()).map(str::to_owned);
+                                    let cached_live = selected.filter(|p| !p.session.is_closed()).map(|p| p.session.clone());
                                     let device_name = lock_unpoisoned(&cfg).device_name.clone();
                                     let cfg_s = cfg.clone();
                                     let emit_s = emit.clone();
@@ -2222,7 +2341,7 @@ where
                                             Some(s) => (s, false),
                                             None => {
                                                 let hs = lock_unpoisoned(&cfg_s).high_speed_transfer;
-                                                match connect_with_p2p(&acc, ep.clone(), device_name.clone(), hs).await.1 {
+                                                match connect_for_send(&acc, ep.clone(), device_name.clone(), hs, expected_id.as_deref()).await {
                                                     Ok(s) => {
                                                     if epoch_check.load(Ordering::Acquire) != send_epoch {
                                                         let _ = s.close().await;
@@ -2365,7 +2484,7 @@ where
                                         {
                                             tracing::warn!("send on cached session failed before offer dispatch ({first_err}); retrying on fresh session");
                                             let hs = lock_unpoisoned(&cfg_s).high_speed_transfer;
-                                            if let Ok(fresh) = connect_with_p2p(&acc, ep.clone(), device_name.clone(), hs).await.1 {
+                                            if let Ok(fresh) = connect_for_send(&acc, ep.clone(), device_name.clone(), hs, expected_id.as_deref()).await {
                                                 if epoch_check.load(Ordering::Acquire) != send_epoch {
                                                     let _ = fresh.close().await;
                                                     emit_send_terminal(
@@ -2548,7 +2667,7 @@ where
                                             .map(|e| ((e.ip, e.port), e.clone()))
                                             .collect();
                                         for ep in unique.into_values() {
-                                            schedule_connect(account_epoch, ep, acc, &cfg, &sessions, &mut connecting, &mut active_connect_aborts, &connect_backoff, &connect_done_tx, false);
+                                            schedule_connect(account_epoch, ep, acc, &cfg, &sessions, &mut connecting, &connect_backoff, ConnectReason::Discovery);
                                         }
                                     }
                                 }
@@ -2556,8 +2675,8 @@ where
                                     if let Some(h) = qr_abort.take() {
                                         h.abort();
                                     }
-                                    for (_, h) in std::mem::take(&mut active_connect_aborts) {
-                                        h.abort();
+                                    for cancel in std::mem::take(&mut connecting).into_values() {
+                                        cancel.send_replace(true);
                                     }
                                     for h in active_send_aborts.drain(..) {
                                         h.abort();

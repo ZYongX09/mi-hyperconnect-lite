@@ -1737,9 +1737,9 @@ mod imp {
 
 #[cfg(not(target_os = "linux"))]
 pub use imp::detect_windows_wlan;
-#[cfg(target_os = "linux")]
-pub use imp::detect_wlan;
 pub use imp::{cleanup_stale_p2p_state, spawn_inbound_p2p_handler};
+#[cfg(target_os = "linux")]
+pub use imp::{detect_wlan, lan_profile};
 
 /// Helper for tests and diagnostics.
 pub const DEFAULT_P2P_JOIN_TIMEOUT: Duration = Duration::from_secs(14);

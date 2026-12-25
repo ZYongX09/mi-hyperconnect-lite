@@ -144,7 +144,7 @@ struct SessionInner {
     options: ConnectOptions,
     commands: mpsc::Sender<Command>,
     events: broadcast::Sender<SessionEvent>,
-    peer_short: Mutex<String>,
+    peer_device_id: std::sync::OnceLock<String>,
     peer_lan: Mutex<Option<PeerLanInfo>>,
     peer_lan_port: Mutex<Option<u16>>,
     peer_services: Mutex<BTreeMap<String, Vec<u8>>>,

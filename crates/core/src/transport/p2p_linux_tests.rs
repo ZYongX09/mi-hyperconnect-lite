@@ -163,6 +163,14 @@ async fn probe_linux_wifi_and_bound_sockets_without_switching_networks() -> Resu
             _ => None,
         })
         .context("no Wi-Fi IPv4 address")?;
+    if let Some((source, gateway)) = crate::discovery::find_default_gateway_for_lan(Some(local))?
+        && source == local
+        && local.is_private()
+        && gateway.is_private()
+    {
+        assert!(lan_profile(local, gateway).await.is_some());
+        assert!(lan_profile(local, local).await.is_none());
+    }
     let udp = net_bypass::bind_udp_to_local(local).await?;
     let tcp = net_bypass::bind_tcp_to_local(local)?;
     assert!(info.capabilities.supports_gc());

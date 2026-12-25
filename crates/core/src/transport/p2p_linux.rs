@@ -162,6 +162,55 @@ pub async fn detect_wlan() -> Option<WlanAdapterInfo> {
         .flatten()
 }
 
+/// Network identity for short-lived reconnect hints. Never guess from a subnet or SSID alone.
+pub async fn lan_profile(local: Ipv4Addr, peer: Ipv4Addr) -> Option<String> {
+    if !local.is_private() || !peer.is_private() || peer.octets()[..3] == [192, 168, 49] {
+        return None;
+    }
+    let interfaces = if_addrs::get_if_addrs().ok()?;
+    if interfaces.iter().any(|addr| addr.ip() == peer) {
+        return None;
+    }
+    let mut routes = interfaces.iter().filter(|addr| addr.ip() == local);
+    let route = routes.next()?;
+    let if_addrs::IfAddr::V4(v4) = &route.addr else {
+        return None;
+    };
+    if routes.next().is_some()
+        || !on_link(local, v4.netmask, peer)
+        || !crate::discovery::interfaces()
+            .ok()?
+            .iter()
+            .any(|i| i.name == route.name && i.address == local)
+    {
+        return None;
+    }
+    timeout(Duration::from_millis(750), async {
+        let bus = system_bus().await.ok()?;
+        let nm = proxy(&bus, MANAGER, NM).await.ok()?;
+        let device: OwnedObjectPath = nm
+            .call("GetDeviceByIpIface", &(route.name.as_str(),))
+            .await
+            .ok()?;
+        let dev = proxy(&bus, device.as_str(), DEVICE).await.ok()?;
+        if dev.get_property::<u32>("State").await.ok()? != ACTIVATED {
+            return None;
+        }
+        let active: OwnedObjectPath = dev.get_property("ActiveConnection").await.ok()?;
+        let id: String = proxy(&bus, active.as_str(), ACTIVE)
+            .await
+            .ok()?
+            .get_property("Uuid")
+            .await
+            .ok()?;
+        uuid::Uuid::parse_str(&id).ok()?;
+        Some(id)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 // Volatile connections bound to the bus client disappear on exit. Never delete profiles by name.
 pub fn cleanup_stale_p2p_state() {}
 

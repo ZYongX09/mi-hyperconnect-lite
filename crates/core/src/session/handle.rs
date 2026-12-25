@@ -131,7 +131,7 @@ impl Session {
                 options,
                 commands,
                 events,
-                peer_short: Mutex::new(String::new()),
+                peer_device_id: std::sync::OnceLock::new(),
                 peer_lan: Mutex::new(None),
                 peer_lan_port: Mutex::new(None),
                 peer_services: Mutex::new(BTreeMap::new()),
@@ -304,8 +304,15 @@ impl Session {
             });
         }
     }
+    /// Full device ID from the authenticated Networking exchange, not an mDNS label.
+    pub fn peer_device_id(&self) -> Option<&str> {
+        self.inner.peer_device_id.get().map(String::as_str)
+    }
     pub fn peer_short_id(&self) -> String {
-        crate::common::lock_or_recover(&self.inner.peer_short, "session.peer_short").clone()
+        self.peer_device_id()
+            .and_then(|id| id.get(..8))
+            .unwrap_or_default()
+            .to_owned()
     }
     #[allow(dead_code)]
     fn peer_lan_info(&self) -> Option<crate::session::PeerLanInfo> {

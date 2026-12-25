@@ -740,8 +740,13 @@ impl PhysicalActor {
                 id.len() >= 8 && id.is_ascii(),
                 "phone Networking DeviceInfo.f3 is not a valid public device ID"
             );
-            *crate::common::lock_or_recover(&self.session.inner.peer_short, "session.peer_short") =
-                id[..8].to_owned();
+            // Keep the identity established by the first authenticated Networking exchange.
+            if let Err(other) = self.session.inner.peer_device_id.set(id) {
+                ensure!(
+                    self.session.peer_device_id() == Some(other.as_str()),
+                    "Networking device identity changed within a session"
+                );
+            }
         }
         let region = device.region().to_owned();
         let services_map: std::collections::BTreeMap<String, Vec<u8>> =
