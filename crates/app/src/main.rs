@@ -65,7 +65,7 @@ struct Cli {
     #[arg(long)]
     version_verbose: bool,
 
-    /// Preview with demo data (6 = compact Send UI, 7 = update, 8 = Linux receive confirmation or Star on Windows, 9 = Star).
+    /// Preview with demo data (6 = standalone Send UI, 7 = update, 8 = Linux receive confirmation or Star on Windows, 9 = Star).
     #[arg(long)]
     preview_step: Option<u8>,
 }
@@ -303,11 +303,8 @@ fn open_gui(
         "小米互联轻量版"
     };
     let [win_w, win_h] = ui::clamped_window_size([
-        ui::WIN_W,
-        match initial_screen {
-            Screen::SendFiles => send_mode.window_height(),
-            other => other.window_height(),
-        },
+        initial_screen.window_width(),
+        initial_screen.window_height(),
     ]);
     let saved_pos = if initial_screen == Screen::SendFiles {
         config.send_window_pos

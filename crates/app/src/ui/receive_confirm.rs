@@ -185,34 +185,6 @@ struct Dialog {
     accepted: Arc<AtomicBool>,
 }
 
-fn fit_name(ui: &egui::Ui, text: &str, width: f32, size: f32) -> String {
-    let fits = |s: &str| {
-        ui.painter()
-            .layout_no_wrap(s.to_owned(), FontId::proportional(size), Color32::BLACK)
-            .size()
-            .x
-            <= width
-    };
-    if fits(text) {
-        return text.to_owned();
-    }
-    let chars: Vec<_> = text.chars().collect();
-    let mut len = chars.len().min(54);
-    while len > 0 {
-        let suffix = (len / 2).min(12);
-        let value = format!(
-            "{}…{}",
-            chars[..len - suffix].iter().collect::<String>(),
-            chars[chars.len() - suffix..].iter().collect::<String>()
-        );
-        if fits(&value) {
-            return value;
-        }
-        len -= 1;
-    }
-    "…".to_owned()
-}
-
 fn receive_title(kind: FileKind, count: usize) -> String {
     let unit = match kind {
         FileKind::Picture => "张照片",
@@ -309,7 +281,10 @@ impl eframe::App for Dialog {
                 let sender = if self.offer.peer.is_empty() {
                     "来自其他设备".to_owned()
                 } else {
-                    format!("来自 {}", fit_name(ui, &self.offer.peer, 183.0, 12.0))
+                    format!(
+                        "来自 {}",
+                        super::fit_line(ui, &self.offer.peer, 183.0, 12.0)
+                    )
                 };
                 ui.painter().text(
                     pos(72.0, 48.0),

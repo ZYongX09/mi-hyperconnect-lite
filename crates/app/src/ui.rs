@@ -24,10 +24,10 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
-#[cfg(target_os = "linux")]
 pub(crate) mod artwork;
 #[cfg(target_os = "linux")]
 pub(crate) mod receive_confirm;
+mod send;
 
 // Exact v1.4.2 Light-Mode palette
 const WIN_BG: Color32 = Color32::WHITE;
@@ -35,11 +35,11 @@ const OUTER_BORDER: Color32 = Color32::from_rgb(203, 213, 225);
 const CARD_BG: Color32 = Color32::from_rgb(248, 250, 252);
 const CARD_BORDER: Color32 = Color32::from_rgb(226, 232, 240);
 const STEP_TRACK_BG: Color32 = Color32::from_rgb(241, 245, 249);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(15, 23, 42);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(71, 85, 105);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(28, 31, 40);
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(99, 104, 120);
 const TEXT_MUTED: Color32 = Color32::from_rgb(100, 116, 139);
-const BLUE: Color32 = Color32::from_rgb(24, 119, 242);
-const BLUE_HOVER: Color32 = Color32::from_rgb(17, 98, 206);
+const BLUE: Color32 = Color32::from_rgb(52, 130, 255);
+const BLUE_HOVER: Color32 = Color32::from_rgb(31, 111, 229);
 const BLUE_LINK: Color32 = Color32::from_rgb(37, 99, 235);
 const GREEN: Color32 = Color32::from_rgb(22, 163, 74);
 const GREEN_TEXT: Color32 = Color32::from_rgb(21, 128, 61);
@@ -56,14 +56,12 @@ pub const WIN_W: f32 = 448.0;
 pub const WIN_H_LOGIN: f32 = 536.0;
 pub const WIN_H_SETTINGS: f32 = 888.0;
 pub const WIN_H_LAUNCH: f32 = 564.0;
-pub const WIN_H_SEND: f32 = 496.0;
-pub const WIN_H_SEND_CONTEXT: f32 = 392.0;
+const WIN_H_SEND: f32 = 500.0;
 const MAX_AVATAR_BYTES: u64 = 20 * 1024 * 1024;
 const DIAG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const SEND_AWAITING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const UPDATE_UP_TO_DATE_DURATION: std::time::Duration = std::time::Duration::from_secs(3);
 const UPDATE_ERROR_BANNER_DURATION: std::time::Duration = std::time::Duration::from_secs(4);
-const MAX_SEND_ITEMS_INLINE: usize = 1;
 pub const UPDATE_WIN_W: f32 = 460.0;
 pub const UPDATE_WIN_H: f32 = 524.0;
 const GITHUB_REPO_URL: &str = "https://github.com/Aurum807/mi-hyperconnect-lite";
@@ -98,19 +96,10 @@ pub fn demo_release_info() -> ReleaseInfo {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SendUiMode {
-    /// Launched from Windows right-click / SendTo with preselected files (compact view).
+    /// Standalone picker with preselected files.
     ContextMenu,
     /// Launched from Settings / Tray or transitioned after a right-click send completes.
     InApp,
-}
-
-impl SendUiMode {
-    pub fn window_height(self) -> f32 {
-        match self {
-            SendUiMode::ContextMenu => WIN_H_SEND_CONTEXT,
-            SendUiMode::InApp => WIN_H_SEND,
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -122,6 +111,14 @@ pub enum Screen {
 }
 
 impl Screen {
+    pub fn window_width(self) -> f32 {
+        if self == Self::SendFiles {
+            840.0
+        } else {
+            WIN_W
+        }
+    }
+
     pub fn window_height(self) -> f32 {
         match self {
             Screen::Login => WIN_H_LOGIN,
@@ -372,11 +369,8 @@ impl MiApp {
         let tray_state_mode = config.tray_open_mode;
         let native_titlebar = should_use_native_titlebar(&config);
         let [initial_w, initial_h] = clamped_window_size([
-            WIN_W,
-            match initial_screen {
-                Screen::SendFiles => send_mode.window_height(),
-                other => other.window_height(),
-            },
+            initial_screen.window_width(),
+            initial_screen.window_height(),
         ]);
         let initial_ppp = cc.egui_ctx.pixels_per_point();
         let mut app = Self {
@@ -455,13 +449,6 @@ impl MiApp {
         app
     }
 
-    fn desired_window_height(&self) -> f32 {
-        match self.screen {
-            Screen::SendFiles => self.send_mode.window_height(),
-            other => other.window_height(),
-        }
-    }
-
     fn apply_clamped_window_size(
         &mut self,
         ctx: &egui::Context,
@@ -483,7 +470,7 @@ impl MiApp {
         }
         self.last_pixels_per_point = ppp;
         let work_area = win32_window::window_work_area_logical_size(frame);
-        let desired = [WIN_W, self.desired_window_height()];
+        let desired = [self.screen.window_width(), self.screen.window_height()];
         self.apply_clamped_window_size(ctx, desired, work_area);
     }
 
@@ -504,18 +491,10 @@ impl MiApp {
         self.show_devices_modal = false;
         self.show_logs_modal = false;
         self.show_diagnostics_modal = false;
-        let desired = [WIN_W, self.desired_window_height()];
+        let desired = [self.screen.window_width(), self.screen.window_height()];
         self.apply_clamped_window_size(
             ctx,
             desired,
-            win32_window::primary_work_area_logical_size(),
-        );
-    }
-
-    fn sync_window_height(&mut self, ctx: &egui::Context, h: f32) {
-        self.apply_clamped_window_size(
-            ctx,
-            [WIN_W, h],
             win32_window::primary_work_area_logical_size(),
         );
     }
@@ -563,6 +542,10 @@ impl MiApp {
     }
 
     fn start_diagnostics(&mut self, ctx: &egui::Context) {
+        if self.preview_mode {
+            self.diag_report = Some(diagnostics::demo_report());
+            return;
+        }
         if self.diag_rx.is_some() {
             return;
         }
@@ -1930,745 +1913,6 @@ impl MiApp {
         if let Some(0) = centered_link_bar(ui, width, &["← 返回偏好设置"]) {
             self.navigate(ctx, Screen::Settings, false);
         }
-    }
-
-    fn render_send_files(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
-        // 1. Check 2-second full-window completion overlay (Blue ✓ or Red ✕).
-        if let Some((success, detail, expires_at)) = self.send_result_overlay.clone() {
-            if std::time::Instant::now() >= expires_at {
-                self.send_result_overlay = None;
-                self.transfer = None;
-                if self.send_mode == SendUiMode::ContextMenu {
-                    self.send_mode = SendUiMode::InApp;
-                    self.sync_window_height(ctx, self.send_mode.window_height());
-                }
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(80));
-                let avail_h = (self.last_window_h - 86.0).max(240.0);
-                let (box_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(width, avail_h), Sense::hover());
-                let center = Pos2::new(box_rect.center().x, box_rect.center().y - 22.0);
-                let r = 46.0_f32;
-                let circle_color = if success { BLUE } else { RED };
-                ui.painter().circle_filled(center, r, circle_color);
-                let st = Stroke::new(5.5_f32, Color32::WHITE);
-                let cap_r = st.width * 0.5;
-                if success {
-                    // Use round end caps and a circular elbow join so egui's
-                    // flat-capped line segments never show a crack at the bend.
-                    let p0 = Pos2::new(center.x - 17.5, center.y + 1.5);
-                    let p1 = Pos2::new(center.x - 4.5, center.y + 14.5);
-                    let p2 = Pos2::new(center.x + 19.5, center.y - 12.5);
-                    ui.painter().line_segment([p0, p1], st);
-                    ui.painter().line_segment([p1, p2], st);
-                    ui.painter().circle_filled(p0, cap_r, Color32::WHITE);
-                    ui.painter().circle_filled(p1, cap_r, Color32::WHITE);
-                    ui.painter().circle_filled(p2, cap_r, Color32::WHITE);
-                } else {
-                    let p0 = Pos2::new(center.x - 15.0, center.y - 15.0);
-                    let p1 = Pos2::new(center.x + 15.0, center.y + 15.0);
-                    let p2 = Pos2::new(center.x + 15.0, center.y - 15.0);
-                    let p3 = Pos2::new(center.x - 15.0, center.y + 15.0);
-                    ui.painter().line_segment([p0, p1], st);
-                    ui.painter().line_segment([p2, p3], st);
-                    for p in [p0, p1, p2, p3, center] {
-                        ui.painter().circle_filled(p, cap_r, Color32::WHITE);
-                    }
-                }
-                ui.painter().text(
-                    Pos2::new(center.x, center.y + r + 24.0),
-                    Align2::CENTER_CENTER,
-                    if success {
-                        "发送成功"
-                    } else {
-                        "发送失败"
-                    },
-                    FontId::proportional(19.0),
-                    TEXT_PRIMARY,
-                );
-                let sub = if detail.is_empty() {
-                    if success {
-                        "文件已发送至对方设备".to_string()
-                    } else {
-                        "请稍后重试或查看解析日志".to_string()
-                    }
-                } else {
-                    ellipsize_path(&detail, 36)
-                };
-                ui.painter().text(
-                    Pos2::new(center.x, center.y + r + 48.0),
-                    Align2::CENTER_CENTER,
-                    sub,
-                    FontId::proportional(12.0),
-                    TEXT_MUTED,
-                );
-                return;
-            }
-        }
-
-        let is_ctx = self.send_mode == SendUiMode::ContextMenu;
-        // Accept files/folders dragged directly from Explorer in InApp mode.
-        // While a send is awaiting its result the queue is frozen for local
-        // edits (drag-drop / add / clear / remove); the hint text below and
-        // the button hover texts tell the user to wait (FIX_PLAN 2.2).
-        if !is_ctx && !self.send_awaiting_result {
-            let dropped: Vec<PathBuf> = ctx.input(|i| {
-                i.raw
-                    .dropped_files
-                    .iter()
-                    .filter_map(|f| f.path.clone())
-                    .collect()
-            });
-            for p in dropped {
-                if !self.send_queue.contains(&p) {
-                    self.send_queue.push(p);
-                }
-            }
-        }
-        let hovering_drop =
-            !is_ctx && !self.send_awaiting_result && ctx.input(|i| !i.raw.hovered_files.is_empty());
-
-        let pad = 14.0_f32;
-        let inner_w = width - pad * 2.0;
-
-        // Card 1: compact file-name card (ContextMenu) OR full add/drag queue (InApp)
-        if is_ctx {
-            let extra_h = if self.send_queue.len() <= MAX_SEND_ITEMS_INLINE {
-                0.0
-            } else {
-                26.0
-            };
-            if self.send_result_overlay.is_none() {
-                let target_h = WIN_H_SEND_CONTEXT + extra_h;
-                if self
-                    .transfer
-                    .as_ref()
-                    .is_some_and(|t| !t.done && t.direction.starts_with("发送"))
-                {
-                    self.sync_window_height(ctx, target_h + 30.0);
-                } else {
-                    self.sync_window_height(ctx, target_h);
-                }
-            }
-            let card1_h = 62.0 + extra_h;
-            let (c1, _) = ui.allocate_exact_size(Vec2::new(width, card1_h), Sense::hover());
-            ui.painter()
-                .rect_filled(c1, CornerRadius::same(14), CARD_BG);
-            ui.painter().rect_stroke(
-                c1,
-                CornerRadius::same(14),
-                Stroke::new(1.0_f32, CARD_BORDER),
-                StrokeKind::Inside,
-            );
-            let total_bytes: u64 = self
-                .send_queue
-                .iter()
-                .filter_map(|p| {
-                    std::fs::metadata(p)
-                        .ok()
-                        .filter(|m| m.is_file())
-                        .map(|m| m.len())
-                })
-                .sum();
-            let header = if self.send_queue.len() <= 1 {
-                "当前文件".to_string()
-            } else {
-                format!(
-                    "当前所选（{} 项 · {}）",
-                    self.send_queue.len(),
-                    crate::daemon::format_bytes(total_bytes)
-                )
-            };
-            ui.painter().text(
-                Pos2::new(c1.left() + pad, c1.top() + 18.0),
-                Align2::LEFT_CENTER,
-                header,
-                FontId::proportional(11.5),
-                TEXT_MUTED,
-            );
-            let body_y = c1.top() + 31.0;
-            let body_h = card1_h - 38.0;
-            let body_rect = Rect::from_min_size(
-                Pos2::new(c1.left() + pad, body_y),
-                Vec2::new(inner_w, body_h),
-            );
-            if self.send_queue.len() <= 1 {
-                let (name, meta) = self
-                    .send_queue
-                    .first()
-                    .map(|p| {
-                        let n = p
-                            .file_name()
-                            .map(|x| x.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| p.display().to_string());
-                        let m = match std::fs::metadata(p) {
-                            Ok(md) if md.is_dir() => "文件夹".to_string(),
-                            Ok(md) => crate::daemon::format_bytes(md.len()),
-                            Err(_) => String::new(),
-                        };
-                        (n, m)
-                    })
-                    .unwrap_or_else(|| ("未选择文件".into(), String::new()));
-                ui.painter().text(
-                    Pos2::new(body_rect.left(), body_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    ellipsize_path(&name, 30),
-                    FontId::proportional(13.5),
-                    TEXT_PRIMARY,
-                );
-                if !meta.is_empty() {
-                    ui.painter().text(
-                        Pos2::new(body_rect.right(), body_rect.center().y),
-                        Align2::RIGHT_CENTER,
-                        meta,
-                        FontId::proportional(11.5),
-                        TEXT_MUTED,
-                    );
-                }
-            } else {
-                let mut list_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
-                egui::ScrollArea::vertical()
-                    .id_salt("ctx_send_scroll")
-                    .max_height(body_h)
-                    .show(&mut list_ui, |ui| {
-                        for path in &self.send_queue {
-                            let name = path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| path.display().to_string());
-                            let meta = match std::fs::metadata(path) {
-                                Ok(md) if md.is_dir() => "文件夹".to_string(),
-                                Ok(md) => crate::daemon::format_bytes(md.len()),
-                                Err(_) => String::new(),
-                            };
-                            let (rr, _) = ui.allocate_exact_size(
-                                Vec2::new(inner_w - 6.0, 21.0),
-                                Sense::hover(),
-                            );
-                            ui.painter().text(
-                                Pos2::new(rr.left(), rr.center().y),
-                                Align2::LEFT_CENTER,
-                                ellipsize_path(&name, 30),
-                                FontId::proportional(12.5),
-                                TEXT_PRIMARY,
-                            );
-                            if !meta.is_empty() {
-                                ui.painter().text(
-                                    Pos2::new(rr.right(), rr.center().y),
-                                    Align2::RIGHT_CENTER,
-                                    meta,
-                                    FontId::proportional(11.0),
-                                    TEXT_MUTED,
-                                );
-                            }
-                        }
-                    });
-            }
-        } else {
-            let card1_h = 154.0_f32;
-            let (c1, _) = ui.allocate_exact_size(Vec2::new(width, card1_h), Sense::hover());
-            ui.painter().rect_filled(
-                c1,
-                CornerRadius::same(16),
-                if hovering_drop {
-                    Color32::from_rgb(239, 246, 255)
-                } else {
-                    CARD_BG
-                },
-            );
-            ui.painter().rect_stroke(
-                c1,
-                CornerRadius::same(16),
-                Stroke::new(
-                    if hovering_drop { 1.6_f32 } else { 1.0_f32 },
-                    if hovering_drop { BLUE } else { CARD_BORDER },
-                ),
-                StrokeKind::Inside,
-            );
-
-            let total_bytes: u64 = self
-                .send_queue
-                .iter()
-                .filter_map(|p| {
-                    std::fs::metadata(p)
-                        .ok()
-                        .filter(|m| m.is_file())
-                        .map(|m| m.len())
-                })
-                .sum();
-            let queue_title = if self.send_queue.is_empty() {
-                "待发送文件".to_string()
-            } else if total_bytes > 0 {
-                format!(
-                    "待发送文件（{} 项 · {}）",
-                    self.send_queue.len(),
-                    crate::daemon::format_bytes(total_bytes)
-                )
-            } else {
-                format!("待发送文件（{} 项）", self.send_queue.len())
-            };
-            ui.painter().text(
-                Pos2::new(c1.left() + pad, c1.top() + 20.0),
-                Align2::LEFT_CENTER,
-                queue_title,
-                FontId::proportional(13.0),
-                TEXT_PRIMARY,
-            );
-
-            let clear_rect = Rect::from_min_size(
-                Pos2::new(c1.right() - pad - 42.0, c1.top() + 8.0),
-                Vec2::new(42.0, 24.0),
-            );
-            if !self.send_queue.is_empty() {
-                let cr = ui
-                    .interact(clear_rect, ui.id().with("send_clear"), Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                ui.painter().text(
-                    Pos2::new(clear_rect.right(), clear_rect.center().y),
-                    Align2::RIGHT_CENTER,
-                    "清空",
-                    FontId::proportional(12.0),
-                    if self.send_awaiting_result {
-                        // Greyed out while sending: clearing now would drop
-                        // the in-flight snapshot from the queue (2.2).
-                        Color32::from_rgb(203, 213, 225)
-                    } else if cr.hovered() {
-                        RED
-                    } else {
-                        TEXT_MUTED
-                    },
-                );
-                if self.send_awaiting_result {
-                    let _ = cr.on_hover_text("正在发送，完成后可继续添加或清空");
-                } else if cr.clicked() {
-                    self.send_queue.clear();
-                }
-            }
-
-            let list_rect = Rect::from_min_size(
-                Pos2::new(c1.left() + pad, c1.top() + 36.0),
-                Vec2::new(inner_w, 72.0),
-            );
-            if self.send_queue.is_empty() {
-                ui.painter()
-                    .rect_filled(list_rect, CornerRadius::same(10), Color32::WHITE);
-                ui.painter().rect_stroke(
-                    list_rect,
-                    CornerRadius::same(10),
-                    Stroke::new(1.0_f32, CARD_BORDER),
-                    StrokeKind::Inside,
-                );
-                ui.painter().text(
-                    list_rect.center(),
-                    Align2::CENTER_CENTER,
-                    "拖拽文件/文件夹到这里，或点击下方按钮添加",
-                    FontId::proportional(12.0),
-                    TEXT_MUTED,
-                );
-            } else {
-                let mut list_ui = ui.new_child(egui::UiBuilder::new().max_rect(list_rect));
-                let mut remove_idx: Option<usize> = None;
-                egui::ScrollArea::vertical()
-                    .id_salt("send_queue_scroll")
-                    .max_height(72.0)
-                    .show(&mut list_ui, |ui| {
-                        for (idx, path) in self.send_queue.iter().enumerate() {
-                            let name = path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| path.display().to_string());
-                            let meta_tag = match std::fs::metadata(path) {
-                                Ok(m) if m.is_dir() => "文件夹".to_string(),
-                                Ok(m) => crate::daemon::format_bytes(m.len()),
-                                Err(_) => "预览".to_string(),
-                            };
-                            let (rr, _) = ui.allocate_exact_size(
-                                Vec2::new(inner_w - 6.0, 22.0),
-                                Sense::hover(),
-                            );
-                            ui.painter().text(
-                                Pos2::new(rr.left() + 2.0, rr.center().y),
-                                Align2::LEFT_CENTER,
-                                ellipsize_path(&name, 30),
-                                FontId::proportional(12.0),
-                                TEXT_PRIMARY,
-                            );
-                            ui.painter().text(
-                                Pos2::new(rr.right() - 22.0, rr.center().y),
-                                Align2::RIGHT_CENTER,
-                                meta_tag,
-                                FontId::proportional(11.0),
-                                TEXT_MUTED,
-                            );
-                            let x_rect = Rect::from_min_size(
-                                Pos2::new(rr.right() - 18.0, rr.center().y - 9.0),
-                                Vec2::splat(18.0),
-                            );
-                            let xr = ui
-                                .interact(x_rect, ui.id().with(("rm_q", idx)), Sense::click())
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            ui.painter().text(
-                                x_rect.center(),
-                                Align2::CENTER_CENTER,
-                                "×",
-                                FontId::proportional(13.0),
-                                if self.send_awaiting_result {
-                                    Color32::from_rgb(203, 213, 225)
-                                } else if xr.hovered() {
-                                    RED
-                                } else {
-                                    TEXT_MUTED
-                                },
-                            );
-                            if self.send_awaiting_result {
-                                let _ = xr.on_hover_text("正在发送，完成后可继续添加或移除");
-                            } else if xr.clicked() {
-                                remove_idx = Some(idx);
-                            }
-                        }
-                    });
-                if let Some(i) = remove_idx {
-                    self.send_queue.remove(i);
-                }
-            }
-
-            let btn_w = (inner_w - 8.0) * 0.5;
-            let add_f_rect = Rect::from_min_size(
-                Pos2::new(c1.left() + pad, c1.top() + 115.0),
-                Vec2::new(btn_w, 28.0),
-            );
-            let add_f_resp = paint_soft_button(ui, add_f_rect, "添加文件...", "btn_add_files");
-            if self.send_awaiting_result {
-                let _ = add_f_resp.on_hover_text("正在发送，完成后可继续添加");
-            } else if add_f_resp.clicked()
-                && let Some(files) = rfd::FileDialog::new().pick_files()
-            {
-                for p in files {
-                    if !self.send_queue.contains(&p) {
-                        self.send_queue.push(p);
-                    }
-                }
-            }
-            let add_d_rect = Rect::from_min_size(
-                Pos2::new(add_f_rect.right() + 8.0, c1.top() + 115.0),
-                Vec2::new(btn_w, 28.0),
-            );
-            let add_d_resp = paint_soft_button(ui, add_d_rect, "添加文件夹...", "btn_add_folder");
-            if self.send_awaiting_result {
-                let _ = add_d_resp.on_hover_text("正在发送，完成后可继续添加");
-            } else if add_d_resp.clicked()
-                && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                && !self.send_queue.contains(&dir)
-            {
-                self.send_queue.push(dir);
-            }
-        }
-
-        ui.add_space(10.0);
-
-        // Card 2: Circular Device Orbs (click orb directly to send!)
-        let card2_h = if is_ctx { 216.0_f32 } else { 196.0_f32 };
-        let (c2, _) = ui.allocate_exact_size(Vec2::new(width, card2_h), Sense::hover());
-        ui.painter()
-            .rect_filled(c2, CornerRadius::same(16), CARD_BG);
-        ui.painter().rect_stroke(
-            c2,
-            CornerRadius::same(16),
-            Stroke::new(1.0_f32, CARD_BORDER),
-            StrokeKind::Inside,
-        );
-        ui.painter().text(
-            Pos2::new(c2.left() + pad, c2.top() + 20.0),
-            Align2::LEFT_CENTER,
-            if self.devices.is_empty() {
-                "附近小米设备".to_string()
-            } else {
-                format!(
-                    "点击设备发送（已连接 {}/{}）",
-                    self.connected_peers.len(),
-                    self.devices.len()
-                )
-            },
-            FontId::proportional(13.0),
-            TEXT_PRIMARY,
-        );
-        let refresh_rect = Rect::from_min_size(
-            Pos2::new(c2.right() - pad - 56.0, c2.top() + 8.0),
-            Vec2::new(56.0, 24.0),
-        );
-        let rf = ui
-            .interact(
-                refresh_rect,
-                ui.id().with("send_refresh_dev"),
-                Sense::click(),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        ui.painter().text(
-            Pos2::new(refresh_rect.right(), refresh_rect.center().y),
-            Align2::RIGHT_CENTER,
-            if self.refreshing {
-                "扫描中…"
-            } else {
-                "刷新扫描"
-            },
-            FontId::proportional(12.0),
-            if self.refreshing {
-                TEXT_MUTED
-            } else if rf.hovered() {
-                BLUE_HOVER
-            } else {
-                BLUE_LINK
-            },
-        );
-        if rf.clicked() {
-            self.refresh_devices();
-        }
-
-        let orb_area = Rect::from_min_size(
-            Pos2::new(c2.left() + pad, c2.top() + 40.0),
-            Vec2::new(inner_w, card2_h - 52.0),
-        );
-        if self.devices.is_empty() {
-            ui.painter().text(
-                orb_area.center(),
-                Align2::CENTER_CENTER,
-                if self.refreshing {
-                    "正在查找局域网中的小米设备…"
-                } else {
-                    "暂未发现小米设备\n请确认手机/平板同一局域网并已开启互传"
-                },
-                FontId::proportional(12.0),
-                TEXT_MUTED,
-            );
-        } else {
-            let devices = self.devices.clone();
-            let can_send = !self.send_queue.is_empty() && !self.send_awaiting_result;
-            let cols = 3usize.min(devices.len()).max(1);
-            let scroll_inner_w = if devices.len() > 3 {
-                inner_w - 10.0
-            } else {
-                inner_w
-            };
-            let cell_w = (scroll_inner_w / cols as f32).min(126.0);
-            let row_h = 104.0_f32;
-            let rows = devices.len().div_ceil(cols);
-            let grid_h = rows as f32 * row_h;
-            let top_pad = if rows == 1 {
-                ((orb_area.height() - grid_h) * 0.5).max(4.0)
-            } else {
-                4.0
-            };
-            let content_h = top_pad + grid_h + 4.0;
-            let mut orb_ui = ui.new_child(egui::UiBuilder::new().max_rect(orb_area));
-            egui::ScrollArea::vertical()
-                .id_salt("send_orb_scroll")
-                .max_height(orb_area.height())
-                .show(&mut orb_ui, |ui| {
-                    let (grid_rect, _) = ui
-                        .allocate_exact_size(Vec2::new(scroll_inner_w, content_h), Sense::hover());
-                    for (r_idx, chunk) in devices.chunks(cols).enumerate() {
-                        let y = grid_rect.top() + top_pad + r_idx as f32 * row_h;
-                        let total_row_w = chunk.len() as f32 * cell_w;
-                        let start_x = grid_rect.center().x - total_row_w * 0.5;
-                        for (c_idx, ep) in chunk.iter().enumerate() {
-                            let is_conn = self.connected_peers.contains(&(ep.ip, ep.port));
-                            let cell_rect = Rect::from_min_size(
-                                Pos2::new(start_x + c_idx as f32 * cell_w, y),
-                                Vec2::new(cell_w, row_h),
-                            );
-                            let orb_center =
-                                Pos2::new(cell_rect.center().x, cell_rect.top() + 38.0);
-                            let orb_r = 31.0_f32;
-                            let resp = ui
-                                .interact(
-                                    cell_rect,
-                                    ui.id().with(("send_orb", ep.ip, ep.port, &ep.instance)),
-                                    Sense::click(),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(if can_send {
-                                    format!("点击发送至 {} ({})", ep.name, ep.ip)
-                                } else if self.send_awaiting_result {
-                                    "正在等待当前发送完成…".into()
-                                } else {
-                                    format!("请先添加文件（{}）", ep.name)
-                                });
-
-                            let bg = if resp.hovered() && can_send {
-                                Color32::from_rgb(219, 234, 254)
-                            } else if is_conn {
-                                GREEN_BG
-                            } else {
-                                Color32::WHITE
-                            };
-                            let border = if resp.hovered() && can_send {
-                                Stroke::new(2.0_f32, BLUE)
-                            } else if is_conn {
-                                Stroke::new(1.5_f32, GREEN_BORDER)
-                            } else {
-                                Stroke::new(1.2_f32, CARD_BORDER)
-                            };
-                            ui.painter().circle_filled(orb_center, orb_r, bg);
-                            ui.painter().circle_stroke(orb_center, orb_r, border);
-
-                            let icon_fg = if resp.hovered() && can_send {
-                                BLUE
-                            } else if is_conn {
-                                GREEN_TEXT
-                            } else {
-                                TEXT_SECONDARY
-                            };
-                            draw_device_glyph(ui, orb_center, ep.device_type, icon_fg, 1.35);
-
-                            // Subtle online dot on bottom-right edge of the orb
-                            let dot_pos = Pos2::new(orb_center.x + 21.0, orb_center.y + 21.0);
-                            ui.painter().circle_filled(dot_pos, 6.5, CARD_BG);
-                            ui.painter().circle_filled(
-                                dot_pos,
-                                4.5,
-                                if is_conn {
-                                    GREEN
-                                } else {
-                                    Color32::from_rgb(148, 163, 184)
-                                },
-                            );
-
-                            // Clean centered device label below orb
-                            ui.painter().text(
-                                Pos2::new(cell_rect.center().x, orb_center.y + orb_r + 16.0),
-                                Align2::CENTER_CENTER,
-                                ellipsize_orb_name(&ep.name, 11),
-                                FontId::proportional(12.0),
-                                if resp.hovered() && can_send {
-                                    BLUE_HOVER
-                                } else {
-                                    TEXT_PRIMARY
-                                },
-                            );
-                            if resp.clicked() && can_send {
-                                if let Some(d) = &self.daemon {
-                                    // Snapshot exactly what this send carries;
-                                    // only these entries are removed on
-                                    // success (FIX_PLAN 2.2).
-                                    let sending_snapshot = self.send_queue.clone();
-                                    let ok =
-                                        d.tx.try_send(DaemonCommand::SendFiles(
-                                            ep.clone(),
-                                            sending_snapshot.clone(),
-                                        ))
-                                        .is_ok();
-                                    if ok {
-                                        self.sending_files = sending_snapshot;
-                                    } else {
-                                        self.sending_files.clear();
-                                    }
-                                    handle_send_dispatch_result(
-                                        ok,
-                                        &mut self.send_awaiting_result,
-                                        &mut self.send_awaiting_since,
-                                        &mut self.send_result_overlay,
-                                        std::time::Instant::now(),
-                                    );
-                                    if !ok {
-                                        ctx.request_repaint_after(
-                                            std::time::Duration::from_millis(80),
-                                        );
-                                    }
-                                } else if self.preview_mode {
-                                    self.send_awaiting_result = false;
-                                    self.send_result_overlay = Some((
-                                        true,
-                                        format!("发送 → {}", ep.name),
-                                        std::time::Instant::now()
-                                            + std::time::Duration::from_secs(2),
-                                    ));
-                                    let sending_snapshot = self.send_queue.clone();
-                                    remove_sent_files(&mut self.send_queue, &sending_snapshot);
-                                    self.sending_files.clear();
-                                    ctx.request_repaint_after(std::time::Duration::from_millis(80));
-                                }
-                            }
-                        }
-                    }
-                });
-        }
-
-        // Inline subtle progress bar only while an active send is in flight.
-        if let Some(tr) = &self.transfer
-            && !tr.done
-            && tr.direction.starts_with("发送")
-        {
-            ui.add_space(6.0);
-            let ratio = (tr.transferred as f32 / tr.total.max(1) as f32).clamp(0.0, 1.0);
-            let (pr, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
-            let bar =
-                Rect::from_min_size(Pos2::new(pr.left(), pr.top() + 16.0), Vec2::new(width, 6.0));
-            ui.painter()
-                .rect_filled(bar, CornerRadius::same(3), STEP_TRACK_BG);
-            if ratio > 0.01 {
-                ui.painter().rect_filled(
-                    Rect::from_min_size(bar.min, Vec2::new((width * ratio).max(6.0), 6.0)),
-                    CornerRadius::same(3),
-                    BLUE,
-                );
-            }
-            ui.painter().text(
-                Pos2::new(pr.center().x, pr.top() + 6.0),
-                Align2::CENTER_CENTER,
-                format!("{} · {}%", tr.status, (ratio * 100.0).round() as i32),
-                FontId::proportional(10.5),
-                TEXT_SECONDARY,
-            );
-        }
-
-        if !is_ctx {
-            if self.send_result_overlay.is_none() {
-                if self
-                    .transfer
-                    .as_ref()
-                    .is_some_and(|t| !t.done && t.direction.starts_with("发送"))
-                {
-                    self.sync_window_height(ctx, WIN_H_SEND + 30.0);
-                } else {
-                    self.sync_window_height(ctx, WIN_H_SEND);
-                }
-            }
-            ui.add_space(10.0);
-            if let Some(idx) = centered_link_bar(ui, width, &["功能与设置", "解析日志"]) {
-                match idx {
-                    0 => {
-                        if self.daemon.as_ref().is_some_and(|d| d.is_remote_ipc) {
-                            crate::ipc::spawn_settings_window();
-                        } else {
-                            self.navigate(ctx, Screen::Settings, true);
-                        }
-                    }
-                    1 => {
-                        self.start_diagnostics(ctx);
-                        self.show_diagnostics_modal = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // Subtle tiny NIC mode footnote at very bottom (replaces big card box).
-        ui.add_space(6.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(width, 16.0),
-            Layout::top_down(Align::Center),
-            |ui| {
-                ui.label(
-                    RichText::new(if self.send_awaiting_result {
-                        "正在发送，完成后可继续添加文件"
-                    } else {
-                        "物理网卡直连已开启 · 点击设备图标发送"
-                    })
-                    .size(10.5)
-                    .color(TEXT_MUTED),
-                );
-            },
-        );
     }
 
     fn render_modals(&mut self, ctx: &egui::Context) {
@@ -4322,55 +3566,41 @@ impl eframe::App for MiApp {
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
 
-        let outer_frame = Frame::new()
-            .fill(WIN_BG)
-            .stroke(Stroke::new(1.0_f32, OUTER_BORDER))
-            .inner_margin(Margin::same(20));
-
-        egui::CentralPanel::default()
-            .frame(outer_frame)
-            .show(ctx, |ui| {
-                // Exact manual vertical spacing across all pages so fixed window heights never clip!
-                ui.spacing_mut().item_spacing.y = 0.0;
-                // Derive from the actual panel width instead of assuming
-                // WIN_W, so DPI / window-size changes cannot clip or leave
-                // a dead margin (FIX_PLAN 2.6-2).
-                let width = ui.available_width().max(120.0);
-                self.render_header(ui, ctx, frame, width);
-                ui.add_space(10.0);
-                match self.screen {
-                    Screen::Settings => self.render_settings(ui, ctx, width),
-                    // Login / Launch / SendFiles get an outer vertical
-                    // scroll area so small logical-height screens (e.g.
-                    // 1080p@175%, 768p@125%) can reach the bottom buttons
-                    // instead of clipping them (FIX_PLAN 2.6-3). Settings
-                    // already scrolls its cards internally.
-                    Screen::Login | Screen::Launch | Screen::SendFiles => {
-                        let scroll_id = match self.screen {
-                            Screen::Login => "login_scroll",
-                            Screen::Launch => "launch_scroll",
-                            _ => "send_files_scroll",
-                        };
+        if self.screen == Screen::SendFiles {
+            self.render_send_files(ctx, frame);
+        } else {
+            let outer_frame = Frame::new()
+                .fill(WIN_BG)
+                .stroke(Stroke::new(1.0_f32, OUTER_BORDER))
+                .inner_margin(Margin::same(20));
+            egui::CentralPanel::default()
+                .frame(outer_frame)
+                .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let width = ui.available_width().max(120.0);
+                    self.render_header(ui, ctx, frame, width);
+                    ui.add_space(10.0);
+                    if self.screen == Screen::Settings {
+                        self.render_settings(ui, ctx, width);
+                    } else {
                         egui::ScrollArea::vertical()
-                            .id_salt(scroll_id)
+                            .id_salt(if self.screen == Screen::Login {
+                                "login_scroll"
+                            } else {
+                                "launch_scroll"
+                            })
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                // Re-derive inside the scroll area so a
-                                // visible scrollbar narrows the content
-                                // instead of clipping its right edge.
                                 let width = ui.available_width().max(120.0);
-                                match self.screen {
-                                    Screen::Login => self.render_login(ui, ctx, width),
-                                    Screen::Launch => self.render_launch(ui, ctx, width),
-                                    Screen::SendFiles => self.render_send_files(ui, ctx, width),
-                                    Screen::Settings => {}
+                                if self.screen == Screen::Login {
+                                    self.render_login(ui, ctx, width);
+                                } else {
+                                    self.render_launch(ui, ctx, width);
                                 }
                             });
                     }
-                }
-            });
-
+                });
+        }
         self.render_modals(ctx);
     }
 
@@ -4744,13 +3974,33 @@ fn draw_device_glyph(ui: &egui::Ui, c: Pos2, device_type: u32, fg: Color32, scal
     }
 }
 
-fn ellipsize_orb_name(s: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max_chars {
-        return s.to_string();
+fn fit_line(ui: &egui::Ui, text: &str, width: f32, size: f32) -> String {
+    let text = text.replace(['\n', '\r'], " ");
+    let fits = |value: &str| {
+        ui.painter()
+            .layout_no_wrap(value.to_owned(), FontId::proportional(size), TEXT_PRIMARY)
+            .size()
+            .x
+            <= width
+    };
+    if fits(&text) {
+        return text;
     }
-    let head: String = chars[..max_chars.saturating_sub(1)].iter().collect();
-    format!("{head}…")
+    let chars: Vec<_> = text.chars().collect();
+    let mut len = chars.len().min(96);
+    while len > 0 {
+        let suffix = (len / 2).min(12);
+        let abbreviated = format!(
+            "{}…{}",
+            chars[..len - suffix].iter().collect::<String>(),
+            chars[chars.len() - suffix..].iter().collect::<String>()
+        );
+        if fits(&abbreviated) {
+            return abbreviated;
+        }
+        len -= 1;
+    }
+    "…".into()
 }
 
 #[allow(dead_code)]
