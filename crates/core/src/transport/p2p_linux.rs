@@ -281,6 +281,7 @@ struct Lease {
     device: OwnedObjectPath,
     previous: Option<OwnedObjectPath>,
     active: OwnedObjectPath,
+    displaced_lan: bool,
 }
 
 impl Lease {
@@ -402,6 +403,11 @@ async fn activate(
             && !crate::discovery::is_peer_default_gateway(session.local_ip(), session.peer_ip()),
         "upgrade no longer requested"
     );
+    // After activation the original address is gone, so identify its owner now.
+    let displaced_lan = connected
+        && if_addrs::get_if_addrs()?
+            .iter()
+            .any(|addr| addr.name == iface && addr.ip() == session.local_ip());
     let (_, active, _): (
         OwnedObjectPath,
         OwnedObjectPath,
@@ -418,6 +424,7 @@ async fn activate(
         device,
         previous,
         active,
+        displaced_lan,
     })
 }
 
@@ -427,6 +434,7 @@ async fn attach(
     offer: &UpgradeOffer,
     mac: &str,
     local: Ipv4Addr,
+    displaced_lan: bool,
 ) -> Result<()> {
     ensure!(
         channel.pending(session).await && session.prefer_p2p_upgrade(),
@@ -454,6 +462,7 @@ async fn attach(
             local,
             peer,
             timeout: Duration::from_secs(5),
+            displaced_lan,
         })
         .await
 }
@@ -483,7 +492,7 @@ async fn handle_offer(
     let result: Result<()> = async {
         let ip = tokio::time::timeout_at(deadline, lease.wait_for_ip(iface, offer.wifi.kcp_ip))
             .await??;
-        attach(session, channel, &offer, mac, ip).await?;
+        attach(session, channel, &offer, mac, ip, lease.displaced_lan).await?;
         tracing::info!("[p2p] Linux secondary link active");
         while !session.is_closed() && session.link_kind() == Some(LinkKind::Direct) {
             sleep(POLL).await;

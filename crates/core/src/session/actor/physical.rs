@@ -125,6 +125,10 @@ impl PhysicalActor {
             );
         }
         self.physical_ready = false;
+        #[cfg(target_os = "linux")]
+        {
+            self.lan_handoff = super::LanHandoff::default();
+        }
         self.error_tracker.reset(0);
         let kind = self
             .secondary
@@ -189,6 +193,8 @@ impl PhysicalActor {
             .as_ref()
             .map(|link| link.kind())
             .unwrap_or(crate::session::LinkKind::Direct);
+        #[cfg(target_os = "linux")]
+        self.lan_handoff.secondary_ended(std::time::Instant::now());
         self.secondary_ready = false;
         self.secondary_route = None;
         self.error_tracker.reset(1);
@@ -313,6 +319,8 @@ impl PhysicalActor {
             self.session
                 .set_link_route(upgrade.previous_route.0, upgrade.previous_route.1);
             let _ = upgrade.reply.send(Err(anyhow::anyhow!(reason.clone())));
+            #[cfg(target_os = "linux")]
+            self.lan_handoff.secondary_ended(std::time::Instant::now());
             self.secondary_ready = false;
             self.secondary_route = None;
             if self.transport.is_active() {

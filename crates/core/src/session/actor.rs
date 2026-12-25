@@ -1,7 +1,11 @@
 //! Physical actor state shared across physical, logical and SDK handling.
 mod command;
 mod data;
+#[cfg(target_os = "linux")]
+mod lan_handoff;
 mod logical;
+#[cfg(target_os = "linux")]
+use lan_handoff::LanHandoff;
 mod physical;
 mod receive;
 mod sdk;
@@ -269,6 +273,8 @@ pub(super) struct PhysicalActor {
     error_tracker: LinkErrorTracker,
     next_channel_generation: u64,
     fallback_grace_until: Option<Instant>,
+    #[cfg(target_os = "linux")]
+    lan_handoff: LanHandoff,
     heartbeat_queue_failures: [u64; 2],
     last_mesh_clamp_count: u64,
 }
@@ -314,6 +320,8 @@ impl PhysicalActor {
             error_tracker: LinkErrorTracker::default(),
             next_channel_generation: 1,
             fallback_grace_until: None,
+            #[cfg(target_os = "linux")]
+            lan_handoff: LanHandoff::default(),
             heartbeat_queue_failures: [0, 0],
             last_mesh_clamp_count: crate::protocol::wire::mesh_clamp_count(),
         })
@@ -427,9 +435,16 @@ impl PhysicalActor {
                                 || self
                                     .fallback_grace_until
                                     .is_some_and(|until| Instant::now() < until);
+                            #[cfg(target_os = "linux")]
+                            let pending_upgrade = pending_upgrade || (self.closing.is_none()
+                                && self.transport.is_active()
+                                && self.lan_handoff.defers_idle(
+                                    Instant::now(), last,
+                                    self.secondary_ready && self.physical_active(1),
+                                ));
                             if pending_upgrade {
-                                // Grace period while a P2P join or attach is actively in flight
-                                // (bounded by `UpgradeState::Client` / `upgrade.deadline`).
+                                // Keep ticking the secondary link, heartbeats and close deadlines
+                                // even when the original Wi-Fi is temporarily unavailable.
                                 let over_ms = last
                                     .elapsed()
                                     .saturating_sub(self.session.inner.options.idle_timeout)
@@ -437,7 +452,7 @@ impl PhysicalActor {
                                 if over_ms % 5000 < 60 {
                                     tracing::debug!(
                                         target: "session",
-                                        "[session] session={} deferring primary {} idle timeout while P2P upgrade is pending (over={}ms)",
+                                        "[session] session={} deferring primary {} idle timeout during link handoff (over={}ms)",
                                         self.session.log_id(),
                                         self.transport.kind(),
                                         over_ms

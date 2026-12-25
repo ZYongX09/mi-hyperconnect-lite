@@ -215,6 +215,8 @@ pub(crate) struct UpgradePhysicalParams {
     pub(crate) local: Ipv4Addr,
     pub(crate) peer: Ipv4Addr,
     pub(crate) timeout: Duration,
+    #[cfg(target_os = "linux")]
+    pub(crate) displaced_lan: bool,
 }
 
 enum Command {

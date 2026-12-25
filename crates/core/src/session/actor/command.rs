@@ -254,6 +254,8 @@ impl PhysicalActor {
             local,
             peer,
             timeout,
+            #[cfg(target_os = "linux")]
+            displaced_lan,
         } = params;
         let connection = self
             .connections
@@ -292,6 +294,14 @@ impl PhysicalActor {
                 from: self.transport.kind(),
                 to: kind,
             });
+        #[cfg(target_os = "linux")]
+        if displaced_lan
+            && kind == crate::session::LinkKind::Direct
+            && self.transport.kind() == crate::session::LinkKind::Lan
+            && self.transport.is_active()
+        {
+            self.lan_handoff = super::LanHandoff::Displaced;
+        }
         self.secondary = Some(secondary);
         self.upgrade = Some(PendingPhysical {
             full,
