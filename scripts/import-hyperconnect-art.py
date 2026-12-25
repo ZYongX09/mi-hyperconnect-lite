@@ -23,6 +23,33 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def import_system_icons(root, output):
+    tray = root / 'resources/tray/tray-icon.png'
+    if digest(tray) != '7ac53ea3d44d96b4a2fa7305553ef37377fb08502ad4f2d564aef47244af5695':
+        raise ValueError('Unexpected tray artwork')
+    shutil.copyfile(tray, output / 'tray.png')
+
+    # These ICOs include lossless 256px PNG frames; no PE execution or icon converter needed.
+    assets = root / 'resources/native-interconnect/win32/Assets'
+    for source, target, expected in [
+        ('smart_share', 'launcher', '46aaeebb42416ab40e45331c1c5261cf5b2bffc177e480365e95ab767266cd34'),
+        ('midrop_logo', 'transfer', '3c10da864ff0f6138c6dbc8d6e630054a5db128298daf83c9da962307ed523c2'),
+    ]:
+        data = (assets / (source + '.ico')).read_bytes()
+        reserved, kind, count = struct.unpack_from('<HHH', data)
+        if reserved or kind != 1 or not 1 <= count <= 32:
+            raise ValueError(f'Invalid icon header: {source}')
+        for i in range(count):
+            width, height, size, start = struct.unpack_from('<BB6xII', data, 6 + 16*i)
+            if width == height == 0:
+                png = data[start:start + size]
+                if hashlib.sha256(png).hexdigest() == expected:
+                    (output / (target + '.png')).write_bytes(png)
+                    break
+        else:
+            raise ValueError(f'Missing expected 256px frame: {source}')
+
+
 def read_assets(archive, output):
     _, header, _, length = struct.unpack('<IIII', archive.read(16))
     root = json.loads(archive.read(length))
@@ -74,29 +101,41 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('installer', type=Path)
     parser.add_argument('--output', type=Path, default=data / 'mi-hyperconnect-lite/artwork/hc644')
+    parser.add_argument('--add-missing', action='store_true',
+                        help='Extend an existing local pack without replacing any files.')
     args = parser.parse_args()
-    if args.output.exists():
-        parser.error('Output already exists; choose an unused directory.')
+    if args.output.is_symlink() or (args.output.exists() and not (args.add_missing and args.output.is_dir())):
+        parser.error('Choose an unused directory or --add-missing for an existing pack.')
     if digest(args.installer) != INSTALLER:
         parser.error('Expected the supported x64 2.0.6.644 installer, not another build.')
     os.umask(0o077)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
         root = Path(tmp)
-        archive = root / 'app.asar'
-        with archive.open('xb') as out:
-            subprocess.run(['7z', 'x', '-mmt=1', '-so', '--', args.installer.resolve(),
-                            'resources/app.asar'], stdout=out, check=True)
+        assets = 'resources/native-interconnect/win32/Assets/'
+        subprocess.run(['7z', 'x', '-mmt=1', '-bso0', '--', args.installer.resolve(),
+                        'resources/app.asar', 'resources/tray/tray-icon.png',
+                        assets + 'smart_share.ico', assets + 'midrop_logo.ico'],
+                       cwd=root, check=True)
+        archive = root / 'resources/app.asar'
         if digest(archive) != ASAR:
             parser.error('Unexpected ASAR content.')
         art = root / 'art'
         art.mkdir()
+        import_system_icons(root, art)
         with archive.open('rb') as stream:
             read_assets(stream, art)
-        args.output.mkdir()
+        args.output.mkdir(exist_ok=args.add_missing)
+        added = 0
         for image in art.glob('*.png'):
-            shutil.move(image, args.output / image.name)
-    print(f'Installed local artwork in {args.output}')
+            try:
+                os.link(image, args.output / image.name)
+            except FileExistsError:
+                if not args.add_missing:
+                    raise
+            else:
+                added += 1
+    print(f'Added {added} images in {args.output}')
 
 
 if __name__ == '__main__':

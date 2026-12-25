@@ -1,4 +1,4 @@
-//! Cross-platform system tray icon matching Mi HyperConnect Lite's `logo.svg`.
+//! Cross-platform system tray and menu dispatch.
 //!   - DoubleClick mode: left double-click opens Settings; right-click shows the
 //!     native menu （打开主界面 / 发送文件... / 退出小米互联轻量版）.
 //!   - RightClick mode : single right-click (button up) directly opens Settings.
@@ -17,7 +17,7 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
     mpsc,
 };
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
+use tray_icon::menu::{IconMenuItem, Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 pub enum TrayAction {
@@ -155,8 +155,8 @@ fn menu_attached(mode: TrayOpenMode) -> bool {
 /// loops respond without delay.
 fn build_tray_menu() -> Result<(Menu, TrayMenuIds)> {
     let menu = Menu::new();
-    let open_item = MenuItem::new("打开主界面", true, None);
-    let send_item = MenuItem::new("发送文件...", true, None);
+    let open_item = IconMenuItem::new("打开主界面", true, icon::Role::App.menu(), None);
+    let send_item = IconMenuItem::new("发送文件...", true, icon::Role::Transfer.menu(), None);
     let quit_item = MenuItem::new("退出小米互联轻量版", true, None);
     let ids = TrayMenuIds {
         open: open_item.id().clone(),
@@ -184,7 +184,11 @@ impl AppTray {
         *DISPATCH.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
         ensure_global_handler();
 
-        let (rgba, w, h) = icon::build_brand_rgba(32);
+        let egui::IconData {
+            rgba,
+            width: w,
+            height: h,
+        } = icon::Role::Tray.native();
         let tray_icon =
             Icon::from_rgba(rgba, w, h).map_err(|e| anyhow::anyhow!("create tray icon: {e}"))?;
         let attach_menu = menu_attached(open_mode);

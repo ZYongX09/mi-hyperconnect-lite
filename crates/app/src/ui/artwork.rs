@@ -1,7 +1,7 @@
 use egui::{Color32, FontId, Pos2, Rect, TextureHandle, Ui, Vec2};
 use serde::{Deserialize, Serialize};
 
-fn load(ctx: &egui::Context, name: &str) -> Option<TextureHandle> {
+pub(crate) fn load_png(name: &'static str) -> Option<image::RgbaImage> {
     let path = mi_core::paths::try_data_dir()
         .ok()?
         .join("artwork/hc644")
@@ -17,7 +17,11 @@ fn load(ctx: &egui::Context, name: &str) -> Option<TextureHandle> {
     limits.max_image_height = Some(1024);
     limits.max_alloc = Some(16 * 1024 * 1024);
     reader.limits(limits);
-    let img = reader.decode().ok()?.into_rgba8();
+    Some(reader.decode().ok()?.into_rgba8())
+}
+
+fn load(ctx: &egui::Context, name: &'static str) -> Option<TextureHandle> {
+    let img = load_png(name)?;
     let size = [img.width() as usize, img.height() as usize];
     let pixels = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
     Some(ctx.load_texture(name, pixels, egui::TextureOptions::LINEAR))

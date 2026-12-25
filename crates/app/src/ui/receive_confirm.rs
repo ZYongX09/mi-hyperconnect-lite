@@ -139,7 +139,6 @@ pub(crate) fn run_dialog() -> Result<()> {
     let deadline = Instant::now() + Duration::from_millis(offer.remaining_ms);
     let accepted = Arc::new(AtomicBool::new(false));
     let response = accepted.clone();
-    let (rgba, width, height) = crate::icon::build_brand_rgba(64);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
@@ -149,11 +148,7 @@ pub(crate) fn run_dialog() -> Result<()> {
             .with_decorations(false)
             .with_resizable(false)
             .with_always_on_top()
-            .with_icon(egui::IconData {
-                rgba,
-                width,
-                height,
-            }),
+            .with_icon(crate::icon::Role::Transfer.native()),
         centered: true,
         persist_window: false,
         ..Default::default()

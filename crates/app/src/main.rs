@@ -334,7 +334,11 @@ fn open_gui(
     };
     let valid_pos =
         saved_pos.and_then(|p| win32_window::clamp_pos_to_virtual_screen(p, win_w, win_h));
-    let (rgba, iw, ih) = icon::build_brand_rgba(64);
+    let role = if initial_screen == Screen::SendFiles {
+        icon::Role::Transfer
+    } else {
+        icon::Role::App
+    };
     let native_titlebar = ui::should_use_native_titlebar(&config);
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([win_w, win_h])
@@ -346,11 +350,7 @@ fn open_gui(
             "mi-hyperconnect"
         })
         .with_drag_and_drop(true)
-        .with_icon(egui::IconData {
-            rgba,
-            width: iw,
-            height: ih,
-        })
+        .with_icon(role.native())
         .with_title(title);
     if !native_titlebar {
         // Transparent borderless viewport avoids winit 0.30's Win10 WM_NCCALCSIZE
@@ -389,7 +389,6 @@ fn open_update_gui(
     preview_mode: bool,
 ) -> Result<()> {
     let title = "发现新版本 · 小米互联轻量版";
-    let (rgba, iw, ih) = icon::build_brand_rgba(64);
     let native_titlebar = ui::should_use_native_titlebar(&config);
     let [win_w, win_h] = ui::clamped_window_size([ui::UPDATE_WIN_W, ui::UPDATE_WIN_H]);
     let mut viewport = egui::ViewportBuilder::default()
@@ -397,11 +396,7 @@ fn open_update_gui(
         .with_resizable(false)
         .with_decorations(native_titlebar)
         .with_app_id("mi-hyperconnect-update")
-        .with_icon(egui::IconData {
-            rgba,
-            width: iw,
-            height: ih,
-        })
+        .with_icon(icon::Role::App.native())
         .with_title(title);
     if !native_titlebar {
         viewport = viewport.with_transparent(true);

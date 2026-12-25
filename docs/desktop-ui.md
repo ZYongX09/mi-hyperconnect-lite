@@ -10,7 +10,9 @@
 python3 scripts/import-hyperconnect-art.py "$HOME/Downloads/HyperConnect_AI.exe"
 ```
 
-只支持 [评估报告](hyperconnect-linux.md) 所列 x64 2.0.6.644 样本。脚本按安装包和 ASAR 摘要固定版本，静态读取 10 种文件图标、互传角标、3 种设备图、应用图标和互传插图，在 `${XDG_DATA_HOME:-$HOME/.local/share}/mi-hyperconnect-lite/artwork/hc644/` 生成 16 张 PNG。不会运行安装包、前端脚本或 Windows 插件；输出目录已存在时拒绝覆盖。该目录及其内容不属于本仓库的 MIT 许可分发物，不要将它提交到仓库。
+只支持 [评估报告](hyperconnect-linux.md) 所列 x64 2.0.6.644 样本。脚本按安装包和 ASAR 摘要固定版本，在 `${XDG_DATA_HOME:-$HOME/.local/share}/mi-hyperconnect-lite/artwork/hc644/` 生成本地 PNG。不会运行安装包、前端脚本或 Windows 插件。已有旧版素材时，在命令末尾添加 `--add-missing`，只补齐缺失图片，不覆盖已有文件。该目录不属于本仓库的 MIT 许可分发物，请勿提交。
+
+原生窗口和托盘分别使用 `launcher.png`（`smart_share.ico` 中与主程序资源相同的 256px 帧）、`transfer.png`（`midrop_logo.ico` 的 256px 帧）和 `tray.png`（`resources/tray/tray-icon.png`，48px）。菜单的打开与发送操作分别选用应用和互传图标。Linux 应用菜单可将个人 `.desktop` 文件的 `Icon=` 设为 `launcher.png` 的绝对路径；Wayland 按 app-id 查找图标的桌面还可在用户图标主题中注册 `mi-hyperconnect`、`mi-hyperconnect-update`、`mi-hyperconnect-send` 和 `mi-hyperconnect-receive`。导入脚本不改桌面配置。
 
 进程按需读取图片，缺失或无效时使用本地绘图。要恢复默认绘图，可将个人 `hc644` 素材目录移出 `artwork`，再重新打开界面。无需改系统字体。账号页不提供官方密码输入框，也不加载官方登录网页，仍使用轻量版原有的扫码流程。
 

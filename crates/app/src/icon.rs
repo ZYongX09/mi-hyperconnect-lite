@@ -1,5 +1,56 @@
-//! Exact vector rendering of Mi HyperConnect Lite's `logo.svg` brand icon
-//! (rounded blue gradient square + white bidirectional arrows, zero copyrighted assets).
+//! Native window, tray and menu icons with an independent vector fallback.
+use crate::ui::artwork::load_png;
+use image::{RgbaImage, imageops};
+
+#[derive(Clone, Copy)]
+pub enum Role {
+    App,
+    Transfer,
+    Tray,
+}
+
+impl Role {
+    fn sources(self) -> &'static [&'static str] {
+        match self {
+            Self::App => &["launcher", "app"],
+            Self::Transfer => &["transfer", "badge", "launcher", "app"],
+            Self::Tray => &["tray", "launcher", "app"],
+        }
+    }
+
+    fn pixels(
+        self,
+        size: u32,
+        mut load: impl FnMut(&'static str) -> Option<RgbaImage>,
+    ) -> Option<Vec<u8>> {
+        let raw = self.sources().iter().find_map(|name| {
+            load(name).filter(|img| img.width() == img.height() && img.pixels().any(|p| p[3] != 0))
+        })?;
+        if raw.width() == size {
+            return Some(raw.into_raw());
+        }
+        Some(imageops::resize(&raw, size, size, imageops::FilterType::Lanczos3).into_raw())
+    }
+
+    pub fn native(self) -> egui::IconData {
+        let size = match self {
+            Self::Tray => 48,
+            _ => 64,
+        };
+        let rgba = self
+            .pixels(size, load_png)
+            .unwrap_or_else(|| build_brand_rgba(size));
+        egui::IconData {
+            rgba,
+            width: size,
+            height: size,
+        }
+    }
+
+    pub fn menu(self) -> Option<tray_icon::menu::Icon> {
+        tray_icon::menu::Icon::from_rgba(self.pixels(16, load_png)?, 16, 16).ok()
+    }
+}
 
 fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let abx = bx - ax;
@@ -16,7 +67,7 @@ fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 
 }
 
 /// Renders the exact 128x128 viewBox from `docs/images/logo.svg` at any square size.
-pub fn build_brand_rgba(size: u32) -> (Vec<u8>, u32, u32) {
+fn build_brand_rgba(size: u32) -> Vec<u8> {
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     let scale = 128.0 / size as f32;
     let half = 58.0_f32;
@@ -74,5 +125,45 @@ pub fn build_brand_rgba(size: u32) -> (Vec<u8>, u32, u32) {
         }
     }
 
-    (rgba, size, size)
+    rgba
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    #[test]
+    fn tray_and_windows_select_distinct_local_art() {
+        let load = |name: &str| {
+            let red = match name {
+                "tray" => 1,
+                "launcher" => 2,
+                "transfer" => 3,
+                _ => 0,
+            };
+            Some(RgbaImage::from_pixel(4, 4, Rgba([red, 0, 0, 255])))
+        };
+        for (role, expected) in [(Role::Tray, 1), (Role::App, 2), (Role::Transfer, 3)] {
+            let data = role.pixels(4, load).unwrap();
+            assert_eq!(data.len(), 64);
+            assert_eq!(data[0], expected);
+        }
+    }
+
+    #[test]
+    fn missing_or_unusable_assets_do_not_hide_the_tray() {
+        let prev = Role::Tray
+            .pixels(16, |name| match name {
+                "tray" => Some(RgbaImage::new(5, 5)),
+                "launcher" => Some(RgbaImage::from_pixel(8, 4, Rgba([0, 0, 0, 255]))),
+                "app" => Some(RgbaImage::from_pixel(8, 8, Rgba([4, 5, 6, 255]))),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(prev.len(), 16 * 16 * 4);
+        assert_eq!(&prev[..4], &[4, 5, 6, 255]);
+        assert!(Role::Tray.pixels(48, |_| None).is_none());
+        assert!(build_brand_rgba(48).chunks_exact(4).any(|p| p[3] != 0));
+    }
 }
