@@ -1,3 +1,5 @@
+mod peers;
+use super::SettingsSubPage;
 use super::{
     AMBER, AppConfig, BLUE, BLUE_HOVER, BLUE_LINK, CARD_BG, DIVIDER, MiApp, Screen, SendUiMode,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, artwork, draw_default_avatar, draw_device_glyph,
@@ -8,6 +10,7 @@ use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, Sense, Stroke, Ui, UiBuilder,
     Vec2, pos2, vec2,
 };
+use mi_core::ClipboardSyncMode;
 use std::{path::PathBuf, time::Duration};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +189,7 @@ impl MiApp {
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             if resp.clicked() {
                 self.settings_tab = tab;
+                self.settings_sub_page = SettingsSubPage::Main;
             }
             let active = tab == self.settings_tab;
             if active || resp.hovered() || resp.has_focus() {
@@ -247,23 +251,27 @@ impl MiApp {
         heading(ui, "内容同步");
         let mut dirty = options(
             ui,
-            &mut [
-                (
-                    "跨设备剪贴板",
-                    "在电脑和已连接的小米设备间同步文字和图片",
-                    &mut self.config.clipboard_sync_enabled,
-                    "tg_clip",
-                ),
-                #[cfg(target_os = "windows")]
-                (
-                    "剪贴板同步提示",
-                    "同步时显示通知",
-                    &mut self.config.show_clipboard_popup,
-                    "tg_clip_popup",
-                ),
-            ],
+            &mut [(
+                "跨设备剪贴板",
+                "在电脑和已连接的小米设备间同步文字和图片",
+                &mut self.config.clipboard_sync_enabled,
+                "tg_clip",
+            )],
         );
-        ui.add_space(20.0);
+        ui.add_space(4.0);
+        let scope = match self.config.clipboard_sync_mode {
+            ClipboardSyncMode::All => "所有设备".to_owned(),
+            ClipboardSyncMode::AllowList => {
+                format!("已选 {} 台", self.config.clipboard_target_peers.len())
+            }
+        };
+        let row = group(ui, 42.0);
+        if peers::details(ui, row, "剪贴板同步范围", &scope) {
+            self.settings_sub_page = SettingsSubPage::ClipboardSync;
+            self.refresh_devices();
+            ui.ctx().request_repaint();
+        }
+        ui.add_space(12.0);
         heading(ui, "小米互传");
         let confirmation = if cfg!(any(target_os = "windows", target_os = "linux")) {
             "关闭后，每次接收文件前都需要你确认"
@@ -300,7 +308,18 @@ impl MiApp {
                 ),
             ],
         );
-        ui.add_space(20.0);
+        ui.add_space(4.0);
+        let row = group(ui, 42.0);
+        let state = if self.config.lan_pc_transfer_enabled {
+            "已开启"
+        } else {
+            "已关闭"
+        };
+        if peers::details(ui, row, "局域网电脑互传（实验性）", state) {
+            self.settings_sub_page = SettingsSubPage::LanPcTransfer;
+            ui.ctx().request_repaint();
+        }
+        ui.add_space(12.0);
         heading(ui, "接收文件夹");
         self.directory_settings(ui);
         dirty
@@ -476,6 +495,7 @@ impl MiApp {
                         width,
                         &["互联", "通用", "关于", "账号"],
                     ) {
+                        self.settings_sub_page = SettingsSubPage::Main;
                         match idx {
                             0 => self.settings_tab = Tab::Connect,
                             1 => self.settings_tab = Tab::General,
@@ -486,37 +506,46 @@ impl MiApp {
                     content.add_space(8.0);
                 }
                 let (title, _) = content.allocate_exact_size(vec2(width, 36.0), Sense::hover());
-                content.painter().text(
-                    title.left_center(),
-                    Align2::LEFT_CENTER,
-                    match self.settings_tab {
-                        Tab::Connect => "互联设置",
-                        Tab::General => "通用",
-                        Tab::About => "关于与帮助",
-                    },
-                    FontId::proportional(24.0),
-                    TEXT_PRIMARY,
-                );
-                if self.feature_hub_mode {
-                    let button = Rect::from_center_size(
-                        title.right_center() - vec2(46.0, 0.0),
-                        vec2(92.0, 30.0),
+                let subpage = self.settings_sub_page;
+                if subpage != SettingsSubPage::Main {
+                    self.detail_header(&content, title);
+                } else {
+                    content.painter().text(
+                        title.left_center(),
+                        Align2::LEFT_CENTER,
+                        match self.settings_tab {
+                            Tab::Connect => "互联设置",
+                            Tab::General => "通用",
+                            Tab::About => "关于与帮助",
+                        },
+                        FontId::proportional(24.0),
+                        TEXT_PRIMARY,
                     );
-                    if link(&content, button, "发送文件", BLUE_LINK) {
-                        self.send_window(ctx);
+                    if self.feature_hub_mode {
+                        let button = Rect::from_center_size(
+                            title.right_center() - vec2(46.0, 0.0),
+                            vec2(92.0, 30.0),
+                        );
+                        if link(&content, button, "发送文件", BLUE_LINK) {
+                            self.send_window(ctx);
+                        }
                     }
                 }
                 content.add_space(14.0);
                 let footer = if self.feature_hub_mode { 60.0 } else { 66.0 };
                 let height = (content.available_height() - footer).max(60.0);
                 let dirty = egui::ScrollArea::vertical()
-                    .id_salt(("settings", self.settings_tab as u8))
+                    .id_salt(("settings", self.settings_tab as u8, subpage as u8))
                     .auto_shrink([false, false])
                     .max_height(height)
                     .show(&mut content, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         match self.settings_tab {
-                            Tab::Connect => self.connect_settings(ui),
+                            Tab::Connect => match subpage {
+                                SettingsSubPage::Main => self.connect_settings(ui),
+                                SettingsSubPage::ClipboardSync => self.clipboard_settings(ui),
+                                SettingsSubPage::LanPcTransfer => self.pc_settings(ui),
+                            },
                             Tab::General => self.general_settings(ui),
                             Tab::About => {
                                 self.about_settings(ui);
@@ -531,10 +560,14 @@ impl MiApp {
                 content.add_space(14.0);
                 content.horizontal(|ui| {
                     let w = ui.available_width();
-                    let bw = if self.feature_hub_mode { 96.0 } else { 128.0 };
+                    let bw = if self.feature_hub_mode || subpage != SettingsSubPage::Main {
+                        96.0
+                    } else {
+                        128.0
+                    };
                     let (back, _) =
                         ui.allocate_exact_size(vec2(w - bw - 10.0, 36.0), Sense::hover());
-                    if self.feature_hub_mode {
+                    if self.feature_hub_mode || subpage != SettingsSubPage::Main {
                         ui.painter().text(
                             back.left_center(),
                             Align2::LEFT_CENTER,
@@ -552,7 +585,9 @@ impl MiApp {
                     }
                     if primary_button(
                         ui,
-                        if self.feature_hub_mode {
+                        if subpage != SettingsSubPage::Main {
+                            "返回"
+                        } else if self.feature_hub_mode {
                             "完成"
                         } else {
                             "下一步"
@@ -562,6 +597,11 @@ impl MiApp {
                     )
                     .clicked()
                     {
+                        if subpage != SettingsSubPage::Main {
+                            self.settings_sub_page = SettingsSubPage::Main;
+                            ctx.request_repaint();
+                            return;
+                        }
                         self.save_config(ctx);
                         if self.feature_hub_mode {
                             self.close_or_hide(ctx);
@@ -609,7 +649,27 @@ impl MiApp {
             .vertical_align(Align::Center)
             .margin(Margin::symmetric(10, 5));
         let dev_resp = dev_edit_ui.add_sized(Vec2::new(dev_input_w, 30.0), dev_te);
-        let dev_enter = dev_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let (enter_pressed, next_ime_composing, suppress_enter) = ui.input(|i| {
+            let enter = i.key_pressed(egui::Key::Enter);
+            let (composing, suppress) =
+                super::resolve_device_name_ime_state(self.device_name_ime_composing, &i.events);
+            (enter, composing, suppress)
+        });
+        if dev_resp.has_focus() || dev_resp.lost_focus() {
+            self.device_name_ime_composing = next_ime_composing;
+        } else {
+            self.device_name_ime_composing = false;
+        }
+        // While an IME composition is active (or just committed in this frame),
+        // pressing Enter confirms the IME candidate rather than finishing
+        // device-name editing. Re-focus the TextEdit if egui blurred it on Enter.
+        let ime_enter_consumed = enter_pressed && suppress_enter;
+        if ime_enter_consumed && dev_resp.lost_focus() {
+            dev_resp.request_focus();
+        }
+        let dev_enter =
+            !suppress_enter && enter_pressed && (dev_resp.has_focus() || dev_resp.lost_focus());
+        let dev_finished = (!ime_enter_consumed && dev_resp.lost_focus()) || dev_enter;
         // Resolve the restore button before the lost-focus save:
         // clicking it also makes the text field lose focus in the
         // same frame, and handling lost_focus first would save the
@@ -625,11 +685,16 @@ impl MiApp {
         if restore_clicked {
             // Skip any same-frame lost_focus/Enter save; the final
             // (and only) saved value is the hostname.
+            self.device_name_ime_composing = false;
             let host = AppConfig::default().device_name;
             self.device_name_text = host.clone();
             self.config.device_name = host;
             self.save_config(ctx);
-        } else if dev_resp.lost_focus() || dev_enter {
+        } else if dev_finished {
+            self.device_name_ime_composing = false;
+            if dev_enter && dev_resp.has_focus() {
+                dev_resp.surrender_focus();
+            }
             // Same rule as the daemon's `sanitize_updated_config`:
             // trim, then reject empty or control-character names
             // (rolling the text field back to the current config
@@ -707,15 +772,24 @@ impl MiApp {
             .margin(Margin::symmetric(10, 5));
         let te_resp = edit_ui.add_sized(Vec2::new(input_w, 30.0), te);
         if te_resp.changed() {
-            self.config.receive_dir = PathBuf::from(&self.path_text);
+            // Do not mutate `self.config.receive_dir` until validated on
+            // blur so invalid edits never leak into unrelated saves (M-14).
             self.schedule_dir_exists_check(ctx, 250);
         }
         if te_resp.lost_focus() {
-            let typed = PathBuf::from(&self.path_text);
-            if self.config.receive_dir != typed {
-                self.config.receive_dir = typed;
+            let trimmed = self.path_text.trim();
+            let candidate = PathBuf::from(trimmed);
+            if !trimmed.is_empty() && !trimmed.contains('\0') && candidate.is_absolute() {
+                if self.config.receive_dir != candidate {
+                    self.config.receive_dir = candidate;
+                }
+                self.save_config(ctx);
+            } else {
+                // Roll back the invalid draft to the last valid directory (M-14).
+                self.path_text = self.config.receive_dir.display().to_string();
+                self.logs
+                    .push_back("接收目录无效（须为非空绝对路径），已恢复原目录。".into());
             }
-            self.save_config(ctx);
         }
 
         let browse_rect = Rect::from_min_size(

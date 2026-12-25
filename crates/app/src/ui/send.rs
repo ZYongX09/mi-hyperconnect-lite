@@ -209,18 +209,32 @@ fn device_grid(
                             .circle_filled(ctr, 32.0, Color32::from_rgb(160, 164, 171));
                         draw_device_glyph(ui, ctr, ep.device_type, Color32::WHITE, 1.8);
                     }
-                    let title = super::fit_line(ui, &ep.name, 104.0, 15.0);
+                    let name = ep.name.replace(['\n', '\r'], " ");
+                    let (first, second) = super::wrap_orb_name_two_lines(&name, 16);
+                    if let Some(second) = second {
+                        for (line, y) in [(first, 88.0), (second, 105.0)] {
+                            label(
+                                ui,
+                                cell.center_top() + vec2(0.0, y),
+                                Align2::CENTER_CENTER,
+                                &super::fit_line(ui, &line, 106.0, 12.5),
+                                12.5,
+                                TEXT_PRIMARY,
+                            );
+                        }
+                    } else {
+                        label(
+                            ui,
+                            cell.center_top() + vec2(0.0, 100.0),
+                            Align2::CENTER_CENTER,
+                            &super::fit_line(ui, &first, 104.0, 15.0),
+                            15.0,
+                            TEXT_PRIMARY,
+                        );
+                    }
                     label(
                         ui,
-                        cell.center_top() + vec2(0.0, 100.0),
-                        Align2::CENTER_CENTER,
-                        &title,
-                        15.0,
-                        TEXT_PRIMARY,
-                    );
-                    label(
-                        ui,
-                        cell.center_top() + vec2(0.0, 121.0),
+                        cell.center_top() + vec2(0.0, 123.0),
                         Align2::CENTER_CENTER,
                         if online { "已连接" } else { "已发现" },
                         13.0,

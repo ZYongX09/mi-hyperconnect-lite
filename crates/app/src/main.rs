@@ -65,7 +65,7 @@ struct Cli {
     #[arg(long)]
     version_verbose: bool,
 
-    /// Preview with demo data (6 = standalone Send UI, 7 = update, 8 = Linux receive or Windows Star, 9 = Star, 10 = settings hub, 11 = QR, 12 = general, 13 = about).
+    /// Preview with demo data (6 = standalone Send UI, 7 = update, 8 = Linux receive or Windows Star, 9 = Star, 10 = settings hub, 11 = QR, 12 = general, 13 = about, 14 = clipboard, 15 = LAN PC transfer).
     #[arg(long, exclusive = true)]
     preview_step: Option<u8>,
 }
@@ -113,10 +113,16 @@ fn main() -> Result<()> {
         println!("mi-hyperconnect {} ({sha})", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    // Use distinct log files per GUI window mode so concurrent Settings,
+    // SendFiles, and Update windows never contend on `ui.log` rotation (M-22).
     let log_role = if is_cli {
         "cli"
     } else if cli.daemon {
         "daemon"
+    } else if cli.send_ui.is_some() {
+        "ui-send"
+    } else if cli.update_ui {
+        "ui-update"
     } else {
         "ui"
     };
@@ -165,7 +171,10 @@ fn main() -> Result<()> {
                 anyhow::bail!("请先登录小米账号（运行 GUI 完成扫码登录）");
             };
             let found = discovery::discover_all(Duration::from_secs(4)).await?;
-            let Some(ep) = found.into_iter().next() else {
+            let Some(ep) = found.into_iter().find(|ep| {
+                config.lan_pc_transfer_enabled
+                    || !mi_core::config::is_pc_device_type(ep.device_type)
+            }) else {
                 anyhow::bail!("未在局域网发现小米设备");
             };
             let cli_device_name = config.device_name.clone();
@@ -174,7 +183,8 @@ fn main() -> Result<()> {
                 &ep,
                 mi_core::ConnectOptions {
                     device_name: config.device_name,
-                    prefer_p2p_upgrade: config.high_speed_transfer,
+                    prefer_p2p_upgrade: config.high_speed_transfer
+                        && !mi_core::config::is_pc_device_type(ep.device_type),
                     ..Default::default()
                 },
             )
@@ -191,14 +201,6 @@ fn main() -> Result<()> {
             Ok::<_, anyhow::Error>(())
         })?;
         return Ok(());
-    }
-
-    // Keep Explorer classic context menu, SendTo shortcut, and autostart synced to current exe.
-    if cli.preview_step.is_none() {
-        shell_menu::ensure_registered(config.show_shell_menu);
-        if config.auto_start {
-            let _ = autostart::set_enabled(true);
-        }
     }
 
     if cli.daemon {
@@ -429,6 +431,9 @@ fn run_daemon_host(config: AppConfig) {
         tracing::info!("daemon already running; exiting duplicate instance");
         return;
     };
+    // Only the winning primary daemon instance updates shell menu entries (M-24);
+    // `reconcile_autostart` already runs inside `spawn_daemon_with_sink`.
+    shell_menu::ensure_registered(config.show_shell_menu);
 
     let initial_show_tray = config.show_tray_icon;
     let initial_tray_mode = config.tray_open_mode;

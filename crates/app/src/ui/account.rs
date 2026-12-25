@@ -279,8 +279,14 @@ impl MiApp {
         if primary_button(ui, "启动互联服务", width, 40.0).clicked() {
             self.config.setup_completed = true;
             self.save_config(ctx);
-            if let Some(d) = &self.daemon {
-                let _ = d.tx.try_send(DaemonCommand::StartService);
+            if let Some(d) = &self.daemon
+                && !d.send_reliable(
+                    DaemonCommand::StartService,
+                    std::time::Duration::from_millis(250),
+                )
+            {
+                self.push_log("启动服务指令未能入队，请重试。".into());
+                return;
             }
             self.feature_hub_mode = true;
             self.screen = Screen::Settings;

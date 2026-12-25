@@ -226,6 +226,28 @@ pub fn apply_source_url(raw_github_url: &str, source: UpdateSource) -> Result<St
     Ok(url)
 }
 
+/// Strictly validate a GitHub Releases HTML URL before exposing it to the UI
+/// "浏览器打开" button, rejecting traversal segments and credentials (N-02).
+pub fn is_safe_release_html_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    let lower_raw = raw.to_ascii_lowercase();
+    parsed.scheme() == "https"
+        && parsed.host_str() == Some("github.com")
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.port().is_none()
+        && !raw.contains("..")
+        && !lower_raw.contains("%2e")
+        && !lower_raw.contains("%252e")
+        && !raw.contains('\\')
+        && parsed
+            .path_segments()
+            .is_some_and(|mut segs| !segs.any(|s| s == "." || s == ".."))
+        && parsed.as_str().starts_with(ALLOWED_HTML_PREFIX)
+}
+
 fn parse_release_json(bytes: &[u8], preferred_asset: &str) -> Result<Option<ReleaseInfo>> {
     let dto: GithubReleaseDto =
         serde_json::from_slice(bytes).context("解析 GitHub Release JSON 失败")?;
@@ -239,16 +261,17 @@ fn parse_release_json(bytes: &[u8], preferred_asset: &str) -> Result<Option<Rele
     let tag = format!("v{version}");
     let html_url = dto
         .html_url
-        .filter(|u| u.starts_with(ALLOWED_HTML_PREFIX))
+        .filter(|u| is_safe_release_html_url(u))
         .unwrap_or_else(|| GITHUB_RELEASES_PAGE.to_owned());
 
+    let expected_download_prefix = format!("{ALLOWED_DOWNLOAD_PREFIX}{tag}/");
     let asset = dto
         .assets
         .iter()
         .find(|a| {
             a.name == preferred_asset
                 && is_safe_asset_filename(&a.name)
-                && a.browser_download_url.starts_with(ALLOWED_DOWNLOAD_PREFIX)
+                && a.browser_download_url == format!("{expected_download_prefix}{}", a.name)
         })
         .map(|a| ReleaseAsset {
             name: a.name.clone(),
@@ -261,7 +284,7 @@ fn parse_release_json(bytes: &[u8], preferred_asset: &str) -> Result<Option<Rele
         .iter()
         .find(|a| {
             a.name == "SHA256SUMS.txt"
-                && a.browser_download_url.starts_with(ALLOWED_DOWNLOAD_PREFIX)
+                && a.browser_download_url == format!("{expected_download_prefix}SHA256SUMS.txt")
         })
         .map(|a| a.browser_download_url.clone());
 
@@ -751,7 +774,7 @@ where
 pub fn launch_self_install(zip_path: &Path, expected_version: &str) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
     let clean_ver = expected_version.trim().trim_start_matches('v');
     ensure!(
@@ -846,7 +869,11 @@ try {
 }
 "#;
     let extract_script = stage_dir.join("extract.ps1");
-    std::fs::write(&extract_script, ps_extract.as_bytes()).context("写入解压脚本失败")?;
+    // UTF-8 BOM for consistent PowerShell 5.1 script decoding alongside apply.ps1 (L-04).
+    let mut extract_bytes = Vec::with_capacity(ps_extract.len() + 3);
+    extract_bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    extract_bytes.extend_from_slice(ps_extract.as_bytes());
+    std::fs::write(&extract_script, extract_bytes).context("写入解压脚本失败")?;
     let out = std::process::Command::new("powershell")
         .args([
             "-NoProfile",
@@ -924,7 +951,27 @@ function Get-TargetProcesses {
 
 function Stop-TargetProcesses {
     foreach ($proc in @(Get-TargetProcesses)) {
-        Write-ApplyLog "Stopping PID $($proc.Id) ($($proc.Path))"
+        # Re-verify PID identity (path and start time) immediately before Stop-Process
+        # to eliminate PID-reuse TOCTOU across update and rollback paths (M-01).
+        $live = Get-Process -Id $proc.Id -ErrorAction SilentlyContinue
+        if (-not $live) { continue }
+        $livePath = $null
+        try { $livePath = $live.Path } catch { }
+        if ($livePath -ne $TargetExe) {
+            Write-ApplyLog "Skipping PID $($proc.Id): path changed before stop ($livePath)"
+            continue
+        }
+        $sameStart = $true
+        try {
+            if ($proc.StartTime -and $live.StartTime -and ($live.StartTime -ne $proc.StartTime)) {
+                $sameStart = $false
+            }
+        } catch { }
+        if (-not $sameStart) {
+            Write-ApplyLog "Skipping PID $($proc.Id): StartTime changed before stop"
+            continue
+        }
+        Write-ApplyLog "Stopping PID $($proc.Id) ($livePath)"
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
     }
 }
@@ -1070,7 +1117,26 @@ try {
         throw ("新版程序未能成功启动：" + $startError)
     }
 
-    Write-ApplyLog "New version is running; cleaning up backup and stage dir."
+    Write-ApplyLog "New version is running; syncing companion scripts and cleaning up."
+    # Update companion scripts/batch files/docs alongside the exe when present
+    # in the extracted package (M-25). Best-effort so exe upgrade still succeeds.
+    try {
+        $stageRoot = Split-Path -Parent $NewExe
+        $scriptsSrc = Join-Path $stageRoot "scripts"
+        if (Test-Path -LiteralPath $scriptsSrc) {
+            $scriptsDst = Join-Path $TargetDir "scripts"
+            New-Item -ItemType Directory -Path $scriptsDst -Force | Out-Null
+            Copy-Item -Path (Join-Path $scriptsSrc "*") -Destination $scriptsDst -Recurse -Force -ErrorAction SilentlyContinue
+            Write-ApplyLog "Synced scripts directory to $scriptsDst"
+        }
+        foreach ($item in @(Get-ChildItem -LiteralPath $stageRoot -File -ErrorAction SilentlyContinue)) {
+            if ($item.Extension -eq ".bat" -or $item.Name -like "README*.md") {
+                Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $TargetDir $item.Name) -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {
+        Write-ApplyLog "Companion file sync failed (non-fatal): $($_.Exception.Message)"
+    }
     for ($i = 0; $i -lt 5 -and (Test-Path -LiteralPath $BakExe); $i++) {
         Remove-Item -LiteralPath $BakExe -Force -ErrorAction SilentlyContinue
         if (Test-Path -LiteralPath $BakExe) { Start-Sleep -Milliseconds 500 }
@@ -1109,7 +1175,7 @@ try {
         )
     })?;
     let current_pid = std::process::id().to_string();
-    std::process::Command::new("powershell")
+    let mut child = std::process::Command::new("powershell")
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -1131,7 +1197,10 @@ try {
             "-ZipPath",
             &zip_path.to_string_lossy(),
         ])
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .with_context(|| {
             format!(
@@ -1139,6 +1208,19 @@ try {
                 stage_dir.display()
             )
         })?;
+    // Catch immediate PowerShell startup failures (e.g. policy/AV/console init)
+    // before the update window closes itself.
+    std::thread::sleep(Duration::from_millis(250));
+    if let Ok(Some(status)) = child.try_wait() {
+        anyhow::bail!(
+            "自动安装脚本启动后立即退出（退出代码：{}），暂存目录已保留：{}，日志：{}",
+            status
+                .code()
+                .map_or_else(|| "unknown".into(), |c| c.to_string()),
+            stage_dir.display(),
+            log_path.display()
+        );
+    }
     Ok(())
 }
 

@@ -254,7 +254,11 @@ impl PhysicalActor {
         };
         let envelope = LogicalEnvelope {
             local: c.local,
-            remote: c.remote,
+            remote: if c.peer_local != 0 {
+                c.peer_local
+            } else {
+                c.remote
+            },
             full: c.full,
             encrypted,
             body,
@@ -463,11 +467,20 @@ impl PhysicalActor {
         let Some(mut c) = self.connections.remove(&full) else {
             return;
         };
+        let was_client_upgrade = c.upgrade.is_client();
         let should_fallback = !c.outgoing
             && c.physical == 0
             && !c.closing
             && c.sdk_port.is_none()
             && c.quick_peer_port.is_some();
+        if was_client_upgrade {
+            c.upgrade = UpgradeState::None;
+            // Grant bounded 10s LAN idle-timeout grace whenever an active P2P upgrade
+            // transitions back to primary LAN (even if quick_peer_port is absent or
+            // respond_peer_port fails), while remaining a no-op when no upgrade was
+            // active (M-02).
+            self.grant_fallback_grace();
+        }
         if should_fallback {
             c.upgrade = UpgradeState::None;
             if let Some(request) = c.quick_peer_port.take() {
@@ -499,13 +512,17 @@ impl PhysicalActor {
                     match sdk::decode_quick_peer_port(&request) {
                         Ok((id, key)) => {
                             // Deferred quick_peer_port: authenticated origin,
-                            // as in respond_request.
-                            if let Err(error) = self.respond_peer_port(&mut c, id, &key, true).await
-                            {
-                                tracing::warn!(
-                                    target: "session",
-                                    "[session] quick_peer_port LAN fallback failed full={full}: {error:#}"
-                                );
+                            // as in respond_request. Grant idle-timeout grace
+                            // only after all fallback guards pass and the port
+                            // response succeeds (never on no-op branches).
+                            match self.respond_peer_port(&mut c, id, &key, true).await {
+                                Ok(()) => self.grant_fallback_grace(),
+                                Err(error) => {
+                                    tracing::warn!(
+                                        target: "session",
+                                        "[session] quick_peer_port LAN fallback failed full={full}: {error:#}"
+                                    );
+                                }
                             }
                         }
                         Err(error) => {
@@ -853,7 +870,11 @@ pub(super) fn network_transport(c: &LogicalConnection, module: u8, data: &[u8]) 
     let payload = c.auth.encrypt(&payload)?;
     crate::protocol::messages::data::DataFrame {
         kind: crate::protocol::messages::data::DataKind::Networking,
-        slot: c.remote,
+        slot: if c.peer_local != 0 {
+            c.peer_local
+        } else {
+            c.remote
+        },
         encrypted: true,
         payload,
     }

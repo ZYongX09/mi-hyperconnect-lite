@@ -1288,7 +1288,10 @@ pub fn run_diagnostics(config: &AppConfig) -> DiagnosticReport {
     for (role, max_bytes, backup_bytes) in [
         ("daemon", MAX_READ_BYTES, 128 * 1024),
         ("ui", 128 * 1024, 64 * 1024),
+        ("ui-send", 128 * 1024, 64 * 1024),
+        ("ui-update", 128 * 1024, 64 * 1024),
         ("cli", 128 * 1024, 64 * 1024),
+        ("app", 128 * 1024, 64 * 1024),
     ] {
         let (role_text, role_size, existed) =
             read_role_log(&logs_dir, role, max_bytes, backup_bytes);
@@ -1528,14 +1531,57 @@ fn detect_official_services() -> Option<Vec<String>> {
     (!found.is_empty()).then_some(found)
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn parse_firewall_inbound_allow_rule(netsh_output: &str) -> bool {
+    // Parse each rule block so disabled, outbound, or Block rules never count
+    // as an active inbound Allow rule (L-01).
+    let mut matches_app = false;
+    let mut enabled = false;
+    let mut inbound = false;
+    let mut allow = false;
+    let flush = |m: bool, e: bool, i: bool, a: bool| m && e && i && a;
+
+    for raw in netsh_output.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            if flush(matches_app, enabled, inbound, allow) {
+                return true;
+            }
+            matches_app = false;
+            enabled = false;
+            inbound = false;
+            allow = false;
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("rule name:") || line.starts_with("规则名称:") {
+            if flush(matches_app, enabled, inbound, allow) {
+                return true;
+            }
+            matches_app = lower.contains("mi-hyperconnect") || lower.contains("mihyperconnect");
+            enabled = false;
+            inbound = false;
+            allow = false;
+        } else if lower.contains("mi-hyperconnect.exe") {
+            matches_app = true;
+        } else if lower.starts_with("enabled:") || line.starts_with("已启用:") {
+            enabled = lower.contains("yes") || line.contains('是');
+        } else if lower.starts_with("direction:") || line.starts_with("方向:") {
+            inbound = lower.ends_with("in") || line.ends_with('入') || line.contains("入站");
+        } else if lower.starts_with("action:") || line.starts_with("操作:") {
+            allow = lower.contains("allow") || line.contains("允许");
+        }
+    }
+    flush(matches_app, enabled, inbound, allow)
+}
+
 #[cfg(target_os = "windows")]
 fn has_windows_firewall_rule() -> Option<bool> {
     let stdout = run_hidden_cmd(
         "netsh.exe",
         &["advfirewall", "firewall", "show", "rule", "name=all"],
     )?;
-    let lower = stdout.to_ascii_lowercase();
-    Some(lower.contains("mi-hyperconnect") || lower.contains("mihyperconnect"))
+    Some(parse_firewall_inbound_allow_rule(&stdout))
 }
 
 /// Synthetic preview report used by `--preview-step 4` so screenshots never leak personal logs.
@@ -2115,5 +2161,29 @@ mod tests {
         assert!(size > 0);
         assert!(labeled.contains("[ui] INFO hello\n"), "got:\n{labeled}");
         assert!(labeled.contains("[ui] WARN oops\n"), "got:\n{labeled}");
+    }
+
+    #[test]
+    fn parse_firewall_inbound_allow_rule_checks_block_fields() {
+        let disabled_or_block = "\
+Rule Name:                            MiHyperConnectLite-Rust-TCP
+Enabled:                              No
+Direction:                            In
+Action:                               Allow
+
+Rule Name:                            MiHyperConnectLite-Rust-UDP
+Enabled:                              Yes
+Direction:                            In
+Action:                               Block
+";
+        assert!(!parse_firewall_inbound_allow_rule(disabled_or_block));
+
+        let valid_in_allow = "\
+Rule Name:                            MiHyperConnectLite-Rust-TCP
+Enabled:                              Yes
+Direction:                            In
+Action:                               Allow
+";
+        assert!(parse_firewall_inbound_allow_rule(valid_in_allow));
     }
 }

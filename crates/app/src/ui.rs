@@ -109,6 +109,13 @@ pub enum Screen {
     SendFiles,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsSubPage {
+    Main,
+    ClipboardSync,
+    LanPcTransfer,
+}
+
 impl Screen {
     pub fn window_width(self) -> f32 {
         match self {
@@ -166,6 +173,7 @@ pub fn clamped_window_size(desired: [f32; 2]) -> [f32; 2] {
 
 pub struct MiApp {
     screen: Screen,
+    settings_sub_page: SettingsSubPage,
     config: AppConfig,
     account: Option<AccountRecord>,
     avatar_tex: Option<TextureHandle>,
@@ -174,6 +182,8 @@ pub struct MiApp {
     show_qr_panel: bool,
     qr_status: String,
     session_status: String,
+    lan_pc_listening_port: Option<u16>,
+    lan_pc_advertising: bool,
     devices: Vec<DeviceEndpoint>,
     refreshing: bool,
     connected_peers: Vec<(std::net::Ipv4Addr, u16)>,
@@ -219,6 +229,7 @@ pub struct MiApp {
     diag_copied: bool,
     path_text: String,
     device_name_text: String,
+    device_name_ime_composing: bool,
     dir_presets: Vec<(&'static str, PathBuf)>,
     dir_exists: bool,
     dir_check_rx: Option<std::sync::mpsc::Receiver<(u64, bool)>>,
@@ -253,7 +264,15 @@ impl MiApp {
                 "Linux PC"
             }
             .into();
-            config.receive_dir = PathBuf::from("~/Downloads/MiHyperConnect");
+            config.receive_dir = if cfg!(windows) {
+                PathBuf::from(r"C:\Users\Demo\Downloads\MiHyperConnect")
+            } else {
+                PathBuf::from("/home/demo/Downloads/MiHyperConnect")
+            };
+            if preview_step == Some(14) {
+                config.clipboard_sync_mode = mi_core::ClipboardSyncMode::AllowList;
+                config.clipboard_target_peers = vec!["demo1".into()];
+            }
         }
         let feature_hub_mode = config.setup_completed && preview_step.is_none();
         let path_text = config.receive_dir.display().to_string();
@@ -311,7 +330,10 @@ impl MiApp {
             ) {
                 Ok(h) => {
                     if config.setup_completed {
-                        let _ = h.tx.try_send(DaemonCommand::StartService);
+                        let _ = h.send_reliable(
+                            DaemonCommand::StartService,
+                            std::time::Duration::from_millis(250),
+                        );
                     }
                     // Remote daemon owns the system tray icon (avoids duplicate icons!).
                     (Some(h), None)
@@ -319,17 +341,49 @@ impl MiApp {
                 Err(e) => {
                     tracing::warn!("IPC unavailable, falling back to in-process daemon: {e:#}");
                     let popup_tx = crate::popup_win32::spawn_popup_thread();
+                    let popup_sink = popup_tx.clone();
                     let confirm_fn = crate::popup_win32::make_confirm_offer_fn(popup_tx);
-                    // Non-primary fallback: skip destructive P2P/partial startup cleanup.
+                    // Non-primary fallback: skip destructive P2P/partial startup cleanup,
+                    // but still forward transfer & clipboard popups like `main.rs` (M-26).
                     let h = crate::daemon::spawn_daemon_with_sink(
                         config.clone(),
                         false,
-                        |_| {},
+                        move |ev: &DaemonEvent| match ev {
+                            DaemonEvent::TransferUpdated(snap) => {
+                                if snap.as_ref().is_none_or(|s| s.show_popup) {
+                                    let _ = popup_sink.send(
+                                        crate::popup_win32::PopupUpdate::Transfer(snap.clone()),
+                                    );
+                                }
+                            }
+                            DaemonEvent::ClipboardToast {
+                                direction,
+                                preview,
+                                kind,
+                                meta,
+                                thumb_path,
+                            } => {
+                                let _ =
+                                    popup_sink.send(crate::popup_win32::PopupUpdate::Clipboard(
+                                        crate::popup_win32::ClipboardToastPayload {
+                                            direction: direction.clone(),
+                                            preview: preview.clone(),
+                                            kind: kind.clone(),
+                                            meta: meta.clone(),
+                                            thumb_path: thumb_path.clone(),
+                                        },
+                                    ));
+                            }
+                            _ => {}
+                        },
                         Some((cc.egui_ctx.clone(), window_visible.clone())),
                         Some(confirm_fn),
                     );
                     if config.setup_completed {
-                        let _ = h.tx.try_send(DaemonCommand::StartService);
+                        let _ = h.send_reliable(
+                            DaemonCommand::StartService,
+                            std::time::Duration::from_millis(250),
+                        );
                     }
                     let tr = if config.show_tray_icon {
                         let ctx_wake = cc.egui_ctx.clone();
@@ -385,6 +439,11 @@ impl MiApp {
         let initial_ppp = cc.egui_ctx.pixels_per_point();
         let mut app = Self {
             screen: initial_screen,
+            settings_sub_page: match preview_step {
+                Some(14) => SettingsSubPage::ClipboardSync,
+                Some(15) => SettingsSubPage::LanPcTransfer,
+                _ => SettingsSubPage::Main,
+            },
             config,
             account,
             avatar_tex: None,
@@ -393,6 +452,8 @@ impl MiApp {
             show_qr_panel: preview_step == Some(11),
             qr_status,
             session_status,
+            lan_pc_listening_port: None,
+            lan_pc_advertising: false,
             devices,
             refreshing: false,
             connected_peers,
@@ -409,7 +470,7 @@ impl MiApp {
             )]),
             daemon,
             preview_mode,
-            feature_hub_mode: feature_hub_mode || matches!(preview_step, Some(4 | 10 | 12 | 13)),
+            feature_hub_mode: feature_hub_mode || matches!(preview_step, Some(4 | 10 | 12..=15)),
             settings_tab: match preview_step {
                 Some(12) => settings::Tab::General,
                 Some(13) => settings::Tab::About,
@@ -438,6 +499,7 @@ impl MiApp {
             diag_copied: false,
             path_text,
             device_name_text,
+            device_name_ime_composing: false,
             dir_presets,
             dir_exists,
             dir_check_rx,
@@ -499,6 +561,7 @@ impl MiApp {
         }
         self.screen = next;
         ctx.request_repaint();
+        self.settings_sub_page = SettingsSubPage::Main;
         self.feature_hub_mode = hub_mode;
         self.show_devices_modal = false;
         self.show_logs_modal = false;
@@ -545,8 +608,15 @@ impl MiApp {
         {
             let is_send = self.screen == Screen::SendFiles;
             if let Some(d) = &self.daemon {
-                let _ =
-                    d.tx.try_send(DaemonCommand::UpdateWindowPos { is_send, pos });
+                if !d.send_reliable(
+                    DaemonCommand::UpdateWindowPos { is_send, pos },
+                    std::time::Duration::from_millis(250),
+                ) {
+                    tracing::warn!(
+                        "UpdateWindowPos IPC enqueue timed out; persisting directly to disk"
+                    );
+                    let _ = AppConfig::save_window_pos(is_send, pos);
+                }
             } else {
                 let _ = AppConfig::save_window_pos(is_send, pos);
             }
@@ -711,10 +781,14 @@ impl MiApp {
             match ev {
                 DaemonEvent::AccountUpdated(rec) => {
                     pending_avatar = rec.as_ref().and_then(|r| r.avatar_path.clone());
-                    handle_account_updated_send_state(
-                        &mut self.send_awaiting_result,
-                        &mut self.send_awaiting_since,
-                    );
+                    let account_changed = self.account.as_ref().map(|a| a.id.as_str())
+                        != rec.as_ref().map(|a| a.id.as_str());
+                    if account_changed {
+                        handle_account_updated_send_state(
+                            &mut self.send_awaiting_result,
+                            &mut self.send_awaiting_since,
+                        );
+                    }
                     if rec.is_some() {
                         self.show_qr_panel = false;
                         // Release QR texture immediately after login (fixes AUDIT 1.3).
@@ -785,6 +859,13 @@ impl MiApp {
                     self.transfer = t;
                 }
                 DaemonEvent::ClipboardToast { .. } => {}
+                DaemonEvent::LanPcStatus {
+                    listening_port,
+                    advertising,
+                } => {
+                    self.lan_pc_listening_port = listening_port;
+                    self.lan_pc_advertising = advertising;
+                }
                 DaemonEvent::Log(line) => {
                     self.logs.push_back(line);
                     while self.logs.len() > 120 {
@@ -828,8 +909,13 @@ impl MiApp {
     fn save_config(&mut self, ctx: &egui::Context) {
         self.schedule_dir_exists_check(ctx, 0);
         if let Some(d) = &self.daemon {
-            let _ =
-                d.tx.try_send(DaemonCommand::UpdateConfig(self.config.clone()));
+            if !d.send_reliable(
+                DaemonCommand::UpdateConfig(self.config.clone()),
+                std::time::Duration::from_millis(250),
+            ) {
+                self.logs
+                    .push_back("保存设置指令未能入队（IPC 通道繁忙或已断开），请重试。".into());
+            }
         } else if !self.preview_mode {
             let cfg = self.config.clone();
             std::thread::spawn(move || {
@@ -860,6 +946,11 @@ impl MiApp {
         self.persist_window_pos_sync(ctx);
         let is_remote = self.daemon.as_ref().is_some_and(|d| d.is_remote_ipc);
         if is_remote {
+            // Drain recently queued UpdateConfig / StartService commands before
+            // exiting the GUI process so settings are never dropped (H-05).
+            if let Some(d) = &self.daemon {
+                d.flush_pending_before_exit(std::time::Duration::from_millis(300));
+            }
             // Exit GUI child process cleanly so OpenGL/CJK font/textures return to 0 MB!
             self.allow_quit = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1564,7 +1655,13 @@ pub fn load_update_payload(path: &std::path::Path) -> Option<ReleaseInfo> {
     let bytes = std::fs::read(&canonical).ok();
     let _ = std::fs::remove_file(&canonical);
     let raw = bytes?;
-    serde_json::from_slice(&raw).ok()
+    let mut info: ReleaseInfo = serde_json::from_slice(&raw).ok()?;
+    // Re-validate `html_url` on payload load so a tampered local JSON file
+    // cannot open an arbitrary URL or local path (X2-2).
+    if !updater::is_safe_release_html_url(&info.html_url) {
+        info.html_url = updater::GITHUB_RELEASES_PAGE.to_owned();
+    }
+    Some(info)
 }
 
 /// Sets the download-done signal on drop, so every download-thread exit path
@@ -2408,9 +2505,15 @@ impl eframe::App for MiApp {
             if check_send_awaiting_timeout(
                 &mut self.send_awaiting_result,
                 &mut self.send_awaiting_since,
-                &mut self.send_result_overlay,
                 now,
             ) {
+                self.logs
+                    .push_back("后台仍在准备文件或等待手机确认，请稍候…".into());
+                if let Some(t) = self.transfer.as_mut()
+                    && !t.done
+                {
+                    t.status = "后台仍在准备或等待设备确认…".into();
+                }
                 ctx.request_repaint_after(std::time::Duration::from_millis(80));
             } else if let Some(since) = self.send_awaiting_since {
                 let rem =
@@ -2521,8 +2624,10 @@ impl eframe::App for MiApp {
             let is_send = self.screen == Screen::SendFiles;
             let _ = AppConfig::save_window_pos(is_send, pos);
             if let Some(d) = &self.daemon {
-                let _ =
-                    d.tx.try_send(DaemonCommand::UpdateWindowPos { is_send, pos });
+                let _ = d.send_reliable(
+                    DaemonCommand::UpdateWindowPos { is_send, pos },
+                    std::time::Duration::from_millis(150),
+                );
             }
         }
         // Never shut down the background daemon when closing the Settings window!
@@ -2971,6 +3076,68 @@ fn fit_line(ui: &egui::Ui, text: &str, width: f32, size: f32) -> String {
     good
 }
 
+fn char_display_units(ch: char) -> usize {
+    if ch.is_ascii() { 1 } else { 2 }
+}
+
+/// Wraps a device orb label into up to two centered lines using half-width display units
+/// (ASCII = 1, CJK/wide = 2), adding an ellipsis only when the name exceeds two lines.
+fn wrap_orb_name_two_lines(s: &str, max_units_per_line: usize) -> (String, Option<String>) {
+    let trimmed = s.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut line1 = String::new();
+    let mut units1 = 0usize;
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let w = char_display_units(chars[idx]);
+        if units1 + w > max_units_per_line && !line1.is_empty() {
+            break;
+        }
+        line1.push(chars[idx]);
+        units1 += w;
+        idx += 1;
+    }
+    if idx < chars.len()
+        && chars[idx].is_ascii_alphanumeric()
+        && let Some(prev_space) = (0..idx).rev().find(|&i| chars[i].is_whitespace())
+        && prev_space > 0
+        && idx - prev_space <= 6
+    {
+        idx = prev_space;
+        line1 = chars[..idx].iter().collect();
+    }
+    let line1 = line1.trim_end().to_owned();
+    if idx >= chars.len() {
+        return (line1, None);
+    }
+    // Skip leading whitespace on the second line for cleaner centering.
+    while idx < chars.len() && chars[idx].is_whitespace() {
+        idx += 1;
+    }
+    if idx >= chars.len() {
+        return (line1, None);
+    }
+    let rest = &chars[idx..];
+    let rest_units: usize = rest.iter().map(|&c| char_display_units(c)).sum();
+    if rest_units <= max_units_per_line {
+        let line2: String = rest.iter().collect();
+        return (line1, Some(line2));
+    }
+    let budget = max_units_per_line.saturating_sub(2);
+    let mut line2 = String::new();
+    let mut units2 = 0usize;
+    for &ch in rest {
+        let w = char_display_units(ch);
+        if units2 + w > budget && !line2.is_empty() {
+            break;
+        }
+        line2.push(ch);
+        units2 += w;
+    }
+    line2.push('…');
+    (line1, Some(line2))
+}
+
 #[allow(dead_code)]
 fn draw_device_icon(ui: &egui::Ui, rect: Rect, device_type: u32, connected: bool) {
     let bg = if connected { GREEN_BG } else { STEP_TRACK_BG };
@@ -3091,6 +3258,10 @@ fn is_supported_font_path(path: &str) -> bool {
         })
 }
 
+const MAX_FONTCONFIG_CJK_CANDIDATES: usize = 32;
+#[cfg(not(target_os = "windows"))]
+const FC_MATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1800);
+
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 fn parse_fc_match_output(output: &str) -> Vec<(String, u32)> {
     let mut seen = std::collections::HashSet::new();
@@ -3109,6 +3280,9 @@ fn parse_fc_match_output(output: &str) -> Vec<(String, u32)> {
         let key = (path.to_owned(), index);
         if seen.insert(key.clone()) {
             out.push(key);
+            if out.len() >= MAX_FONTCONFIG_CJK_CANDIDATES {
+                break;
+            }
         }
     }
     out
@@ -3116,18 +3290,58 @@ fn parse_fc_match_output(output: &str) -> Vec<(String, u32)> {
 
 #[cfg(not(target_os = "windows"))]
 fn query_fontconfig_cjk_candidates() -> Vec<(String, u32)> {
-    let Ok(output) = std::process::Command::new("fc-match")
+    use std::io::Read as _;
+    let Ok(mut child) = std::process::Command::new("fc-match")
         .args(["-s", "-f", "%{file}\t%{index}\n", "sans-serif:lang=zh-cn"])
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output()
+        .spawn()
     else {
         return Vec::new();
     };
-    if !output.status.success() {
+    // Drain stdout on a worker thread so a large font list cannot deadlock the pipe buffer
+    // while polling for exit under `FC_MATCH_TIMEOUT`.
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + FC_MATCH_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                tracing::warn!(
+                    "fc-match -s timed out after {:?}; falling back to static CJK font paths",
+                    FC_MATCH_TIMEOUT
+                );
+                break None;
+            }
+            Err(err) => {
+                tracing::warn!("fc-match -s wait failed: {err}");
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let raw = reader.join().unwrap_or_default();
+    let Some(status) = status else {
+        return Vec::new();
+    };
+    if !status.success() {
         return Vec::new();
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&raw);
     parse_fc_match_output(&text)
 }
 
@@ -3343,20 +3557,16 @@ fn handle_send_channel_disconnected(
 fn check_send_awaiting_timeout(
     send_awaiting_result: &mut bool,
     send_awaiting_since: &mut Option<std::time::Instant>,
-    send_result_overlay: &mut Option<(bool, String, std::time::Instant)>,
     now: std::time::Instant,
 ) -> bool {
     if *send_awaiting_result
         && send_awaiting_since
             .is_some_and(|since| now.saturating_duration_since(since) >= SEND_AWAITING_TIMEOUT)
     {
-        *send_awaiting_result = false;
-        *send_awaiting_since = None;
-        *send_result_overlay = Some((
-            false,
-            "发送状态等待超时，请检查设备后重试".into(),
-            now + std::time::Duration::from_secs(2),
-        ));
+        // Do NOT falsely report failure or fake success (H-06 / M-15):
+        // large file hashing or slow peer confirmation may still succeed in
+        // daemon. Push the next reminder window without raising a terminal overlay.
+        *send_awaiting_since = Some(now);
         true
     } else {
         false
@@ -3508,6 +3718,36 @@ fn log_ui_size_diag(ctx: &egui::Context, last: &mut Option<String>, window: &'st
     *last = Some(signature);
 }
 
+/// Tracks IME composition state for the custom device-name field across frames.
+/// Returns `(next_is_composing, suppress_enter_commit)`: `suppress_enter_commit`
+/// is `true` while IME preedit is active OR in the exact frame IME commits/ends
+/// composition, so pressing Enter to confirm IME candidates never ends editing.
+fn resolve_device_name_ime_state(was_composing: bool, events: &[egui::Event]) -> (bool, bool) {
+    let mut composing = was_composing;
+    let mut ime_transitioned = false;
+    for ev in events {
+        if let egui::Event::Ime(ime) = ev {
+            match ime {
+                egui::ImeEvent::Preedit(text) => {
+                    composing = !text.is_empty();
+                    ime_transitioned = true;
+                }
+                egui::ImeEvent::Commit(_) => {
+                    composing = false;
+                    ime_transitioned = true;
+                }
+                egui::ImeEvent::Disabled => {
+                    composing = false;
+                    ime_transitioned = true;
+                }
+                egui::ImeEvent::Enabled => {}
+            }
+        }
+    }
+    let suppress_enter = was_composing || composing || ime_transitioned;
+    (composing, suppress_enter)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3564,19 +3804,19 @@ mod tests {
         assert!(!check_send_awaiting_timeout(
             &mut awaiting,
             &mut since,
-            &mut overlay,
             t0 + std::time::Duration::from_secs(59),
         ));
         assert!(awaiting);
         assert!(check_send_awaiting_timeout(
             &mut awaiting,
             &mut since,
-            &mut overlay,
             t0 + SEND_AWAITING_TIMEOUT,
         ));
-        assert!(!awaiting);
-        assert!(since.is_none());
-        assert!(matches!(overlay, Some((false, _, _))));
+        // H-06 / M-15: 60s timeout pushes the reminder window without falsely
+        // reporting failure OR fake success (`overlay` stays `None`).
+        assert!(awaiting);
+        assert_eq!(since, Some(t0 + SEND_AWAITING_TIMEOUT));
+        assert!(overlay.is_none());
         assert_eq!(queue.len(), 1);
 
         awaiting = true;
@@ -3767,11 +4007,78 @@ malformed-line
                 ),
             ]
         );
+
+        let mut many = String::new();
+        for i in 0..64u32 {
+            many.push_str(&format!("/usr/share/fonts/font-{i}.ttf\t{i}\n"));
+            // Duplicate immediately after to verify dedup runs before the cap.
+            many.push_str(&format!("/usr/share/fonts/font-{i}.ttf\t{i}\n"));
+        }
+        let capped = parse_fc_match_output(&many);
+        assert_eq!(capped.len(), MAX_FONTCONFIG_CJK_CANDIDATES);
+        assert_eq!(capped[0], ("/usr/share/fonts/font-0.ttf".into(), 0));
+        assert_eq!(
+            capped[MAX_FONTCONFIG_CJK_CANDIDATES - 1],
+            (
+                format!(
+                    "/usr/share/fonts/font-{}.ttf",
+                    MAX_FONTCONFIG_CJK_CANDIDATES - 1
+                ),
+                (MAX_FONTCONFIG_CJK_CANDIDATES - 1) as u32
+            )
+        );
     }
 
     #[test]
     fn try_load_cjk_font_bytes_rejects_invalid_data() {
         assert!(try_load_cjk_font_bytes(Vec::new(), 0).is_none());
         assert!(try_load_cjk_font_bytes(b"not a font".to_vec(), 0).is_none());
+    }
+
+    #[test]
+    fn device_name_ime_state_suppresses_enter_during_composition_and_commit() {
+        // Plain Enter with no IME: commits immediately.
+        assert_eq!(resolve_device_name_ime_state(false, &[]), (false, false));
+
+        // Active IME preedit: stays composing and suppresses Enter.
+        let (composing, suppress) = resolve_device_name_ime_state(
+            false,
+            &[egui::Event::Ime(egui::ImeEvent::Preedit("xiaomi".into()))],
+        );
+        assert!(composing);
+        assert!(suppress);
+
+        // Same-frame Commit + Enter: composition ends, but Enter is still suppressed
+        // because it confirmed the IME text rather than finishing device-name edit.
+        let (composing, suppress) = resolve_device_name_ime_state(
+            composing,
+            &[egui::Event::Ime(egui::ImeEvent::Commit("小米".into()))],
+        );
+        assert!(!composing);
+        assert!(suppress);
+
+        // Next frame after IME commit: Enter now finishes device-name editing.
+        assert_eq!(
+            resolve_device_name_ime_state(composing, &[]),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn wrap_orb_name_two_lines_splits_long_cjk_and_ascii_cleanly() {
+        assert_eq!(
+            wrap_orb_name_two_lines("Xiaomi 14", 16),
+            ("Xiaomi 14".into(), None)
+        );
+        let (l1, l2) = wrap_orb_name_two_lines("今川金的Xiaomi 17 Pro", 16);
+        assert_eq!(l1, "今川金的Xiaomi");
+        assert_eq!(l2.as_deref(), Some("17 Pro"));
+
+        let (p1, p2) = wrap_orb_name_two_lines("皎月云间梦的平板7S Pro", 16);
+        assert_eq!(p1, "皎月云间梦的平板");
+        assert_eq!(p2.as_deref(), Some("7S Pro"));
+
+        let (_, overflow) = wrap_orb_name_two_lines("这是一台非常非常非常非常长的设备名称测试", 16);
+        assert!(overflow.unwrap().ends_with('…'));
     }
 }
