@@ -1,5 +1,4 @@
-//! Pixel-faithful Light-Mode 3-step wizard + Feature Hub matching Mi HyperConnect Lite v1.4.2.
-//! Every row uses explicit computed widths (zero nested right-to-left clipping/overlap bugs).
+//! Native desktop views for the lightweight client.
 use crate::{
     daemon::{DaemonCommand, DaemonEvent, DaemonHandle, TransferSnapshot},
     diagnostics::{self, DiagnosticReport, Severity},
@@ -24,46 +23,46 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
+mod account;
 pub(crate) mod artwork;
 #[cfg(target_os = "linux")]
 pub(crate) mod receive_confirm;
 mod send;
+mod settings;
 
-// Exact v1.4.2 Light-Mode palette
 const WIN_BG: Color32 = Color32::WHITE;
-const OUTER_BORDER: Color32 = Color32::from_rgb(203, 213, 225);
-const CARD_BG: Color32 = Color32::from_rgb(248, 250, 252);
-const CARD_BORDER: Color32 = Color32::from_rgb(226, 232, 240);
-const STEP_TRACK_BG: Color32 = Color32::from_rgb(241, 245, 249);
+const OUTER_BORDER: Color32 = Color32::from_black_alpha(20);
+const CARD_BG: Color32 = Color32::from_gray(245);
+const CARD_BORDER: Color32 = Color32::from_gray(236);
+const STEP_TRACK_BG: Color32 = Color32::from_gray(235);
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(28, 31, 40);
 const TEXT_SECONDARY: Color32 = Color32::from_rgb(99, 104, 120);
-const TEXT_MUTED: Color32 = Color32::from_rgb(100, 116, 139);
+const TEXT_MUTED: Color32 = Color32::from_gray(116);
 const BLUE: Color32 = Color32::from_rgb(52, 130, 255);
 const BLUE_HOVER: Color32 = Color32::from_rgb(31, 111, 229);
-const BLUE_LINK: Color32 = Color32::from_rgb(37, 99, 235);
-const GREEN: Color32 = Color32::from_rgb(22, 163, 74);
+const BLUE_LINK: Color32 = BLUE;
 const GREEN_TEXT: Color32 = Color32::from_rgb(21, 128, 61);
 const GREEN_BG: Color32 = Color32::from_rgb(230, 247, 237);
 const GREEN_BORDER: Color32 = Color32::from_rgb(187, 230, 204);
 const AMBER: Color32 = Color32::from_rgb(180, 83, 9);
-const RED: Color32 = Color32::from_rgb(220, 38, 38);
-const BTN_SOFT_BG: Color32 = Color32::from_rgb(237, 242, 247);
-const BTN_SOFT_HOVER: Color32 = Color32::from_rgb(226, 232, 240);
-const TOGGLE_OFF: Color32 = Color32::from_rgb(203, 213, 225);
-const DIVIDER: Color32 = Color32::from_rgb(226, 232, 240);
+const RED: Color32 = Color32::from_rgb(250, 56, 46);
+const BTN_SOFT_BG: Color32 = Color32::from_gray(240);
+const BTN_SOFT_HOVER: Color32 = Color32::from_gray(231);
+const TOGGLE_OFF: Color32 = Color32::from_gray(231);
+const DIVIDER: Color32 = Color32::from_black_alpha(13);
 
-pub const WIN_W: f32 = 448.0;
-pub const WIN_H_LOGIN: f32 = 536.0;
-pub const WIN_H_SETTINGS: f32 = 888.0;
-pub const WIN_H_LAUNCH: f32 = 564.0;
+const WIN_W: f32 = 748.0;
+const WIN_H_LOGIN: f32 = 608.0;
+const WIN_H_SETTINGS: f32 = 678.0;
+const WIN_H_LAUNCH: f32 = 580.0;
 const WIN_H_SEND: f32 = 500.0;
 const MAX_AVATAR_BYTES: u64 = 20 * 1024 * 1024;
 const DIAG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const SEND_AWAITING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const UPDATE_UP_TO_DATE_DURATION: std::time::Duration = std::time::Duration::from_secs(3);
 const UPDATE_ERROR_BANNER_DURATION: std::time::Duration = std::time::Duration::from_secs(4);
-pub const UPDATE_WIN_W: f32 = 460.0;
-pub const UPDATE_WIN_H: f32 = 524.0;
+pub const UPDATE_WIN_W: f32 = 480.0;
+pub const UPDATE_WIN_H: f32 = 546.0;
 const GITHUB_REPO_URL: &str = "https://github.com/Aurum807/mi-hyperconnect-lite";
 const STAR_PROMPT_THRESHOLD: u32 = 5;
 const MAX_UPDATE_PAYLOAD_BYTES: u64 = 256 * 1024;
@@ -112,10 +111,10 @@ pub enum Screen {
 
 impl Screen {
     pub fn window_width(self) -> f32 {
-        if self == Self::SendFiles {
-            840.0
-        } else {
-            WIN_W
+        match self {
+            Self::SendFiles => 840.0,
+            Self::Login | Self::Launch => 480.0,
+            Self::Settings => WIN_W,
         }
     }
 
@@ -192,6 +191,7 @@ pub struct MiApp {
     daemon: Option<DaemonHandle>,
     preview_mode: bool,
     feature_hub_mode: bool,
+    settings_tab: settings::Tab,
     tray: Option<AppTray>,
     tray_state_mode: TrayOpenMode,
     allow_quit: bool,
@@ -245,6 +245,11 @@ impl MiApp {
     ) -> Self {
         install_light_theme_and_fonts(&cc.egui_ctx);
         let preview_mode = preview_step.is_some();
+        let mut config = config;
+        if preview_mode {
+            config.device_name = "Linux PC".into();
+            config.receive_dir = PathBuf::from("~/Downloads/MiHyperConnect");
+        }
         let feature_hub_mode = config.setup_completed && preview_step.is_none();
         let path_text = config.receive_dir.display().to_string();
         let device_name_text = config.device_name.clone();
@@ -285,7 +290,7 @@ impl MiApp {
         } else {
             (
                 None,
-                "点击下方按钮生成二维码，使用小米手机/平板扫码登录".into(),
+                "请使用手机或平板扫码登录".into(),
                 "等待启动".into(),
                 Vec::new(),
             )
@@ -380,7 +385,7 @@ impl MiApp {
             avatar_tex: None,
             avatar_loaded_path: None,
             qr_tex: None,
-            show_qr_panel: false,
+            show_qr_panel: preview_step == Some(11),
             qr_status,
             session_status,
             devices,
@@ -399,10 +404,11 @@ impl MiApp {
             )]),
             daemon,
             preview_mode,
-            feature_hub_mode: if preview_step == Some(4) || preview_step == Some(7) {
-                true
-            } else {
-                feature_hub_mode
+            feature_hub_mode: feature_hub_mode || matches!(preview_step, Some(4 | 10 | 12 | 13)),
+            settings_tab: match preview_step {
+                Some(12) => settings::Tab::General,
+                Some(13) => settings::Tab::About,
+                _ => settings::Tab::Connect,
             },
             tray,
             tray_state_mode,
@@ -865,1056 +871,6 @@ impl MiApp {
         }
     }
 
-    fn render_header(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        frame: &eframe::Frame,
-        width: f32,
-    ) {
-        let _ = frame;
-        let ver = {
-            let v = env!("CARGO_PKG_VERSION");
-            let sha = option_env!("MI_HC_BUILD_SHA").unwrap_or("unknown");
-            if sha.is_empty() || sha == "unknown" {
-                format!("v{v}")
-            } else {
-                format!("v{v} ({sha})")
-            }
-        };
-        let subtitle = match self.screen {
-            Screen::Login => format!("{ver} · 轻量后台版"),
-            Screen::Settings if self.feature_hub_mode => {
-                format!("{ver} · 功能与设置")
-            }
-            Screen::Settings => format!("{ver} · 偏好设置"),
-            Screen::Launch => format!("{ver} · 启动运行"),
-            Screen::SendFiles => format!("{ver} · 发送文件"),
-        };
-
-        let (row_rect, _) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::hover());
-
-        // Close button rect on far right (never overlapped by drag handle!)
-        let close_rect = Rect::from_min_size(
-            Pos2::new(row_rect.right() - 28.0, row_rect.top() + 2.0),
-            Vec2::splat(28.0),
-        );
-        if !self.native_titlebar {
-            // Entire top 56px strip (including outer margins) drags the window immediately on press!
-            let drag_zone =
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(ctx.screen_rect().width(), 56.0));
-            let ptr_down_in_drag = ctx.input(|i| {
-                i.pointer.primary_pressed()
-                    && i.pointer.press_origin().is_some_and(|p| {
-                        drag_zone.contains(p) && !close_rect.expand(4.0).contains(p)
-                    })
-            });
-            if ptr_down_in_drag {
-                #[cfg(target_os = "windows")]
-                win32_window::begin_drag(frame);
-                #[cfg(not(target_os = "windows"))]
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
-        }
-
-        // Title left
-        ui.painter().text(
-            Pos2::new(row_rect.left(), row_rect.center().y),
-            Align2::LEFT_CENTER,
-            "小米互联轻量版",
-            FontId::proportional(19.0),
-            TEXT_PRIMARY,
-        );
-
-        // Version subtitle right of title, left of close button
-        ui.painter().text(
-            Pos2::new(close_rect.left() - 10.0, row_rect.center().y + 1.0),
-            Align2::RIGHT_CENTER,
-            subtitle,
-            FontId::proportional(12.0),
-            TEXT_MUTED,
-        );
-
-        // Close × button
-        let close_resp = ui
-            .interact(close_rect, ui.id().with("header_close"), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if close_resp.hovered() {
-            ui.painter()
-                .rect_filled(close_rect, CornerRadius::same(6), BTN_SOFT_BG);
-        }
-        let c = close_rect.center();
-        let d = 4.8_f32;
-        let stroke = Stroke::new(
-            1.6_f32,
-            if close_resp.hovered() {
-                TEXT_PRIMARY
-            } else {
-                TEXT_MUTED
-            },
-        );
-        ui.painter().line_segment(
-            [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
-            stroke,
-        );
-        ui.painter().line_segment(
-            [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
-            stroke,
-        );
-        if close_resp.clicked() {
-            self.close_or_hide(ctx);
-        }
-    }
-
-    fn render_step_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
-        let (track, _) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::hover());
-        ui.painter()
-            .rect_filled(track, CornerRadius::same(9), STEP_TRACK_BG);
-        ui.painter().rect_stroke(
-            track,
-            CornerRadius::same(9),
-            Stroke::new(1.0_f32, CARD_BORDER),
-            StrokeKind::Inside,
-        );
-
-        let seg_w = (width - 8.0) / 3.0;
-        let steps = [
-            (Screen::Login, "1 账号登录", "● 账号登录"),
-            (Screen::Settings, "2 偏好设置", "● 偏好设置"),
-            (Screen::Launch, "3 启动运行", "3 启动运行"),
-        ];
-        let active_idx = match self.screen {
-            Screen::Login => 0,
-            Screen::Settings | Screen::SendFiles => 1,
-            Screen::Launch => 2,
-        };
-
-        for (i, (target, label, done_label)) in steps.into_iter().enumerate() {
-            let r = Rect::from_min_size(
-                Pos2::new(track.left() + 4.0 + i as f32 * seg_w, track.top() + 3.0),
-                Vec2::new(seg_w - 2.0, 26.0),
-            );
-            let is_active = i == active_idx;
-            let is_done = i < active_idx;
-            let bg = if is_active {
-                BLUE
-            } else if is_done {
-                GREEN_BG
-            } else {
-                Color32::TRANSPARENT
-            };
-            let fg = if is_active {
-                Color32::WHITE
-            } else if is_done {
-                GREEN_TEXT
-            } else {
-                TEXT_MUTED
-            };
-            if bg != Color32::TRANSPARENT {
-                ui.painter().rect_filled(r, CornerRadius::same(7), bg);
-            }
-            let text = if is_done { done_label } else { label };
-            ui.painter().text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                text,
-                FontId::proportional(12.0),
-                fg,
-            );
-            let resp = ui
-                .interact(r, ui.id().with(("step_seg", i)), Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if resp.clicked() && target != self.screen {
-                self.navigate(ctx, target, false);
-            }
-        }
-    }
-
-    fn render_login(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
-        self.render_step_bar(ui, ctx, width);
-        ui.add_space(16.0);
-
-        // Main centered soft card matching step-1-login.png (smoother rounded corners)
-        let card_h = 264.0_f32;
-        let (card_rect, _) = ui.allocate_exact_size(Vec2::new(width, card_h), Sense::hover());
-        ui.painter()
-            .rect_filled(card_rect, CornerRadius::same(18), CARD_BG);
-        ui.painter().rect_stroke(
-            card_rect,
-            CornerRadius::same(18),
-            Stroke::new(1.0_f32, CARD_BORDER),
-            StrokeKind::Inside,
-        );
-
-        let child_rect = card_rect.shrink2(Vec2::new(20.0, 18.0));
-        let mut child_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(child_rect)
-                .layout(Layout::top_down(Align::Center)),
-        );
-
-        if let Some(acc) = self.account.clone()
-            && !self.show_qr_panel
-        {
-            child_ui.add_space(10.0);
-            let av_size = 76.0_f32;
-            let (av_rect, _) = child_ui.allocate_exact_size(Vec2::splat(av_size), Sense::hover());
-            if let Some(tex) = &self.avatar_tex {
-                child_ui.painter().image(
-                    tex.id(),
-                    av_rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            } else {
-                draw_default_avatar(&child_ui, av_rect);
-            }
-            child_ui.painter().circle_stroke(
-                av_rect.center(),
-                av_size * 0.5,
-                Stroke::new(1.0_f32, CARD_BORDER),
-            );
-
-            child_ui.add_space(14.0);
-            let name = acc.display_name();
-            let galley = child_ui.painter().layout_no_wrap(
-                name.clone(),
-                FontId::proportional(19.0),
-                TEXT_PRIMARY,
-            );
-            let row_w = 16.0 + galley.size().x;
-            let (nr, _) = child_ui.allocate_exact_size(Vec2::new(row_w, 26.0), Sense::hover());
-            child_ui
-                .painter()
-                .circle_filled(Pos2::new(nr.left() + 5.0, nr.center().y), 4.5, GREEN);
-            child_ui.painter().galley(
-                Pos2::new(nr.left() + 16.0, nr.center().y - galley.size().y * 0.5),
-                galley,
-                TEXT_PRIMARY,
-            );
-
-            child_ui.add_space(6.0);
-            child_ui.label(
-                RichText::new(format!("小米账号 ID：{} · 凭证就绪", acc.user_id))
-                    .size(12.5)
-                    .color(TEXT_MUTED),
-            );
-
-            child_ui.add_space(14.0);
-            let pill_text = format!(
-                "已连接 {} 台设备 · 剪贴板{}",
-                self.connected_peers.len(),
-                if self.config.clipboard_sync_enabled {
-                    "已开启"
-                } else {
-                    "已关闭"
-                }
-            );
-            let pill_rect = Rect::from_center_size(
-                Pos2::new(child_rect.center().x, child_ui.cursor().top() + 14.0),
-                Vec2::new((child_rect.width() - 28.0).min(276.0), 28.0),
-            );
-            child_ui.advance_cursor_after_rect(pill_rect);
-            child_ui
-                .painter()
-                .rect_filled(pill_rect, CornerRadius::same(14), GREEN_BG);
-            child_ui.painter().text(
-                pill_rect.center(),
-                Align2::CENTER_CENTER,
-                pill_text,
-                FontId::proportional(12.0),
-                GREEN_TEXT,
-            );
-        } else {
-            // QR Login panel (either logged out or user clicked "切换账号")
-            if let Some(tex) = &self.qr_tex {
-                let (qr_rect, _) = child_ui.allocate_exact_size(Vec2::splat(146.0), Sense::hover());
-                child_ui.painter().rect_filled(
-                    qr_rect.expand(4.0),
-                    CornerRadius::same(8),
-                    Color32::WHITE,
-                );
-                child_ui.painter().image(
-                    tex.id(),
-                    qr_rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            } else if self.preview_mode {
-                draw_demo_qr(&mut child_ui, 146.0);
-            } else {
-                let (qr_rect, _) = child_ui.allocate_exact_size(Vec2::splat(134.0), Sense::hover());
-                child_ui
-                    .painter()
-                    .rect_filled(qr_rect, CornerRadius::same(10), Color32::WHITE);
-                child_ui.painter().rect_stroke(
-                    qr_rect,
-                    CornerRadius::same(10),
-                    Stroke::new(1.0_f32, CARD_BORDER),
-                    StrokeKind::Inside,
-                );
-                child_ui.painter().text(
-                    qr_rect.center(),
-                    Align2::CENTER_CENTER,
-                    "点击下方按钮\n生成登录二维码",
-                    FontId::proportional(12.0),
-                    TEXT_MUTED,
-                );
-            }
-            child_ui.add_space(10.0);
-            child_ui.label(RichText::new(&self.qr_status).size(12.0).color(TEXT_MUTED));
-            child_ui.add_space(10.0);
-            if soft_button(
-                &mut child_ui,
-                "生成 / 刷新扫码二维码",
-                Vec2::new(180.0, 32.0),
-            )
-            .clicked()
-                && let Some(d) = &self.daemon
-            {
-                let _ = d.tx.try_send(DaemonCommand::StartQrLogin);
-            }
-        }
-
-        // Centered quiet links: 切换账号 · 退出登录 · 刷新
-        ui.add_space(16.0);
-        if let Some(clicked) = centered_link_bar(ui, width, &["切换账号", "退出登录", "刷新"])
-        {
-            match clicked {
-                0 => {
-                    self.show_qr_panel = true;
-                    if let Some(d) = &self.daemon {
-                        let _ = d.tx.try_send(DaemonCommand::StartQrLogin);
-                    }
-                }
-                1 => {
-                    self.avatar_tex = None;
-                    self.avatar_loaded_path = None;
-                    self.show_qr_panel = false;
-                    if let Some(d) = &self.daemon {
-                        let _ = d.tx.try_send(DaemonCommand::Logout);
-                    }
-                }
-                2 => self.refresh_devices(),
-                _ => {}
-            }
-        }
-
-        // Primary full-width CTA button
-        ui.add_space(18.0);
-        if primary_button(ui, "下一步：偏好设置 →", width, 46.0).clicked() {
-            self.navigate(ctx, Screen::Settings, false);
-        }
-
-        ui.add_space(12.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(width, 20.0),
-            Layout::top_down(Align::Center),
-            |ui| {
-                ui.label(
-                    RichText::new("凭据保存在本机私有目录，零原厂依赖，不接触或上传任何密码")
-                        .size(11.0)
-                        .color(TEXT_MUTED),
-                );
-            },
-        );
-    }
-
-    fn render_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
-        if self.feature_hub_mode {
-            // Compact account status chip matching step-2-settings.png
-            let (chip_rect, _) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::hover());
-            ui.painter()
-                .rect_filled(chip_rect, CornerRadius::same(10), CARD_BG);
-            ui.painter().rect_stroke(
-                chip_rect,
-                CornerRadius::same(10),
-                Stroke::new(1.0_f32, CARD_BORDER),
-                StrokeKind::Inside,
-            );
-            let status_color = if self.account.is_some() {
-                GREEN_TEXT
-            } else {
-                TEXT_MUTED
-            };
-            let status_text = match &self.account {
-                Some(a) => format!("●  {}（已连接）", a.display_name()),
-                None => "●  未登录小米账号".into(),
-            };
-            ui.painter().text(
-                Pos2::new(chip_rect.left() + 14.0, chip_rect.center().y),
-                Align2::LEFT_CENTER,
-                status_text,
-                FontId::proportional(12.5),
-                status_color,
-            );
-            let link_rect = Rect::from_min_size(
-                Pos2::new(chip_rect.right() - 102.0, chip_rect.top() + 3.0),
-                Vec2::new(92.0, 28.0),
-            );
-            let link_resp = ui
-                .interact(link_rect, ui.id().with("acct_link"), Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            ui.painter().text(
-                Pos2::new(link_rect.right(), link_rect.center().y),
-                Align2::RIGHT_CENTER,
-                "账号与登录 →",
-                FontId::proportional(12.0),
-                if link_resp.hovered() {
-                    BLUE_HOVER
-                } else {
-                    BLUE_LINK
-                },
-            );
-            if link_resp.clicked() {
-                self.navigate(ctx, Screen::Login, false);
-            }
-
-            // Prominent Quick Send Files card inside Settings Hub
-            ui.add_space(6.0);
-            let (qcard, _) = ui.allocate_exact_size(Vec2::new(width, 46.0), Sense::hover());
-            ui.painter().rect_filled(
-                qcard,
-                CornerRadius::same(14),
-                Color32::from_rgb(239, 246, 255),
-            );
-            ui.painter().rect_stroke(
-                qcard,
-                CornerRadius::same(14),
-                Stroke::new(1.0_f32, Color32::from_rgb(191, 219, 254)),
-                StrokeKind::Inside,
-            );
-            ui.painter().text(
-                Pos2::new(qcard.left() + 14.0, qcard.center().y - 7.0),
-                Align2::LEFT_CENTER,
-                "发送文件",
-                FontId::proportional(13.0),
-                TEXT_PRIMARY,
-            );
-            ui.painter().text(
-                Pos2::new(qcard.left() + 14.0, qcard.center().y + 9.0),
-                Align2::LEFT_CENTER,
-                "唤起发送界面，拖拽或添加文件直发设备",
-                FontId::proportional(11.0),
-                TEXT_SECONDARY,
-            );
-            let send_btn = Rect::from_min_size(
-                Pos2::new(qcard.right() - 86.0, qcard.center().y - 14.0),
-                Vec2::new(72.0, 28.0),
-            );
-            let sb = ui
-                .interact(send_btn, ui.id().with("hub_open_send"), Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            ui.painter().rect_filled(
-                send_btn,
-                CornerRadius::same(8),
-                if sb.hovered() { BLUE_HOVER } else { BLUE },
-            );
-            ui.painter().text(
-                send_btn.center(),
-                Align2::CENTER_CENTER,
-                "发文件",
-                FontId::proportional(12.5),
-                Color32::WHITE,
-            );
-            if sb.clicked() {
-                if self.daemon.as_ref().is_some_and(|d| d.is_remote_ipc) {
-                    crate::ipc::spawn_send_window(&[]);
-                } else {
-                    self.send_mode = SendUiMode::InApp;
-                    self.navigate(ctx, Screen::SendFiles, true);
-                }
-            }
-        } else {
-            self.render_step_bar(ui, ctx, width);
-        }
-
-        ui.add_space(6.0);
-
-        // Middle cards scroll when the window is clamped into a small work
-        // area (e.g. 1080p @ 150% DPI); the header/top block above and the
-        // caption + CTA + link bar + update footer below stay fixed.
-        // footer_reserve_h = fixed block below the scroll area:
-        //   6 (space) + 14 (caption) + 5 + 38 (CTA) + 6 + 22 (link bar)
-        //   + 2 + 18 (update footer) = 111 logical points.
-        let footer_reserve_h = 111.0_f32;
-        // Cards content height: device-name 88 + 6 + receive-dir 108 + 6
-        //   + feature toggles 232 + 6 + system toggles 156 = 602.
-        // Capping at the content height keeps the footer right below the
-        // cards (no scrollbar, no gap) whenever the work area allows it.
-        let cards_h = 602.0_f32;
-        let avail_h = (ui.available_height() - footer_reserve_h)
-            .max(180.0)
-            .min(cards_h);
-        let mut dirty = false;
-        egui::ScrollArea::vertical()
-            .id_salt("settings_cards_scroll")
-            .auto_shrink([false, false])
-            .max_height(avail_h)
-            .show(ui, |ui| {
-                // Card 0: 本机设备名称 (editable; persisted via save_config)
-                let dev_card_h = 88.0_f32;
-                let (dc, _) = ui.allocate_exact_size(Vec2::new(width, dev_card_h), Sense::hover());
-                ui.painter()
-                    .rect_filled(dc, CornerRadius::same(16), CARD_BG);
-                ui.painter().rect_stroke(
-                    dc,
-                    CornerRadius::same(16),
-                    Stroke::new(1.0_f32, CARD_BORDER),
-                    StrokeKind::Inside,
-                );
-                let pad = 14.0_f32;
-                let inner_w = width - pad * 2.0;
-                ui.painter().text(
-                    Pos2::new(dc.left() + pad, dc.top() + 18.0),
-                    Align2::LEFT_CENTER,
-                    "本机设备名称",
-                    FontId::proportional(13.0),
-                    TEXT_PRIMARY,
-                );
-                ui.painter().text(
-                    Pos2::new(dc.right() - pad, dc.top() + 18.0),
-                    Align2::RIGHT_CENTER,
-                    "用于区分多台电脑",
-                    FontId::proportional(11.0),
-                    TEXT_MUTED,
-                );
-                let restore_w = 76.0_f32;
-                let dev_input_w = inner_w - restore_w - 8.0;
-                let dev_input_rect = Rect::from_min_size(
-                    Pos2::new(dc.left() + pad, dc.top() + 32.0),
-                    Vec2::new(dev_input_w, 30.0),
-                );
-                let mut dev_edit_ui = ui.new_child(egui::UiBuilder::new().max_rect(dev_input_rect));
-                let dev_te = egui::TextEdit::singleline(&mut self.device_name_text)
-                    .char_limit(64)
-                    .desired_width(dev_input_w)
-                    .font(FontId::proportional(12.0))
-                    .vertical_align(Align::Center)
-                    .margin(Margin::symmetric(10, 5));
-                let dev_resp = dev_edit_ui.add_sized(Vec2::new(dev_input_w, 30.0), dev_te);
-                let dev_enter =
-                    dev_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                // Resolve the restore button before the lost-focus save:
-                // clicking it also makes the text field lose focus in the
-                // same frame, and handling lost_focus first would save the
-                // typed name (one refresh) only to overwrite it with the
-                // hostname (a second save/refresh). The rects are disjoint,
-                // so painting the button here changes nothing visually.
-                let restore_rect = Rect::from_min_size(
-                    Pos2::new(dev_input_rect.right() + 8.0, dc.top() + 32.0),
-                    Vec2::new(restore_w, 30.0),
-                );
-                let restore_clicked =
-                    paint_soft_button(ui, restore_rect, "恢复主机名", "btn_restore_hostname")
-                        .clicked();
-                if restore_clicked {
-                    // Skip any same-frame lost_focus/Enter save; the final
-                    // (and only) saved value is the hostname.
-                    let host = AppConfig::default().device_name;
-                    self.device_name_text = host.clone();
-                    self.config.device_name = host;
-                    self.save_config(ctx);
-                } else if dev_resp.lost_focus() || dev_enter {
-                    // Same rule as the daemon's `sanitize_updated_config`:
-                    // trim, then reject empty or control-character names
-                    // (rolling the text field back to the current config
-                    // value instead of saving a name the daemon would
-                    // silently revert), otherwise keep at most 64 chars.
-                    let trimmed_name = self.device_name_text.trim();
-                    if trimmed_name.is_empty() || trimmed_name.chars().any(char::is_control) {
-                        self.device_name_text = self.config.device_name.clone();
-                    } else {
-                        let trimmed: String = trimmed_name.chars().take(64).collect();
-                        self.device_name_text = trimmed.clone();
-                        if self.config.device_name != trimmed {
-                            self.config.device_name = trimmed;
-                            self.save_config(ctx);
-                        }
-                    }
-                }
-                ui.painter().text(
-                    Pos2::new(dc.left() + pad, dc.top() + 76.0),
-                    Align2::LEFT_CENTER,
-                    "保存后将在下次连接或重新发现设备时生效",
-                    FontId::proportional(10.8),
-                    TEXT_MUTED,
-                );
-
-                ui.add_space(6.0);
-
-                // Card 1: 接收文件存储位置 (exact fixed geometry, zero clipping!)
-                let card1_h = 108.0_f32;
-                let (c1, _) = ui.allocate_exact_size(Vec2::new(width, card1_h), Sense::hover());
-                ui.painter()
-                    .rect_filled(c1, CornerRadius::same(16), CARD_BG);
-                ui.painter().rect_stroke(
-                    c1,
-                    CornerRadius::same(16),
-                    Stroke::new(1.0_f32, CARD_BORDER),
-                    StrokeKind::Inside,
-                );
-                let pad = 14.0_f32;
-                let inner_w = width - pad * 2.0;
-
-                // Top row of card 1
-                ui.painter().text(
-                    Pos2::new(c1.left() + pad, c1.top() + 18.0),
-                    Align2::LEFT_CENTER,
-                    "接收文件存储位置",
-                    FontId::proportional(13.0),
-                    TEXT_PRIMARY,
-                );
-                let open_rect = Rect::from_min_size(
-                    Pos2::new(c1.right() - pad - 60.0, c1.top() + 6.0),
-                    Vec2::new(60.0, 24.0),
-                );
-                let open_resp = ui
-                    .interact(open_rect, ui.id().with("open_dir_lnk"), Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                ui.painter().text(
-                    Pos2::new(open_rect.right(), open_rect.center().y),
-                    Align2::RIGHT_CENTER,
-                    "打开目录",
-                    FontId::proportional(12.0),
-                    if open_resp.hovered() {
-                        BLUE_HOVER
-                    } else {
-                        BLUE_LINK
-                    },
-                );
-                if open_resp.clicked() {
-                    let _ = std::fs::create_dir_all(&self.config.receive_dir);
-                    let _ = open::that(&self.config.receive_dir);
-                }
-
-                // Input + Browse row
-                let browse_w = 72.0_f32;
-                let input_w = inner_w - browse_w - 8.0;
-                let input_rect = Rect::from_min_size(
-                    Pos2::new(c1.left() + pad, c1.top() + 34.0),
-                    Vec2::new(input_w, 30.0),
-                );
-                let mut edit_ui = ui.new_child(egui::UiBuilder::new().max_rect(input_rect));
-                let te = egui::TextEdit::singleline(&mut self.path_text)
-                    .desired_width(input_w)
-                    .font(FontId::proportional(12.0))
-                    .vertical_align(Align::Center)
-                    .margin(Margin::symmetric(10, 5));
-                let te_resp = edit_ui.add_sized(Vec2::new(input_w, 30.0), te);
-                if te_resp.changed() {
-                    self.config.receive_dir = PathBuf::from(&self.path_text);
-                    self.schedule_dir_exists_check(ctx, 250);
-                }
-                if te_resp.lost_focus() {
-                    let typed = PathBuf::from(&self.path_text);
-                    if self.config.receive_dir != typed {
-                        self.config.receive_dir = typed;
-                    }
-                    self.save_config(ctx);
-                }
-
-                let browse_rect = Rect::from_min_size(
-                    Pos2::new(input_rect.right() + 8.0, c1.top() + 34.0),
-                    Vec2::new(browse_w, 30.0),
-                );
-                if paint_soft_button(ui, browse_rect, "浏览...", "btn_browse_dir").clicked()
-                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                {
-                    self.path_text = dir.display().to_string();
-                    self.config.receive_dir = dir;
-                    self.save_config(ctx);
-                }
-
-                // Exists hint (cached — zero per-frame disk I/O!)
-                let exists = self.dir_exists;
-                ui.painter().text(
-                    Pos2::new(c1.left() + pad, c1.top() + 71.0),
-                    Align2::LEFT_CENTER,
-                    if exists {
-                        "● 目录已存在，后续新功能将统一收纳于本页"
-                    } else {
-                        "• 目录暂不存在，接收文件时会自动创建"
-                    },
-                    FontId::proportional(10.8),
-                    if exists { GREEN_TEXT } else { AMBER },
-                );
-
-                // 4 Quick Preset Buttons (cached once at startup)
-                let presets = self.dir_presets.clone();
-                let gap = 6.0_f32;
-                let pw = (inner_w - gap * 3.0) / 4.0;
-                for (i, (label, path)) in presets.into_iter().enumerate() {
-                    let pr = Rect::from_min_size(
-                        Pos2::new(c1.left() + pad + i as f32 * (pw + gap), c1.top() + 81.0),
-                        Vec2::new(pw, 21.0),
-                    );
-                    if paint_preset_button(ui, pr, label, ("preset_dir", i)).clicked() {
-                        self.path_text = path.display().to_string();
-                        self.config.receive_dir = path;
-                        self.save_config(ctx);
-                    }
-                }
-
-                ui.add_space(6.0);
-
-                // Card 2: 6 Feature toggles (includes High-Speed P2P toggle & Clipboard popup toggle)
-                let row_h = 38.0_f32;
-                let (c2, _) =
-                    ui.allocate_exact_size(Vec2::new(width, row_h * 6.0 + 4.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(c2, CornerRadius::same(16), CARD_BG);
-                ui.painter().rect_stroke(
-                    c2,
-                    CornerRadius::same(16),
-                    Stroke::new(1.0_f32, CARD_BORDER),
-                    StrokeKind::Inside,
-                );
-                #[cfg(any(target_os = "windows", target_os = "linux"))]
-                let auto_accept_sub = "关闭时逐批确认，开启后直接接收";
-                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-                let auto_accept_sub = "当前平台暂无确认窗口，关闭时拒收来文件";
-                let feat_rows: [(&str, &str, &mut bool, &str); 6] = [
-                    (
-                        "跨设备剪贴板同步",
-                        "文字、图片双向同步（实时生效）",
-                        &mut self.config.clipboard_sync_enabled,
-                        "tg_clip",
-                    ),
-                    (
-                        "显示剪贴板同步提示",
-                        "剪贴板收发时在右下角短暂弹出圆角提示",
-                        &mut self.config.show_clipboard_popup,
-                        "tg_clip_popup",
-                    ),
-                    (
-                        "自动接收来文件",
-                        auto_accept_sub,
-                        &mut self.config.auto_accept_incoming,
-                        "tg_auto_acc",
-                    ),
-                    (
-                        "高速传输（Wi-Fi 直连）",
-                        "默认优先局域网/热点；开启后大文件可切 P2P 提速",
-                        &mut self.config.high_speed_transfer,
-                        "tg_high_speed",
-                    ),
-                    (
-                        "显示传输进度悬浮窗",
-                        "收发文件时在右下角显示圆角进度卡片",
-                        &mut self.config.show_transfer_popup,
-                        "tg_popup",
-                    ),
-                    (
-                        "接收完成后打开目录",
-                        "单批接收完成自动弹出保存文件夹",
-                        &mut self.config.auto_open_folder_on_receive,
-                        "tg_open_dir",
-                    ),
-                ];
-                for (i, (title, sub, val, id)) in feat_rows.into_iter().enumerate() {
-                    let y = c2.top() + 2.0 + i as f32 * row_h;
-                    let r = Rect::from_min_size(Pos2::new(c2.left(), y), Vec2::new(width, row_h));
-                    if i > 0 {
-                        ui.painter().line_segment(
-                            [
-                                Pos2::new(r.left() + pad, r.top()),
-                                Pos2::new(r.right() - pad, r.top()),
-                            ],
-                            Stroke::new(1.0_f32, DIVIDER),
-                        );
-                    }
-                    dirty |= paint_toggle_row(ui, r, pad, title, sub, val, id);
-                }
-
-                ui.add_space(6.0);
-
-                // Card 3: 4 System toggles + Tray icon open mode sliding switch
-                let (c3, _) =
-                    ui.allocate_exact_size(Vec2::new(width, row_h * 5.0 + 4.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(c3, CornerRadius::same(16), CARD_BG);
-                ui.painter().rect_stroke(
-                    c3,
-                    CornerRadius::same(16),
-                    Stroke::new(1.0_f32, CARD_BORDER),
-                    StrokeKind::Inside,
-                );
-                let sys_rows: [(&str, &str, &mut bool, &str); 4] = [
-                    (
-                        "开机自动启动",
-                        "登录系统后后台静默运行（默认开启）",
-                        &mut self.config.auto_start,
-                        "tg_autostart",
-                    ),
-                    (
-                        "在系统托盘显示图标",
-                        "隐藏后保留托盘入口以便随时唤起",
-                        &mut self.config.show_tray_icon,
-                        "tg_tray",
-                    ),
-                    (
-                        "右键菜单与「发送到」入口",
-                        "注册资源管理器「发送到」与「显示更多选项」发送项",
-                        &mut self.config.show_shell_menu,
-                        "tg_shell_menu",
-                    ),
-                    (
-                        "系统原生标题栏（高 DPI 兼容）",
-                        "若 Win10 缩放下光标错位，开启后重开窗口生效",
-                        &mut self.config.native_titlebar,
-                        "tg_native_titlebar",
-                    ),
-                ];
-                for (i, (title, sub, val, id)) in sys_rows.into_iter().enumerate() {
-                    let y = c3.top() + 2.0 + i as f32 * row_h;
-                    let r = Rect::from_min_size(Pos2::new(c3.left(), y), Vec2::new(width, row_h));
-                    if i > 0 {
-                        ui.painter().line_segment(
-                            [
-                                Pos2::new(r.left() + pad, r.top()),
-                                Pos2::new(r.right() - pad, r.top()),
-                            ],
-                            Stroke::new(1.0_f32, DIVIDER),
-                        );
-                    }
-                    dirty |= paint_toggle_row(ui, r, pad, title, sub, val, id);
-                }
-                // Row 5: Tray open mode sliding segmented control (双击 / 右键)
-                let mode_row = Rect::from_min_size(
-                    Pos2::new(c3.left(), c3.top() + 2.0 + 4.0 * row_h),
-                    Vec2::new(width, row_h),
-                );
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(mode_row.left() + pad, mode_row.top()),
-                        Pos2::new(mode_row.right() - pad, mode_row.top()),
-                    ],
-                    Stroke::new(1.0_f32, DIVIDER),
-                );
-                dirty |= paint_tray_mode_row(ui, mode_row, pad, &mut self.config.tray_open_mode);
-            });
-        if dirty {
-            self.save_config(ctx);
-        }
-
-        // Caption + Primary CTA + Footer links
-        ui.add_space(6.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(width, 14.0),
-            Layout::top_down(Align::Center),
-            |ui| {
-                ui.label(
-                    RichText::new("所有功能开关即时生效并自动保存")
-                        .size(10.8)
-                        .color(TEXT_MUTED),
-                );
-            },
-        );
-
-        ui.add_space(5.0);
-        let cta_label = if self.feature_hub_mode {
-            "保存并收起至后台"
-        } else {
-            "下一步：启动运行 →"
-        };
-        if primary_button(ui, cta_label, width, 38.0).clicked() {
-            self.save_config(ctx);
-            if self.feature_hub_mode {
-                self.close_or_hide(ctx);
-            } else {
-                self.navigate(ctx, Screen::Launch, false);
-            }
-        }
-
-        ui.add_space(6.0);
-        if self.feature_hub_mode {
-            if let Some(idx) = centered_link_bar(
-                ui,
-                width,
-                &["局域网设备", "解析日志", "运行日志", "退出程序"],
-            ) {
-                match idx {
-                    0 => {
-                        self.show_devices_modal = true;
-                        self.refresh_devices();
-                    }
-                    1 => {
-                        self.start_diagnostics(ctx);
-                        self.show_diagnostics_modal = true;
-                    }
-                    2 => self.show_logs_modal = true,
-                    3 => {
-                        self.persist_window_pos_sync(ctx);
-                        if let Some(d) = &self.daemon {
-                            d.send_shutdown_and_flush(std::time::Duration::from_millis(800));
-                        }
-                        self.allow_quit = true;
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
-                    }
-                    _ => {}
-                }
-            }
-        } else if let Some(0) = centered_link_bar(ui, width, &["← 返回账号登录"]) {
-            self.navigate(ctx, Screen::Login, false);
-        }
-        ui.add_space(2.0);
-        self.render_check_update_footer(ui, ctx, width);
-    }
-
-    fn render_launch(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
-        self.render_step_bar(ui, ctx, width);
-        ui.add_space(20.0);
-
-        // Centered green circle checkmark matching step-3-launch.png
-        let (cr, _) = ui.allocate_exact_size(Vec2::new(width, 68.0), Sense::hover());
-        let center = cr.center();
-        ui.painter().circle_filled(center, 31.0, GREEN_BG);
-        ui.painter()
-            .circle_stroke(center, 31.0, Stroke::new(1.5_f32, GREEN_BORDER));
-        let ck_stroke = Stroke::new(3.2_f32, GREEN_TEXT);
-        ui.painter().line_segment(
-            [
-                Pos2::new(center.x - 11.0, center.y + 1.0),
-                Pos2::new(center.x - 3.0, center.y + 9.0),
-            ],
-            ck_stroke,
-        );
-        ui.painter().line_segment(
-            [
-                Pos2::new(center.x - 3.0, center.y + 9.0),
-                Pos2::new(center.x + 12.0, center.y - 8.0),
-            ],
-            ck_stroke,
-        );
-
-        ui.add_space(10.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(width, 46.0),
-            Layout::top_down(Align::Center),
-            |ui| {
-                ui.label(
-                    RichText::new("准备就绪，启动轻量服务")
-                        .size(19.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("启动后关闭本窗口并静默驻留后台（实测约 ~22 MB）")
-                        .size(12.0)
-                        .color(TEXT_MUTED),
-                );
-            },
-        );
-
-        ui.add_space(14.0);
-
-        // Summary card: 4 fixed rows with clipped/elided values (ZERO overlap!)
-        let row_h = 37.0_f32;
-        let (card, _) = ui.allocate_exact_size(Vec2::new(width, row_h * 4.0 + 4.0), Sense::hover());
-        ui.painter()
-            .rect_filled(card, CornerRadius::same(16), CARD_BG);
-        ui.painter().rect_stroke(
-            card,
-            CornerRadius::same(16),
-            Stroke::new(1.0_f32, CARD_BORDER),
-            StrokeKind::Inside,
-        );
-        let pad = 16.0_f32;
-        let acc_label = self
-            .account
-            .as_ref()
-            .map(|a| a.display_name())
-            .unwrap_or_else(|| "未登录".into());
-        let dir_label = ellipsize_path(&self.config.receive_dir.display().to_string(), 30);
-        let tray_label = format!(
-            "{} · {}",
-            if self.config.auto_start {
-                "自启开启"
-            } else {
-                "自启关闭"
-            },
-            if self.config.show_tray_icon {
-                "托盘显示"
-            } else {
-                "托盘隐藏"
-            }
-        );
-        let engine_label = if self.devices.is_empty() {
-            "纯 Rust 就绪 · 等待设备发现".to_string()
-        } else {
-            format!(
-                "附近 {} 台 · 已连接 {} 台",
-                self.devices.len(),
-                self.connected_peers.len()
-            )
-        };
-        let rows = [
-            ("登录账号", acc_label, TEXT_PRIMARY),
-            ("接收目录", dir_label, TEXT_PRIMARY),
-            ("启动与托盘", tray_label, TEXT_PRIMARY),
-            ("独立引擎", engine_label, GREEN_TEXT),
-        ];
-        for (i, (k, v, vc)) in rows.into_iter().enumerate() {
-            let y = card.top() + 2.0 + i as f32 * row_h;
-            let r = Rect::from_min_size(Pos2::new(card.left(), y), Vec2::new(width, row_h));
-            if i > 0 {
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(r.left() + pad, r.top()),
-                        Pos2::new(r.right() - pad, r.top()),
-                    ],
-                    Stroke::new(1.0_f32, DIVIDER),
-                );
-            }
-            ui.painter().text(
-                Pos2::new(r.left() + pad, r.center().y),
-                Align2::LEFT_CENTER,
-                k,
-                FontId::proportional(12.5),
-                TEXT_MUTED,
-            );
-            ui.painter().text(
-                Pos2::new(r.right() - pad, r.center().y),
-                Align2::RIGHT_CENTER,
-                v,
-                FontId::proportional(12.5),
-                vc,
-            );
-        }
-
-        ui.add_space(16.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(width, 20.0),
-            Layout::top_down(Align::Center),
-            |ui| {
-                ui.label(
-                    RichText::new("● 零原厂依赖 · 跨设备剪贴板同步将一并启动")
-                        .size(12.0)
-                        .color(GREEN_TEXT),
-                );
-            },
-        );
-
-        ui.add_space(14.0);
-        if primary_button(ui, "启动服务并关闭窗口", width, 46.0).clicked() {
-            self.config.setup_completed = true;
-            self.save_config(ctx);
-            if let Some(d) = &self.daemon {
-                let _ = d.tx.try_send(DaemonCommand::StartService);
-            }
-            self.feature_hub_mode = true;
-            self.screen = Screen::Settings;
-            self.close_or_hide(ctx);
-        }
-
-        ui.add_space(12.0);
-        if let Some(0) = centered_link_bar(ui, width, &["← 返回偏好设置"]) {
-            self.navigate(ctx, Screen::Settings, false);
-        }
-    }
-
     fn render_modals(&mut self, ctx: &egui::Context) {
         let star_modal_visible = self.show_star_prompt && self.send_result_overlay.is_none();
         if self.show_devices_modal
@@ -1932,7 +888,7 @@ impl MiApp {
                     ui.painter().rect_filled(
                         rect,
                         CornerRadius::same(14),
-                        Color32::from_rgba_unmultiplied(15, 23, 42, 42),
+                        Color32::from_black_alpha(51),
                     );
                 });
         }
@@ -2069,7 +1025,7 @@ impl MiApp {
                 .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
-                .fixed_size(Vec2::new(408.0, 440.0))
+                .fixed_size(Vec2::new((ctx.screen_rect().width()-52.0).clamp(260.0,448.0), (ctx.screen_rect().height()-76.0).clamp(204.0,436.0)))
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     let mut reanalyze = false;
@@ -2148,7 +1104,7 @@ impl MiApp {
                             .color(TEXT_SECONDARY),
                         );
                         ui.separator();
-                        egui::ScrollArea::vertical().max_height(266.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height((ctx.screen_rect().height()-248.0).clamp(85.0,266.0)).show(ui, |ui| {
                             if report.issues.is_empty() {
                                 Frame::new()
                                     .fill(GREEN_BG)
@@ -2375,6 +1331,14 @@ impl MiApp {
     }
 
     fn start_update_check(&mut self, ctx: &egui::Context, manual: bool) {
+        if self.preview_mode {
+            self.update_status_banner = Some((
+                "预览模式不检查更新".into(),
+                TEXT_SECONDARY,
+                std::time::Instant::now() + UPDATE_UP_TO_DATE_DURATION,
+            ));
+            return;
+        }
         if self.update_checking {
             if manual {
                 self.update_check_manual = true;
@@ -2899,6 +1863,7 @@ impl eframe::App for UpdateWindowApp {
         let installing = self.install_rx.is_some();
 
         let outer_frame = Frame::new()
+            .corner_radius(if self.native_titlebar { 0 } else { 22 })
             .fill(WIN_BG)
             .stroke(Stroke::new(1.0_f32, OUTER_BORDER))
             .inner_margin(Margin::same(20));
@@ -2909,84 +1874,22 @@ impl eframe::App for UpdateWindowApp {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let w = ui.available_width();
 
-                // Custom draggable header matching the main app aesthetic
-                let (row_rect, _) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::hover());
-                let close_rect = Rect::from_min_size(
-                    Pos2::new(row_rect.right() - 28.0, row_rect.top() + 2.0),
-                    Vec2::splat(28.0),
-                );
-                if !self.native_titlebar {
-                    let drag_zone =
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(ctx.screen_rect().width(), 56.0));
-                    let ptr_down = ctx.input(|i| {
-                        i.pointer.primary_pressed()
-                            && i.pointer.press_origin().is_some_and(|p| {
-                                drag_zone.contains(p) && !close_rect.expand(4.0).contains(p)
-                            })
-                    });
-                    if ptr_down {
-                        #[cfg(target_os = "windows")]
-                        win32_window::begin_drag(frame);
-                        #[cfg(not(target_os = "windows"))]
-                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                    }
-                }
-                ui.painter().text(
-                    Pos2::new(row_rect.left(), row_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    "小米互联轻量版",
-                    FontId::proportional(18.0),
-                    TEXT_PRIMARY,
-                );
-                ui.painter().text(
-                    Pos2::new(close_rect.left() - 10.0, row_rect.center().y + 1.0),
-                    Align2::RIGHT_CENTER,
-                    format!("{} · 发现新版本", self.info.tag),
-                    FontId::proportional(12.0),
-                    TEXT_MUTED,
-                );
-                let close_resp = ui
-                    .interact(close_rect, ui.id().with("upd_close"), Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                if close_resp.hovered() {
-                    ui.painter()
-                        .rect_filled(close_rect, CornerRadius::same(6), BTN_SOFT_BG);
-                }
-                let c = close_rect.center();
-                let d = 4.8_f32;
-                let st = Stroke::new(
-                    1.6_f32,
-                    if close_resp.hovered() {
-                        TEXT_PRIMARY
-                    } else {
-                        TEXT_MUTED
-                    },
-                );
-                ui.painter().line_segment(
-                    [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
-                    st,
-                );
-                ui.painter().line_segment(
-                    [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
-                    st,
-                );
-                if close_resp.clicked() {
+                let (row, _) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::hover());
+                if chrome(ui, frame, row, self.native_titlebar, "小米互联轻量版") {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
-
-                ui.add_space(12.0);
+                ui.add_space(16.0);
 
                 // Version banner card
                 Frame::new()
-                    .fill(Color32::from_rgb(239, 246, 255))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(191, 219, 254)))
+                    .fill(CARD_BG)
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(Margin::symmetric(14, 12))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(format!("发现新版本 {}", self.info.tag))
+                                RichText::new(format!("有可用更新 {}", self.info.tag))
                                     .size(16.0)
                                     .strong()
                                     .color(TEXT_PRIMARY),
@@ -3568,38 +2471,43 @@ impl eframe::App for MiApp {
 
         if self.screen == Screen::SendFiles {
             self.render_send_files(ctx, frame);
+        } else if self.screen == Screen::Settings {
+            self.render_settings(ctx, frame);
         } else {
-            let outer_frame = Frame::new()
-                .fill(WIN_BG)
+            let login = self.screen == Screen::Login;
+            let outer = Frame::new()
+                .corner_radius(if self.native_titlebar { 0 } else { 22 })
+                .fill(if login {
+                    Color32::from_gray(243)
+                } else {
+                    WIN_BG
+                })
                 .stroke(Stroke::new(1.0_f32, OUTER_BORDER))
                 .inner_margin(Margin::same(20));
-            egui::CentralPanel::default()
-                .frame(outer_frame)
-                .show(ctx, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let width = ui.available_width().max(120.0);
-                    self.render_header(ui, ctx, frame, width);
-                    ui.add_space(10.0);
-                    if self.screen == Screen::Settings {
-                        self.render_settings(ui, ctx, width);
+            egui::CentralPanel::default().frame(outer).show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let (row, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
+                if chrome(ui, frame, row, self.native_titlebar, "小米互联轻量版") {
+                    self.close_or_hide(ctx);
+                }
+                ui.add_space(12.0);
+                egui::ScrollArea::vertical()
+                    .id_salt(if login {
+                        "login_scroll"
                     } else {
-                        egui::ScrollArea::vertical()
-                            .id_salt(if self.screen == Screen::Login {
-                                "login_scroll"
-                            } else {
-                                "launch_scroll"
-                            })
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                let width = ui.available_width().max(120.0);
-                                if self.screen == Screen::Login {
-                                    self.render_login(ui, ctx, width);
-                                } else {
-                                    self.render_launch(ui, ctx, width);
-                                }
-                            });
-                    }
-                });
+                        "launch_scroll"
+                    })
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let width = ui.available_width().max(120.0);
+                        if login {
+                            self.render_login(ui, ctx, width);
+                        } else {
+                            self.render_launch(ui, ctx, width);
+                        }
+                    });
+            });
         }
         self.render_modals(ctx);
     }
@@ -3625,6 +2533,62 @@ impl eframe::App for MiApp {
     }
 }
 
+fn chrome(ui: &mut egui::Ui, _frame: &eframe::Frame, row: Rect, native: bool, title: &str) -> bool {
+    let close =
+        Rect::from_center_size(row.right_center() - Vec2::new(10.0, 0.0), Vec2::splat(28.0));
+    if !native {
+        let drag = Rect::from_min_max(
+            Pos2::ZERO,
+            Pos2::new(close.left() - 4.0, row.bottom() + 4.0),
+        );
+        if ui
+            .interact(drag, ui.id().with("title_drag"), Sense::drag())
+            .drag_started()
+        {
+            #[cfg(target_os = "windows")]
+            win32_window::begin_drag(_frame);
+            #[cfg(not(target_os = "windows"))]
+            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+    }
+    let icon = Rect::from_center_size(row.left_center() + Vec2::new(14.0, 0.0), Vec2::splat(28.0));
+    if !artwork::paint(ui, "app", icon) {
+        draw_device_glyph(ui, icon.center(), 4, BLUE, 1.15);
+    }
+    ui.painter().text(
+        icon.right_center() + Vec2::new(8.0, 0.0),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(14.0),
+        TEXT_PRIMARY,
+    );
+    if native {
+        return false;
+    }
+    let r = ui
+        .interact(close, ui.id().with("title_close"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if r.hovered() {
+        ui.painter()
+            .circle_filled(close.center(), 14.0, Color32::from_black_alpha(14));
+    }
+    for y in [-5.0, 5.0] {
+        let v = Vec2::new(5.0, y);
+        ui.painter().line_segment(
+            [close.center() - v, close.center() + v],
+            Stroke::new(
+                1.4_f32,
+                if r.hovered() {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                },
+            ),
+        );
+    }
+    r.clicked()
+}
+
 fn paint_tray_mode_row(ui: &mut egui::Ui, row: Rect, pad: f32, mode: &mut TrayOpenMode) -> bool {
     ui.painter().text(
         Pos2::new(row.left() + pad, row.center().y - 7.5),
@@ -3636,7 +2600,7 @@ fn paint_tray_mode_row(ui: &mut egui::Ui, row: Rect, pad: f32, mode: &mut TrayOp
     ui.painter().text(
         Pos2::new(row.left() + pad, row.center().y + 9.0),
         Align2::LEFT_CENTER,
-        "双击模式支持托盘右键退出；也可在设置底栏退出",
+        "从托盘打开设置",
         FontId::proportional(10.6),
         TEXT_MUTED,
     );
@@ -3720,8 +2684,8 @@ fn paint_toggle_row(
     on: &mut bool,
     id: &str,
 ) -> bool {
-    let toggle_w = 40.0_f32;
-    let toggle_h = 22.0_f32;
+    let toggle_w = 36.0_f32;
+    let toggle_h = 16.0_f32;
     let toggle_rect = Rect::from_min_size(
         Pos2::new(
             row.right() - pad - toggle_w,
@@ -3739,7 +2703,7 @@ fn paint_toggle_row(
     ui.painter().text(
         Pos2::new(row.left() + pad, row.center().y + 9.0),
         Align2::LEFT_CENTER,
-        sub,
+        fit_line(ui, sub, row.width() - pad * 2.0 - 50.0, 11.0),
         FontId::proportional(11.0),
         TEXT_MUTED,
     );
@@ -3754,18 +2718,24 @@ fn paint_toggle_row(
         changed = true;
     }
     let how_on = ui.ctx().animate_bool_responsive(resp.id, *on);
-    let fill = if *on { BLUE } else { TOGGLE_OFF };
-    ui.painter()
-        .rect_filled(toggle_rect, CornerRadius::same(11), fill);
-    let knob_x = egui::lerp(
-        toggle_rect.left() + 11.0..=toggle_rect.right() - 11.0,
-        how_on,
+    let fill = if *on {
+        Color32::from_rgb(13, 111, 255)
+    } else {
+        TOGGLE_OFF
+    };
+    ui.painter().rect_filled(toggle_rect, 8.0, fill);
+    let thumb = Rect::from_min_size(
+        toggle_rect.min + Vec2::new(1.5 + 12.0 * how_on, 1.5),
+        Vec2::new(21.0, 13.0),
     );
-    ui.painter().circle_filled(
-        Pos2::new(knob_x, toggle_rect.center().y),
-        8.5,
-        Color32::WHITE,
-    );
+    let shadow = egui::Shadow {
+        offset: [0, 1],
+        blur: 4,
+        spread: 0,
+        color: Color32::from_black_alpha(18),
+    };
+    ui.painter().add(shadow.as_shape(thumb, 7));
+    ui.painter().rect_filled(thumb, 7.0, Color32::WHITE);
     changed
 }
 
@@ -3775,11 +2745,11 @@ fn primary_button(ui: &mut egui::Ui, label: &str, width: f32, height: f32) -> eg
     let fill = if resp.is_pointer_button_down_on() {
         BLUE_HOVER
     } else if resp.hovered() {
-        Color32::from_rgb(20, 108, 224)
+        Color32::from_rgb(41, 119, 241)
     } else {
         BLUE
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(12), fill);
+    ui.painter().rect_filled(rect, rect.height() * 0.5, fill);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -3857,13 +2827,7 @@ fn paint_button_body(
     font_size: f32,
 ) {
     let fill = if resp.hovered() { hover_bg } else { bg };
-    ui.painter().rect_filled(rect, CornerRadius::same(9), fill);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(9),
-        Stroke::new(1.0_f32, CARD_BORDER),
-        StrokeKind::Inside,
-    );
+    ui.painter().rect_filled(rect, rect.height() * 0.5, fill);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -4019,7 +2983,7 @@ fn draw_default_avatar(ui: &egui::Ui, rect: Rect) {
     let c = rect.center();
     let rad = rect.width() * 0.5;
     ui.painter()
-        .circle_filled(c, rad, Color32::from_rgb(99, 130, 246));
+        .circle_filled(c, rad, Color32::from_rgb(171, 178, 193));
     ui.painter()
         .circle_filled(Pos2::new(c.x, c.y - rad * 0.16), rad * 0.30, Color32::WHITE);
     ui.painter().circle_filled(
@@ -4081,16 +3045,6 @@ fn build_dir_presets() -> Vec<(&'static str, PathBuf)> {
             ("下载目录", dl),
         ]
     }
-}
-
-fn ellipsize_path(s: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max_chars {
-        return s.to_string();
-    }
-    let tail: String = chars[chars.len() - (max_chars - 12)..].iter().collect();
-    let head: String = chars[..9].iter().collect();
-    format!("{head}…{tail}")
 }
 
 fn draw_demo_qr(ui: &mut egui::Ui, size: f32) {
@@ -4195,7 +3149,17 @@ fn install_light_theme_and_fonts(ctx: &egui::Context) {
     visuals.window_fill = WIN_BG;
     visuals.panel_fill = WIN_BG;
     visuals.window_stroke = Stroke::new(1.0_f32, OUTER_BORDER);
-    visuals.window_corner_radius = CornerRadius::same(16);
+    visuals.window_corner_radius = CornerRadius::same(18);
+    visuals.window_shadow = egui::Shadow {
+        offset: [0, 4],
+        blur: 30,
+        spread: 0,
+        color: Color32::from_black_alpha(22),
+    };
+    visuals.extreme_bg_color = WIN_BG;
+    visuals.hyperlink_color = BLUE;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, CARD_BORDER);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BLUE);
     visuals.widgets.noninteractive.bg_fill = CARD_BG;
     visuals.widgets.inactive.corner_radius = CornerRadius::same(9);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(9);
@@ -4203,7 +3167,7 @@ fn install_light_theme_and_fonts(ctx: &egui::Context) {
     visuals.selection.bg_fill = Color32::from_rgb(191, 219, 254);
     ctx.set_visuals(visuals);
     ctx.style_mut(|s| {
-        s.animation_time = 0.08;
+        s.animation_time = 0.15;
     });
 
     #[cfg(target_os = "windows")]
@@ -4720,6 +3684,32 @@ mod tests {
         assert_eq!(read_file_capped(&path, 10).unwrap(), b"0123456789");
         assert!(read_file_capped(&path, 9).is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn transfer_and_account_windows_fit_their_own_content() {
+        assert_eq!(
+            [
+                Screen::SendFiles.window_width(),
+                Screen::SendFiles.window_height()
+            ],
+            [840.0, 500.0]
+        );
+        assert_eq!(
+            [Screen::Login.window_width(), Screen::Login.window_height()],
+            [480.0, 608.0]
+        );
+        assert!(Screen::Settings.window_height() <= 700.0);
+        assert_eq!(
+            clamped_window_size_for_work_area(
+                [
+                    Screen::SendFiles.window_width(),
+                    Screen::SendFiles.window_height()
+                ],
+                Some([420.0, 400.0])
+            ),
+            [396.0, 384.0]
+        );
     }
 
     #[test]

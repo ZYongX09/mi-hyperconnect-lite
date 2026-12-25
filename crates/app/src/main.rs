@@ -65,7 +65,7 @@ struct Cli {
     #[arg(long)]
     version_verbose: bool,
 
-    /// Preview with demo data (6 = standalone Send UI, 7 = update, 8 = Linux receive confirmation or Star on Windows, 9 = Star).
+    /// Preview with demo data (6 = standalone Send UI, 7 = update, 8 = Linux receive or Windows Star, 9 = Star, 10 = settings hub, 11 = QR, 12 = general, 13 = about).
     #[arg(long)]
     preview_step: Option<u8>,
 }
@@ -261,7 +261,7 @@ fn main() -> Result<()> {
         )
     } else {
         let initial_screen = match cli.preview_step {
-            Some(1) => Screen::Login,
+            Some(1 | 11) => Screen::Login,
             Some(2) | Some(4) | Some(7) => Screen::Settings,
             Some(3) => Screen::Launch,
             Some(5 | 6 | 8 | 9) => Screen::SendFiles,
