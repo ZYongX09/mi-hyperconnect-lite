@@ -1,11 +1,9 @@
 //! Linux receive confirmation. The daemon has no GUI event loop, and winit needs
 //! the main thread, so each active request gets a short-lived window process.
-use super::{
-    BLUE, CARD_BG, CARD_BORDER, OUTER_BORDER, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WIN_BG,
-};
+use super::artwork::{self, FileKind};
 use crate::{daemon::format_bytes, popup_win32::OfferResponder};
 use anyhow::{Context, Result, ensure};
-use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, ViewportCommand};
+use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2, ViewportCommand};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
@@ -21,13 +19,14 @@ const ARM_DELAY: Duration = Duration::from_millis(500);
 const MAX_INPUT: u64 = 4096;
 const ACCEPT: &[u8] = b"accept\n";
 const TITLE: &str = "接收文件 · 小米互联轻量版";
-const SIZE: Vec2 = Vec2::new(416.0, 228.0);
+const SIZE: Vec2 = Vec2::new(328.0, 127.0);
 
 #[derive(Serialize, Deserialize)]
 struct Offer {
     peer: String,
     first_file: String,
     count: usize,
+    kind: FileKind,
     bytes: u64,
     remaining_ms: u64,
 }
@@ -98,6 +97,7 @@ pub(crate) fn prompt(
     peer: String,
     file: String,
     count: usize,
+    kind: FileKind,
     bytes: u64,
     deadline: Instant,
     reply: &OfferResponder,
@@ -111,6 +111,7 @@ pub(crate) fn prompt(
         peer: display_text(&peer),
         first_file: display_text(&file),
         count,
+        kind,
         bytes,
         remaining_ms: remaining.as_millis() as u64,
     };
@@ -144,6 +145,7 @@ pub(crate) fn run_dialog() -> Result<()> {
             .with_title(TITLE)
             .with_app_id("mi-hyperconnect-receive")
             .with_inner_size(SIZE)
+            .with_transparent(true)
             .with_decorations(false)
             .with_resizable(false)
             .with_always_on_top()
@@ -186,7 +188,7 @@ struct Dialog {
 fn fit_name(ui: &egui::Ui, text: &str, width: f32, size: f32) -> String {
     let fits = |s: &str| {
         ui.painter()
-            .layout_no_wrap(s.to_owned(), FontId::proportional(size), TEXT_PRIMARY)
+            .layout_no_wrap(s.to_owned(), FontId::proportional(size), Color32::BLACK)
             .size()
             .x
             <= width
@@ -211,7 +213,55 @@ fn fit_name(ui: &egui::Ui, text: &str, width: f32, size: f32) -> String {
     "…".to_owned()
 }
 
+fn receive_title(kind: FileKind, count: usize) -> String {
+    let unit = match kind {
+        FileKind::Picture => "张照片",
+        FileKind::Video => "个视频",
+        _ => "个文件",
+    };
+    format!("接收 {count} {unit}")
+}
+
+fn action(ui: &mut egui::Ui, origin: Pos2, label: &str, primary: bool, enabled: bool) -> bool {
+    let rect = Rect::from_min_size(origin, Vec2::new(28.0, 22.0));
+    let response = ui.interact(
+        rect,
+        ui.id().with(label),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let hovered = enabled && (response.hovered() || response.has_focus());
+    let color = match (primary, hovered) {
+        (true, true) => Color32::from_rgb(31, 111, 229),
+        (true, false) => Color32::from_rgb(52, 130, 255),
+        (false, true) => Color32::from_gray(89),
+        (false, false) => Color32::from_gray(153),
+    };
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(14.0),
+        if enabled {
+            color
+        } else {
+            Color32::from_rgb(151, 192, 255)
+        },
+    );
+    enabled && response.clicked()
+}
+
 impl eframe::App for Dialog {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let now = Instant::now();
         if now >= self.deadline
@@ -220,124 +270,123 @@ impl eframe::App for Dialog {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
-        let armed = now >= *self.armed_at.get_or_insert(now + ARM_DELAY);
-        let seconds = self.deadline.duration_since(now).as_millis().div_ceil(1000);
-        ctx.request_repaint_after(Duration::from_millis(if armed { 250 } else { 80 }));
-        let frame = egui::Frame::new()
-            .fill(WIN_BG)
-            .stroke(Stroke::new(1.0_f32, OUTER_BORDER))
-            .inner_margin(19);
-        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-            let area = ui.max_rect();
-            let width = area.width();
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let (top, _) = ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::hover());
-            let icon = Rect::from_min_size(top.left_top(), Vec2::splat(42.0));
-            ui.painter()
-                .rect_filled(icon, 12.0, Color32::from_rgb(230, 241, 255));
-            super::draw_device_glyph(ui, icon.center(), 1, BLUE, 1.0);
-            let text_left = top.left() + 54.0;
-            ui.painter().text(
-                Pos2::new(text_left, top.top()),
-                Align2::LEFT_TOP,
-                "接收文件",
-                FontId::proportional(18.0),
-                TEXT_PRIMARY,
-            );
-            let sender = fit_name(ui, &self.offer.peer, width - 118.0, 13.0);
-            ui.painter().text(
-                Pos2::new(text_left, top.bottom() - 1.0),
-                Align2::LEFT_BOTTOM,
-                format!("来自 {sender}"),
-                FontId::proportional(13.0),
-                TEXT_SECONDARY,
-            );
-            let close =
-                Rect::from_min_size(top.right_top() - Vec2::new(28.0, 0.0), Vec2::splat(28.0));
-            let drag = Rect::from_min_max(top.min, Pos2::new(close.left(), top.bottom()));
-            if ui
-                .interact(drag, ui.id().with("drag"), Sense::drag())
-                .drag_started()
-            {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
-            let x = ui
-                .interact(close, ui.id().with("close"), Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if x.hovered() {
-                ui.painter().rect_filled(close, 7.0, super::BTN_SOFT_BG);
-            }
-            for d in [Vec2::new(5.0, 5.0), Vec2::new(5.0, -5.0)] {
-                ui.painter().line_segment(
-                    [close.center() - d, close.center() + d],
-                    Stroke::new(1.6_f32, TEXT_MUTED),
-                );
-            }
-            if x.clicked() {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-                return;
-            }
-            ui.add_space(14.0);
-            let (card, hover) = ui.allocate_exact_size(Vec2::new(width, 74.0), Sense::hover());
-            ui.painter().rect_filled(card, 12.0, CARD_BG);
-            ui.painter().rect_stroke(
-                card,
-                12.0,
-                Stroke::new(1.0_f32, CARD_BORDER),
-                StrokeKind::Inside,
-            );
-            let file = &self.offer.first_file;
-            let label = fit_name(ui, file, width - 28.0, 15.0);
-            if &label != file {
-                hover.on_hover_text(file);
-            }
-            ui.painter().text(
-                card.left_top() + Vec2::new(14.0, 13.0),
-                Align2::LEFT_TOP,
-                label,
-                FontId::proportional(15.0),
-                TEXT_PRIMARY,
-            );
-            ui.painter().text(
-                card.left_bottom() + Vec2::new(14.0, -13.0),
-                Align2::LEFT_BOTTOM,
-                format!(
-                    "共 {} 个文件  ·  {}",
-                    self.offer.count,
-                    format_bytes(self.offer.bytes)
-                ),
-                FontId::proportional(13.0),
-                TEXT_MUTED,
-            );
-            ui.add_space(16.0);
-            ui.horizontal(|ui| {
-                let btn_width = ((width - 142.0) / 2.0).clamp(64.0, 104.0);
-                let gap = ui.spacing().item_spacing.x;
-                let (timer, _) = ui.allocate_exact_size(
-                    Vec2::new((width - 2.0 * (btn_width + gap)).max(0.0), 40.0),
-                    Sense::hover(),
-                );
-                ui.painter().text(
-                    timer.left_center(),
-                    Align2::LEFT_CENTER,
-                    format!("{seconds} 秒后自动拒绝"),
-                    FontId::proportional(12.0),
-                    TEXT_MUTED,
-                );
-                if super::soft_button(ui, "拒绝", Vec2::new(btn_width, 40.0)).clicked() {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+        let armed_at = *self.armed_at.get_or_insert(now + ARM_DELAY);
+        let armed = now >= armed_at;
+        ctx.request_repaint_after(if armed {
+            self.deadline.duration_since(now)
+        } else {
+            armed_at.duration_since(now)
+        });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let area = ui.max_rect();
+                let p = area.min;
+                let pos = |x, y| p + Vec2::new(x, y);
+                ui.painter().rect_filled(area, 16.0, Color32::WHITE);
+                let icon = Rect::from_min_size(pos(16.0, 16.0), Vec2::splat(48.0));
+                self.offer.kind.paint(ui, icon);
+                let badge = Rect::from_min_size(pos(52.0, 52.0), Vec2::splat(16.0));
+                if !artwork::paint(ui, "badge", badge) {
+                    ui.painter()
+                        .rect_filled(badge, 4.0, Color32::from_rgb(52, 130, 255));
+                    ui.painter().text(
+                        badge.center(),
+                        Align2::CENTER_CENTER,
+                        "↔",
+                        FontId::proportional(12.0),
+                        Color32::WHITE,
+                    );
                 }
-                let yes = ui
-                    .add_enabled_ui(armed, |ui| {
-                        super::primary_button(ui, "接收", btn_width, 40.0)
-                    })
-                    .inner;
-                if armed && yes.clicked() {
+                let title = receive_title(self.offer.kind, self.offer.count);
+                ui.painter().text(
+                    pos(72.0, 27.0),
+                    Align2::LEFT_CENTER,
+                    title,
+                    FontId::proportional(14.0),
+                    Color32::from_gray(51),
+                );
+                let sender = if self.offer.peer.is_empty() {
+                    "来自其他设备".to_owned()
+                } else {
+                    format!("来自 {}", fit_name(ui, &self.offer.peer, 183.0, 12.0))
+                };
+                ui.painter().text(
+                    pos(72.0, 48.0),
+                    Align2::LEFT_CENTER,
+                    sender,
+                    FontId::proportional(12.0),
+                    Color32::from_gray(102),
+                );
+                let info = ui.interact(
+                    Rect::from_min_max(p, pos(288.0, 76.0)),
+                    ui.id().with("details"),
+                    Sense::drag(),
+                );
+                if info.drag_started() {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+                info.on_hover_ui(|ui| {
+                    ui.set_max_width(256.0);
+                    let seconds = self
+                        .deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .div_ceil(1000);
+                    ui.label(&self.offer.peer);
+                    ui.label(&self.offer.first_file);
+                    ui.label(format!(
+                        "共 {} 个文件 · {} · {seconds} 秒后拒绝",
+                        self.offer.count,
+                        format_bytes(self.offer.bytes)
+                    ));
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                });
+                ui.painter().rect_filled(
+                    Rect::from_min_size(pos(0.0, 76.0), Vec2::new(area.width(), 1.0)),
+                    0.0,
+                    Color32::from_gray(235),
+                );
+                let accept = action(ui, pos(80.0, 89.0), "接收", true, armed);
+                let reject = action(ui, pos(120.0, 89.0), "拒绝", false, true);
+                let hovered =
+                    ctx.input(|i| i.pointer.hover_pos().is_some_and(|v| area.contains(v)));
+                let fade = ctx.animate_bool_with_time(ui.id().with("hover"), hovered, 0.15);
+                let center = pos(308.0, SIZE.y * 0.5);
+                let close = ui
+                    .interact(
+                        Rect::from_center_size(center, Vec2::splat(16.0)),
+                        ui.id().with("close"),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if fade > 0.0 || close.has_focus() {
+                    let strip = Rect::from_min_max(pos(288.0, 76.0), pos(328.0, 77.0));
+                    ui.painter()
+                        .rect_filled(strip, 0.0, Color32::WHITE.gamma_multiply(fade));
+                    let fg = if close.is_pointer_button_down_on() {
+                        Color32::from_rgb(255, 51, 65)
+                    } else {
+                        Color32::from_gray(163)
+                    };
+                    for dy in [-4.33, 4.33] {
+                        let d = Vec2::new(4.33, dy);
+                        ui.painter().line_segment(
+                            [center - d, center + d],
+                            Stroke::new(
+                                1.33_f32,
+                                fg.gamma_multiply(if close.has_focus() { 1.0 } else { fade }),
+                            ),
+                        );
+                    }
+                }
+                if reject || close.clicked() {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                } else if accept && Instant::now() < self.deadline {
                     self.accepted.store(true, Ordering::Release);
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             });
-        });
     }
 }
 
@@ -370,6 +419,32 @@ mod tests {
     }
 
     #[test]
+    fn mixed_offers_never_look_like_a_batch_of_photos() {
+        let mut files = ["a.JPG", "b.heic"].map(|name| mi_core::mishare::FileInfo {
+            name: name.into(),
+            size: 10,
+            id: String::new(),
+            hash: String::new(),
+            mime_type: "image/jpeg".into(),
+        });
+        assert_eq!(
+            receive_title(FileKind::for_offer(&files), 2),
+            "接收 2 张照片"
+        );
+        files[1].name = "b.jpg.exe".into();
+        assert_eq!(FileKind::for_offer(&files), FileKind::Unknown);
+        assert_eq!(
+            receive_title(FileKind::for_offer(&files), 2),
+            "接收 2 个文件"
+        );
+        assert_eq!(
+            receive_title(FileKind::for_name("clip.MP4"), 1),
+            "接收 1 个视频"
+        );
+        assert_eq!(FileKind::for_name("archive.tar.gz"), FileKind::Zip);
+    }
+
+    #[test]
     fn expired_or_abandoned_offers_cannot_open_or_accept_a_dialog() {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let reply = OfferResponder::new(tx);
@@ -377,6 +452,7 @@ mod tests {
             "Phone".into(),
             "photo.jpg".into(),
             1,
+            FileKind::Picture,
             1024,
             Instant::now(),
             &reply,
@@ -391,6 +467,7 @@ mod tests {
             "Phone".into(),
             "photo.jpg".into(),
             1,
+            FileKind::Picture,
             1024,
             Instant::now() + Duration::from_secs(60),
             &reply,

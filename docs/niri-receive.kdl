@@ -1,0 +1,19 @@
+window-rule {
+    match app-id="^mi-hyperconnect-receive$"
+    open-floating true
+    open-focused false
+    default-floating-position x=20 y=20 relative-to="bottom-right"
+    default-column-width { fixed 328; }
+    default-window-height { fixed 127; }
+    geometry-corner-radius 16
+    clip-to-geometry true
+    border { off; }
+    focus-ring { off; }
+    shadow {
+        on
+        offset x=0 y=4
+        softness 40
+        spread 0
+        color "#0000001a"
+    }
+}

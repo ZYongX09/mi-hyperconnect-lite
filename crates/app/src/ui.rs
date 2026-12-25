@@ -25,6 +25,8 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
+pub(crate) mod artwork;
+#[cfg(target_os = "linux")]
 pub(crate) mod receive_confirm;
 
 // Exact v1.4.2 Light-Mode palette

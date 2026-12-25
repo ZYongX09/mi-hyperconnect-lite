@@ -64,6 +64,8 @@ pub enum PopupUpdate {
         files_summary: String,
         #[cfg(target_os = "linux")]
         file_count: usize,
+        #[cfg(target_os = "linux")]
+        kind: crate::ui::artwork::FileKind,
         total_bytes: u64,
         reply: OfferResponder,
     },
@@ -2527,6 +2529,7 @@ pub fn spawn_popup_thread() -> PopupSender {
                         peer_label,
                         files_summary,
                         file_count,
+                        kind,
                         total_bytes,
                         reply,
                     } => {
@@ -2534,6 +2537,7 @@ pub fn spawn_popup_thread() -> PopupSender {
                             peer_label,
                             files_summary,
                             file_count,
+                            kind,
                             total_bytes,
                             reply.deadline,
                             &reply,
@@ -2599,6 +2603,8 @@ pub fn make_confirm_offer_fn(popup: PopupSender) -> crate::daemon::PeerConfirmOf
                 files_summary,
                 #[cfg(target_os = "linux")]
                 file_count: files.len(),
+                #[cfg(target_os = "linux")]
+                kind: crate::ui::artwork::FileKind::for_offer(files),
                 total_bytes,
                 reply: responder.clone(),
             })
