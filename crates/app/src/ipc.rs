@@ -203,6 +203,7 @@ pub struct DaemonSnapshot {
     pub account: Option<mi_core::AccountRecord>,
     pub devices: Vec<mi_core::discovery::DeviceEndpoint>,
     pub refreshing: bool,
+    pub appearance: mi_core::config::Appearance,
     pub connected_peers: Vec<(Ipv4Addr, u16)>,
     pub pending_send_files: Vec<PathBuf>,
     pub session_state: String,
@@ -217,6 +218,7 @@ impl DaemonSnapshot {
             DaemonEvent::AccountUpdated(a) => self.account = a.clone(),
             DaemonEvent::DevicesUpdated(d) => self.devices = d.clone(),
             DaemonEvent::DiscoveryRefreshing(active) => self.refreshing = *active,
+            DaemonEvent::AppearanceChanged(appearance) => self.appearance = *appearance,
             DaemonEvent::ConnectedPeersUpdated(c) => self.connected_peers = c.clone(),
             DaemonEvent::SessionState(s) => self.session_state = s.clone(),
             DaemonEvent::LanPcStatus {
@@ -242,6 +244,7 @@ impl DaemonSnapshot {
             DaemonEvent::DevicesUpdated(self.devices.clone()),
             DaemonEvent::ConnectedPeersUpdated(self.connected_peers.clone()),
             DaemonEvent::DiscoveryRefreshing(self.refreshing),
+            DaemonEvent::AppearanceChanged(self.appearance),
             DaemonEvent::LanPcStatus {
                 listening_port: self.lan_pc_listening_port,
                 advertising: self.lan_pc_advertising,
@@ -1338,6 +1341,24 @@ mod tests {
                 |ev| matches!(ev, DaemonEvent::DiscoveryRefreshing(value) if *value == active)
             ));
             assert!(events.iter().any(|ev| matches!(ev, DaemonEvent::ConnectedPeersUpdated(peers) if peers.as_slice() == [key])));
+        }
+    }
+
+    #[test]
+    fn snapshot_replays_only_the_current_appearance() {
+        use mi_core::config::Appearance;
+        let mut snapshot = DaemonSnapshot::default();
+        for mode in [Appearance::Dark, Appearance::Light, Appearance::System] {
+            snapshot.apply(&DaemonEvent::AppearanceChanged(mode));
+            let modes: Vec<_> = snapshot
+                .events()
+                .into_iter()
+                .filter_map(|event| match event {
+                    DaemonEvent::AppearanceChanged(mode) => Some(mode),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(modes, [mode]);
         }
     }
 

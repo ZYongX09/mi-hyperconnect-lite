@@ -49,7 +49,7 @@
 
 ## 界面预览
 
-当前分支使用原生 egui 重绘桌面界面：分栏设置、扫码登录、独立发送选择器和 Linux 手动收件卡片。无需运行 Windows 程序。**[界面、可选图片与 Niri 定位](docs/desktop-ui.md)** · **[Linux 同方案移植评估与静态依据](docs/hyperconnect-linux.md)**
+当前分支使用原生 egui 重绘桌面界面：分栏设置、扫码登录、独立发送选择器和 Linux 手动收件卡片。默认跟随系统主题，可在 [通用 → 外观](docs/desktop-ui.md#外观) 固定为浅色或深色。无需运行 Windows 程序。**[界面、可选图片与 Niri 定位](docs/desktop-ui.md)** · **[Linux 同方案移植评估与静态依据](docs/hyperconnect-linux.md)**
 
 ```sh
 mi-hyperconnect --preview-step 10  # 互联设置
@@ -96,7 +96,7 @@ mi-hyperconnect --preview-step 8   # Linux 手动收件（模拟请求）
 
 - **多设备同时在线 & 彻底脱离原版（v2.2.2 实测 ~22.2 MB 内存 / 专用 ~3.8 MB）**：后台采用多设备并行会话池，手机、平板等多台小米设备可同时建立 Lyra 会话并同时看到电脑；关闭设置/发送窗口后 GPU 与字体内存立即归零，空载平均 CPU 低至 **0.00%–0.31%**。
 - **开代理 / TUN 也能走物理网卡直连**：通过 Windows `GetIpAddrTable` / `GetIfEntry` 过滤 TUN/PPP/虚拟网卡（即使被重命名），并在全部 LAN UDP/KCP 与 MiExpress TCP 出站套接字上设置 `IP_UNICAST_IF`，让局域网互传流量绕过 Clash / Mihomo / sing-box 等代理或 TUN 路由直连物理网卡，无需关闭系统代理。
-- **双模式浅色「发送文件」窗口 + 球状设备排列 + 资源管理器全套入口**：支持第一层「发送到 → 小米互联发送」、第二层经典菜单「显示更多选项 → 用小米互联发送」（紧凑模式仅显示文件名与设备球，点击即发并在完成时展示 2 秒蓝勾/红叉覆盖层后自动切回可添加文件模式）、系统托盘首项「发送文件...」及设置页顶部快捷按钮。
+- **双模式「发送文件」窗口 + 球状设备排列 + 资源管理器全套入口**：支持第一层「发送到 → 小米互联发送」、第二层经典菜单「显示更多选项 → 用小米互联发送」（紧凑模式仅显示文件名与设备球，点击即发并在完成时展示 2 秒蓝勾/红叉覆盖层后自动切回可添加文件模式）、系统托盘首项「发送文件...」及设置页顶部快捷按钮。
 - **窗口位置记忆 & 托盘「双击 / 右键」滑块**：分别记忆设置窗口与发送窗口位置（多屏边界自动钳制且多进程互不覆盖）；设置页支持切换托盘「左键双击打开设置（带右键菜单：打开 / 发送 / 退出）」或「右键单击直达设置（不弹右键菜单）」。
 - **彻底打通真双向互传（实测最快 `50–60 MB/s` · 原生 Windows `wlanapi.dll`）**：自动声明 `WifiCapabilities (0x00601840)` 并通过原生 `wlanapi.dll`（主路径经 `WlanSetProfile` 无子进程拉起，WPA2 口令仅驻留内存不落盘；仅当 `wlanapi.dll` 打开或设置失败回退隐藏 `netsh wlan` 时，才会用受当前用户 + SYSTEM 保护 DACL 写入 `%TEMP%\mi-p2p-<uuid>.xml` 并在命令返回后立即删除，主守护进程启动时会清理超过 5 分钟的残留 `mi-p2p-*.xml` 与孤立 `MiHC-P2P-*` 配置）临时接入手机 5 GHz SoftAP（`DIRECT-...`），搭配 `AES-128-GCM` `opt-level=3`、原地加解密、4 MB TCP 缓冲与 8 通道异步写入管线，实测传输峰值速度可达 **`50–60 MB/s`**，传完自动恢复原 Wi-Fi，**全程不断有线网**；无无线网卡的台式机保持纯 LAN 模式。
 - **统一 `MiSans` 字体 + `ab_glyph` 自适应超清悬浮窗**：主界面与悬浮窗优先加载系统 `MiSans`，悬浮窗采用纯 Rust `ab_glyph` 光栅化（`12 px` 利落圆角、笔画均匀无模糊），依据设备名长度动态加宽卡片避免机型截断，并支持多行文本预览、`58×58` 圆角图片缩略图与多端剪贴板无回声中继。
@@ -149,7 +149,7 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 | :--- | :--- | :--- |
 | **线协议层** | `crates/proto` (`mi-proto`) | `prost` 0.14 编译的 Lyra / Auth / Mirror / MiExpress TLV 与 RustCrypto `AES-256-GCM` 帧加密 |
 | **独立协议核** | `crates/core` (`mi-core`) | 常驻 `MdnsWatcher`、无锁提示 KCP/LAN 传输（内置 `skywind3000/kcp` 单文件 `ikcp.c`）、P-256 ECDH/ECDSA 双向认证、`AES-128-GCM`（MiExpress）/ `AES-256-GCM`（通用）、扫码登录、MiShare 双向传输、Universal Clipboard、5 MB 自动轮转日志 |
-| **桌面端与守护进程** | `crates/app` (`mi-hyperconnect`) | `--daemon` 守护 + 认证 loopback IPC + Win32 托盘双击唤起 + 原生 DPI 抗锯齿悬浮窗 + 浅色 `egui` 设置中心 + 日志诊断器 |
+| **桌面端与守护进程** | `crates/app` (`mi-hyperconnect`) | `--daemon` 守护 + 认证 loopback IPC + Win32 托盘双击唤起 + 原生 DPI 抗锯齿悬浮窗 + 支持深浅色的 `egui` 设置中心 + 日志诊断器 |
 
 ---
 
@@ -184,10 +184,10 @@ Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-rende
 
 ## 常用启动参数
 
-- `mi-hyperconnect`：启动/连接后台服务并打开浅色向导与功能设置窗口
+- `mi-hyperconnect`：启动/连接后台服务并打开向导与功能设置窗口
 - `mi-hyperconnect --daemon`：纯后台单实例守护模式（含托盘、双击唤起、高 DPI 圆角悬浮窗）
 - `mi-hyperconnect --settings`：直接唤起设置中心（关闭即释放全部 GUI 内存）
-- `mi-hyperconnect --send-ui [文件或文件夹...]`：打开浅色「发送文件」窗口（支持拖拽、多选合并与多设备选择）
+- `mi-hyperconnect --send-ui [文件或文件夹...]`：打开「发送文件」窗口（支持拖拽、多选合并与多设备选择）
 - `mi-hyperconnect --status`：打印配置、账号和本次 3 秒 mDNS 查询发现的设备，不代表后台已连接的设备数。发送窗口会合并仍在线的已认证会话与附近设备；打开窗口自动刷新，连续点击合并为一次查询，不阻塞收件或退出。
 - `mi-hyperconnect --send <文件...>`：直发文件到局域网首个小米设备（无界面 CLI）
 - `mi-hyperconnect --preview-step 1|2|3|4|5|6|7`：用示例数据预览登录、设置、启动、诊断、发送队列、独立发送或更新窗口。`9` 预览 Star 提示（Windows 也可用 `8`）；`10`、`11`、`12`、`13` 分别预览设置主页、扫码、通用、关于与帮助。`14` 和 `15` 预览[剪贴板同步范围与电脑互传](docs/desktop-ui.md)。

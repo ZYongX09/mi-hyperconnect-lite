@@ -134,6 +134,7 @@ pub enum DaemonEvent {
     QrStatus(String),
     DevicesUpdated(Vec<DeviceEndpoint>),
     DiscoveryRefreshing(bool),
+    AppearanceChanged(mi_core::config::Appearance),
     ConnectedPeersUpdated(Vec<PeerKey>),
     AppendSendFiles(Vec<PathBuf>),
     SessionState(String),
@@ -3218,6 +3219,7 @@ where
                                         clip_policy_change,
                                         lan_pc_now,
                                         device_name_change,
+                                        appearance_change,
                                     ) = {
                                         let disk = read_disk_config();
                                         let mut g = lock_unpoisoned(&cfg);
@@ -3234,6 +3236,8 @@ where
                                             clean.send_success_count.max(g.send_success_count);
                                         clean.star_prompt_dismissed =
                                             clean.star_prompt_dismissed || g.star_prompt_dismissed;
+                                        let appearance_change = (g.appearance != clean.appearance)
+                                            .then_some(clean.appearance);
                                         let a = g.auto_start != clean.auto_start;
                                         let s = g.show_shell_menu != clean.show_shell_menu;
                                         let re_sync = should_baseline_on_sync_enable(
@@ -3263,8 +3267,12 @@ where
                                             policy_change,
                                             lan_pc,
                                             device_name_change,
+                                            appearance_change,
                                         )
                                     };
+                                    if let Some(mode) = appearance_change {
+                                        emit(DaemonEvent::AppearanceChanged(mode));
+                                    }
                                     for peer in sessions.values() {
                                         if !mi_core::config::is_pc_device_type(peer.endpoint.device_type) {
                                             peer.session.set_prefer_p2p_upgrade(high_speed_now);

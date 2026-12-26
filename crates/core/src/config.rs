@@ -1,7 +1,17 @@
-//! Persisted Light-Mode application preferences shared across Windows and Linux.
+//! Persisted application preferences shared across Windows and Linux.
 use crate::{Result, common::write_private_file_sync, paths};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Appearance {
+    Light,
+    Dark,
+    #[default]
+    #[serde(other)]
+    System,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -58,6 +68,7 @@ pub struct AppConfig {
     pub auto_start: bool,
     pub show_tray_icon: bool,
     pub tray_open_mode: TrayOpenMode,
+    pub appearance: Appearance,
     pub update_source: UpdateSource,
     pub high_speed_transfer: bool,
     pub send_success_count: u32,
@@ -142,6 +153,7 @@ impl Default for AppConfig {
             auto_start: true,
             show_tray_icon: true,
             tray_open_mode: TrayOpenMode::DoubleClick,
+            appearance: Appearance::System,
             update_source: UpdateSource::GitHub,
             high_speed_transfer: false,
             send_success_count: 0,
@@ -593,6 +605,24 @@ mod tests {
         assert_eq!(cfg.send_window_pos, None);
         assert_eq!(cfg.device_name, "TestPC");
         assert_eq!(cfg.native_titlebar, default_native_titlebar());
+        assert_eq!(cfg.appearance, Appearance::System);
+    }
+
+    #[test]
+    fn appearance_roundtrips_and_unknown_names_keep_other_settings() {
+        for mode in [Appearance::System, Appearance::Light, Appearance::Dark] {
+            let cfg = AppConfig {
+                appearance: mode,
+                ..Default::default()
+            };
+            let decoded: AppConfig =
+                serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+            assert_eq!(decoded.appearance, mode);
+        }
+        let cfg: AppConfig =
+            serde_json::from_str(r#"{"appearance":"future","high_speed_transfer":true}"#).unwrap();
+        assert_eq!(cfg.appearance, Appearance::System);
+        assert!(cfg.high_speed_transfer);
     }
 
     #[test]

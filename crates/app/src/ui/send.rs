@@ -1,8 +1,7 @@
 use super::{
-    BLUE, BLUE_HOVER, DaemonCommand, DeviceEndpoint, MiApp, RED, Screen, SendUiMode, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    DaemonCommand, DeviceEndpoint, MiApp, Screen, SendUiMode,
     artwork::{self, FileKind},
-    draw_device_glyph, handle_send_dispatch_result, remove_sent_files,
+    draw_device_glyph, handle_send_dispatch_result, palette, remove_sent_files,
 };
 use egui::{
     Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder,
@@ -13,8 +12,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SIDE: Color32 = Color32::from_gray(247);
-const RULE: Color32 = Color32::from_gray(235);
 const CELL_WIDTH: f32 = 112.0;
 const CELL_HEIGHT: f32 = 138.0;
 const GAP: f32 = 32.0;
@@ -45,18 +42,22 @@ fn label(ui: &Ui, point: Pos2, align: Align2, text: &str, size: f32, color: Colo
 }
 
 fn text_button(ui: &Ui, rect: Rect, title: &str, pill: bool) -> bool {
+    let colors = palette(ui);
     let resp = ui
         .interact(rect, ui.id().with(title), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let hot = resp.hovered() || resp.has_focus();
     let color = if pill {
-        ui.painter()
-            .rect_filled(rect, 16.0, if hot { RULE } else { Color32::from_gray(242) });
-        Color32::from_gray(76)
+        ui.painter().rect_filled(
+            rect,
+            16.0,
+            if hot { colors.soft_hover } else { colors.soft },
+        );
+        colors.primary
     } else if hot {
-        BLUE_HOVER
+        colors.link_hover
     } else {
-        BLUE
+        colors.link
     };
     label(
         ui,
@@ -70,6 +71,7 @@ fn text_button(ui: &Ui, rect: Rect, title: &str, pill: bool) -> bool {
 }
 
 fn summary(ui: &Ui, side: Rect, files: &[PathBuf], preview: bool) {
+    let colors = palette(ui);
     let Some(path) = files.first() else { return };
     let file = name(path);
     let meta = if preview { None } else { path.metadata().ok() };
@@ -89,7 +91,7 @@ fn summary(ui: &Ui, side: Rect, files: &[PathBuf], preview: bool) {
     let mut job = egui::text::LayoutJob::simple(
         file.clone(),
         FontId::proportional(15.0),
-        TEXT_PRIMARY,
+        colors.primary,
         width,
     );
     job.halign = egui::Align::Center;
@@ -130,14 +132,14 @@ fn summary(ui: &Ui, side: Rect, files: &[PathBuf], preview: bool) {
     kind.paint(ui, rect);
     let line_bottom = top + 128.0 + galley.size().y;
     ui.painter()
-        .galley(pos2(center.x, top + 128.0), galley, TEXT_PRIMARY);
+        .galley(pos2(center.x, top + 128.0), galley, colors.primary);
     label(
         ui,
         pos2(center.x, line_bottom + 12.0),
         Align2::CENTER_CENTER,
         &detail,
         13.0,
-        TEXT_SECONDARY,
+        colors.secondary,
     );
     ui.interact(side, ui.id().with("send_overview"), Sense::hover())
         .on_hover_ui(|ui| {
@@ -158,6 +160,7 @@ fn device_grid(
     connected: &[(std::net::Ipv4Addr, u16)],
     busy: bool,
 ) -> Option<DeviceEndpoint> {
+    let colors = palette(ui);
     let mut child = ui.new_child(UiBuilder::new().max_rect(area));
     child.set_clip_rect(ui.clip_rect().intersect(area));
     let cols = (((area.width() + GAP) / (CELL_WIDTH + GAP)) as usize).clamp(1, 4);
@@ -195,8 +198,7 @@ fn device_grid(
                         })
                         .on_hover_text(format!("{} ({})", ep.name, ep.ip));
                     if (resp.hovered() || resp.has_focus()) && !busy {
-                        ui.painter()
-                            .rect_filled(cell, 18.0, Color32::from_black_alpha(8));
+                        ui.painter().rect_filled(cell, 18.0, colors.hover);
                     }
                     let ctr = cell.center_top() + vec2(0.0, 45.0);
                     let kind = match ep.device_type {
@@ -219,7 +221,7 @@ fn device_grid(
                                 Align2::CENTER_CENTER,
                                 &super::fit_line(ui, &line, 106.0, 12.5),
                                 12.5,
-                                TEXT_PRIMARY,
+                                colors.primary,
                             );
                         }
                     } else {
@@ -229,7 +231,7 @@ fn device_grid(
                             Align2::CENTER_CENTER,
                             &super::fit_line(ui, &first, 104.0, 15.0),
                             15.0,
-                            TEXT_PRIMARY,
+                            colors.primary,
                         );
                     }
                     label(
@@ -238,7 +240,7 @@ fn device_grid(
                         Align2::CENTER_CENTER,
                         if online { "已连接" } else { "已发现" },
                         13.0,
-                        TEXT_SECONDARY,
+                        colors.secondary,
                     );
                     if !busy && resp.clicked() {
                         selected = Some(ep.clone());
@@ -250,14 +252,11 @@ fn device_grid(
 }
 
 fn searching(ui: &Ui, area: Rect, refreshing: bool) {
+    let colors = palette(ui);
     let center = area.center();
     let painter = ui.painter_at(area);
     for radius in [60.0, 100.0, 146.0, 198.0] {
-        painter.circle_stroke(
-            center,
-            radius,
-            Stroke::new(1.0_f32, Color32::from_black_alpha(10)),
-        );
+        painter.circle_stroke(center, radius, Stroke::new(1.0_f32, colors.divider));
     }
     label(
         ui,
@@ -269,7 +268,7 @@ fn searching(ui: &Ui, area: Rect, refreshing: bool) {
             "暂未发现设备"
         },
         14.0,
-        TEXT_SECONDARY,
+        colors.secondary,
     );
     let tip = if area.width() < 250.0 {
         "请打开互传并连接相同网络"
@@ -282,7 +281,7 @@ fn searching(ui: &Ui, area: Rect, refreshing: bool) {
         Align2::CENTER_CENTER,
         tip,
         13.0,
-        Color32::from_gray(139),
+        colors.muted,
     );
 }
 
@@ -346,13 +345,14 @@ impl MiApp {
     }
 
     fn file_sidebar(&mut self, ui: &mut Ui, side: Rect) {
+        let colors = palette(ui);
         let ctx = ui.ctx().clone();
         let inner = side.shrink2(vec2(16.0, 0.0));
         let width = inner.width();
         if width >= 170.0 {
             let icon = Rect::from_min_size(inner.left_top() + vec2(0.0, 16.0), Vec2::splat(32.0));
             if !artwork::paint(ui, "app", icon) {
-                draw_device_glyph(ui, icon.center(), 4, BLUE, 1.15);
+                draw_device_glyph(ui, icon.center(), 4, colors.link, 1.15);
             }
             label(
                 ui,
@@ -360,7 +360,7 @@ impl MiApp {
                 Align2::LEFT_CENTER,
                 "小米互联轻量版",
                 15.0,
-                TEXT_PRIMARY,
+                colors.primary,
             );
         } else {
             label(
@@ -369,7 +369,7 @@ impl MiApp {
                 Align2::LEFT_CENTER,
                 "轻量版",
                 15.0,
-                TEXT_PRIMARY,
+                colors.primary,
             );
         }
         let n = self.send_queue.len();
@@ -384,7 +384,7 @@ impl MiApp {
             Align2::LEFT_CENTER,
             &title,
             13.0,
-            TEXT_SECONDARY,
+            colors.secondary,
         );
         let busy = self.send_awaiting_result;
         if n > 0
@@ -423,7 +423,7 @@ impl MiApp {
                 Align2::CENTER_CENTER,
                 "拖拽文件到这里",
                 12.0,
-                TEXT_SECONDARY,
+                colors.secondary,
             );
         } else {
             let mut child = ui.new_child(UiBuilder::new().max_rect(list));
@@ -469,7 +469,7 @@ impl MiApp {
                             Align2::LEFT_CENTER,
                             &text,
                             13.0,
-                            TEXT_PRIMARY,
+                            colors.primary,
                         );
                         label(
                             ui,
@@ -477,7 +477,7 @@ impl MiApp {
                             Align2::LEFT_CENTER,
                             &meta,
                             11.0,
-                            TEXT_SECONDARY,
+                            colors.secondary,
                         );
                         if !busy {
                             let rect = Rect::from_center_size(
@@ -492,7 +492,11 @@ impl MiApp {
                                 "x",
                                 rect.center(),
                                 16.0,
-                                if x.hovered() { RED } else { TEXT_SECONDARY },
+                                if x.hovered() {
+                                    colors.error
+                                } else {
+                                    colors.secondary
+                                },
                                 "×",
                             );
                             if x.clicked() {
@@ -512,7 +516,7 @@ impl MiApp {
                 Align2::CENTER_CENTER,
                 "正在发送…",
                 13.0,
-                TEXT_SECONDARY,
+                colors.secondary,
             );
         } else {
             for (i, title) in ["添加文件", "添加文件夹"].iter().enumerate() {
@@ -550,14 +554,22 @@ impl MiApp {
     }
 
     fn send_content(&mut self, ui: &mut Ui, area: Rect) {
+        let colors = palette(ui);
         let ctx = ui.ctx().clone();
         if let Some((success, detail, until)) = &self.send_result_overlay {
             let now = Instant::now();
             if now < *until {
                 ctx.request_repaint_after(until.duration_since(now));
                 let center = area.center() - vec2(0.0, 24.0);
-                ui.painter()
-                    .circle_filled(center, 32.0, if *success { BLUE } else { RED });
+                ui.painter().circle_filled(
+                    center,
+                    32.0,
+                    if *success {
+                        colors.accent
+                    } else {
+                        Color32::from_rgb(221, 55, 61)
+                    },
+                );
                 artwork::glyph(
                     ui,
                     if *success { "check" } else { "x" },
@@ -576,7 +588,7 @@ impl MiApp {
                         "发送失败"
                     },
                     15.0,
-                    TEXT_PRIMARY,
+                    colors.primary,
                 );
                 let detail = super::fit_line(ui, detail, area.width() - 18.0, 13.0);
                 label(
@@ -585,7 +597,7 @@ impl MiApp {
                     Align2::CENTER_CENTER,
                     &detail,
                     13.0,
-                    TEXT_SECONDARY,
+                    colors.secondary,
                 );
                 return;
             }
@@ -605,10 +617,13 @@ impl MiApp {
                 area.left_bottom() + vec2(20.0, -12.0),
                 vec2(area.width() - 40.0, 4.0),
             );
-            ui.painter().rect_filled(bar, 2.0, RULE);
+            ui.painter().rect_filled(bar, 2.0, colors.track);
             if ratio > 0.0 {
-                ui.painter()
-                    .rect_filled(bar.split_left_right_at_fraction(ratio).0, 2.0, BLUE);
+                ui.painter().rect_filled(
+                    bar.split_left_right_at_fraction(ratio).0,
+                    2.0,
+                    colors.link,
+                );
             }
             let progress = format!("{} · {:.0}%", tr.status, ratio * 100.0);
             label(
@@ -617,7 +632,7 @@ impl MiApp {
                 Align2::CENTER_CENTER,
                 &super::fit_line(ui, &progress, bar.width(), 12.0),
                 12.0,
-                TEXT_SECONDARY,
+                colors.secondary,
             );
             grid.max.y -= 48.0;
         } else if self.send_awaiting_result {
@@ -627,7 +642,7 @@ impl MiApp {
                 Align2::CENTER_CENTER,
                 "等待对方接收",
                 13.0,
-                TEXT_SECONDARY,
+                colors.secondary,
             );
             grid.max.y -= 30.0;
         }
@@ -665,9 +680,10 @@ impl MiApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
+                let colors = palette(ui);
                 let rect = ui.max_rect();
                 let radius = if self.native_titlebar { 0 } else { 26 };
-                ui.painter().rect_filled(rect, radius, Color32::WHITE);
+                ui.painter().rect_filled(rect, radius, colors.window);
                 let side_width = (rect.width() - 212.0).clamp(126.0, 240.0);
                 let (side, right) = rect.split_left_right_at_x(rect.left() + side_width);
                 ui.painter().rect_filled(
@@ -678,9 +694,9 @@ impl MiApp {
                         ..Default::default()
                     },
                     if hovering {
-                        Color32::from_rgb(232, 242, 255)
+                        colors.drop_target
                     } else {
-                        SIDE
+                        colors.sidebar
                     },
                 );
                 let (mut area, footer) = right.split_top_bottom_at_y(right.bottom() - 58.0);
@@ -715,7 +731,7 @@ impl MiApp {
                         Align2::LEFT_CENTER,
                         "小米互传",
                         28.0,
-                        TEXT_PRIMARY,
+                        colors.primary,
                     );
                     let tip = if hovering {
                         "松开以添加文件"
@@ -730,7 +746,7 @@ impl MiApp {
                         Align2::LEFT_CENTER,
                         &super::fit_line(ui, tip, right.width() - 40.0, 14.0),
                         14.0,
-                        TEXT_SECONDARY,
+                        colors.secondary,
                     );
                     area.min.y += 120.0;
                     area = area.shrink2(vec2(12.0, 0.0));
@@ -739,9 +755,10 @@ impl MiApp {
                             .interact(close, ui.id().with("send_close"), Sense::click())
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
                         if resp.hovered() {
-                            ui.painter().circle_filled(close.center(), 14.0, RULE);
+                            ui.painter()
+                                .circle_filled(close.center(), 14.0, colors.track);
                         }
-                        artwork::glyph(ui, "x", close.center(), 18.0, TEXT_SECONDARY, "×");
+                        artwork::glyph(ui, "x", close.center(), 18.0, colors.secondary, "×");
                         if resp.clicked() {
                             self.close_or_hide(ctx);
                         }
@@ -751,7 +768,7 @@ impl MiApp {
                 if compact {
                     ui.painter().line_segment(
                         [footer.left_top(), footer.right_top()],
-                        Stroke::new(1.0_f32, RULE),
+                        Stroke::new(1.0_f32, colors.track),
                     );
                 }
                 let button = Rect::from_center_size(
@@ -766,20 +783,13 @@ impl MiApp {
                         ui,
                         "monitor",
                         Rect::from_center_size(left + vec2(8.0, 0.0), Vec2::splat(16.0)),
-                        TEXT_SECONDARY,
+                        colors.secondary,
                     )
                 {
                     left.x += 22.0;
                 }
                 let shown = super::fit_line(ui, &device, button.left() - left.x - 8.0, 12.0);
-                label(
-                    ui,
-                    left,
-                    Align2::LEFT_CENTER,
-                    &shown,
-                    12.0,
-                    Color32::from_gray(140),
-                );
+                label(ui, left, Align2::LEFT_CENTER, &shown, 12.0, colors.muted);
                 if compact {
                     if text_button(ui, button, "完成", true) {
                         self.close_or_hide(ctx);
@@ -799,7 +809,7 @@ impl MiApp {
                 ui.painter().rect_stroke(
                     rect,
                     radius,
-                    Stroke::new(1.0_f32, Color32::from_black_alpha(20)),
+                    Stroke::new(1.0_f32, colors.outline),
                     StrokeKind::Inside,
                 );
             });

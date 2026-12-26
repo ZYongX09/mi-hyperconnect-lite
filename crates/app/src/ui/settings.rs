@@ -1,16 +1,14 @@
 mod peers;
-use super::SettingsSubPage;
 use super::{
-    AMBER, AppConfig, BLUE, BLUE_HOVER, BLUE_LINK, CARD_BG, DIVIDER, MiApp, Screen, SendUiMode,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, artwork, draw_default_avatar, draw_device_glyph,
-    fit_line, paint_preset_button, paint_soft_button, paint_toggle_row, paint_tray_mode_row,
-    primary_button,
+    AppConfig, MiApp, Screen, SendUiMode, SettingsSubPage, artwork, draw_default_avatar,
+    draw_device_glyph, fit_line, paint_preset_button, paint_soft_button, paint_toggle_row,
+    paint_tray_mode_row, palette, primary_button,
 };
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, Sense, Stroke, Ui, UiBuilder,
     Vec2, pos2, vec2,
 };
-use mi_core::ClipboardSyncMode;
+use mi_core::{ClipboardSyncMode, config::Appearance};
 use std::{path::PathBuf, time::Duration};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -22,23 +20,26 @@ pub(super) enum Tab {
 }
 
 fn heading(ui: &mut Ui, title: &str) {
+    let colors = palette(ui);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
     ui.painter().text(
         r.left_top() + vec2(4.0, 9.0),
         Align2::LEFT_CENTER,
         title,
         FontId::proportional(13.0),
-        Color32::from_gray(102),
+        colors.secondary,
     );
 }
 
 fn group(ui: &mut Ui, height: f32) -> Rect {
+    let colors = palette(ui);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-    ui.painter().rect_filled(rect, 12.0, CARD_BG);
+    ui.painter().rect_filled(rect, 12.0, colors.card);
     rect
 }
 
 fn options(ui: &mut Ui, items: &mut [(&str, &str, &mut bool, &str)]) -> bool {
+    let colors = palette(ui);
     let mut dirty = false;
     let rect = group(ui, 50.0 * items.len() as f32);
     for (i, (title, hint, on, id)) in items.iter_mut().enumerate() {
@@ -52,7 +53,7 @@ fn options(ui: &mut Ui, items: &mut [(&str, &str, &mut bool, &str)]) -> bool {
                     row.left_top() + vec2(16.0, 0.0),
                     row.right_top() - vec2(16.0, 0.0),
                 ],
-                Stroke::new(1.0_f32, DIVIDER),
+                Stroke::new(1.0_f32, colors.divider),
             );
         }
         dirty |= paint_toggle_row(ui, row, 16.0, title, hint, on, id);
@@ -61,12 +62,12 @@ fn options(ui: &mut Ui, items: &mut [(&str, &str, &mut bool, &str)]) -> bool {
 }
 
 fn link(ui: &Ui, rect: Rect, title: &str, color: Color32) -> bool {
+    let colors = palette(ui);
     let resp = ui
         .interact(rect, ui.id().with(title), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.hovered() || resp.has_focus() {
-        ui.painter()
-            .rect_filled(rect, 9.0, Color32::from_black_alpha(10));
+        ui.painter().rect_filled(rect, 9.0, colors.hover);
     }
     ui.painter().text(
         rect.center(),
@@ -78,7 +79,41 @@ fn link(ui: &Ui, rect: Rect, title: &str, color: Color32) -> bool {
     resp.clicked()
 }
 
+fn segments<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, items: &[(T, &str)]) -> bool {
+    let colors = palette(ui);
+    let track = group(ui, 44.0).shrink(4.0);
+    let width = track.width() / items.len() as f32;
+    let mut changed = false;
+    for (index, &(mode, title)) in items.iter().enumerate() {
+        let rect = Rect::from_min_size(
+            track.min + vec2(width * index as f32, 0.0),
+            vec2(width, track.height()),
+        );
+        let active = *value == mode;
+        if active {
+            ui.painter().rect_filled(rect, 9.0, colors.raised);
+        }
+        if link(
+            ui,
+            rect,
+            title,
+            if active {
+                colors.link
+            } else {
+                colors.secondary
+            },
+        ) && !active
+        {
+            *value = mode;
+            changed = true;
+            ui.ctx().request_repaint();
+        }
+    }
+    changed
+}
+
 fn nav_symbol(ui: &Ui, tab: Tab, r: Rect, fg: Color32) {
+    let colors = palette(ui);
     let icon = match tab {
         Tab::Connect => "interconnect",
         Tab::General => "settings",
@@ -102,7 +137,7 @@ fn nav_symbol(ui: &Ui, tab: Tab, r: Rect, fg: Color32) {
                 let x = center.x + if i == 1 { -3.0 } else { 3.0 };
                 ui.painter()
                     .line_segment([pos2(center.x - 8.0, y), pos2(center.x + 8.0, y)], line);
-                ui.painter().circle(pos2(x, y), 2.0, Color32::WHITE, line);
+                ui.painter().circle(pos2(x, y), 2.0, colors.sidebar, line);
             }
         }
         Tab::About => {
@@ -116,12 +151,12 @@ fn nav_symbol(ui: &Ui, tab: Tab, r: Rect, fg: Color32) {
 
 impl MiApp {
     fn account_link(&mut self, ui: &Ui, rect: Rect) {
+        let colors = palette(ui);
         let r = ui
             .interact(rect, ui.id().with("account_link"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         if r.hovered() {
-            ui.painter()
-                .rect_filled(rect, 12.0, Color32::from_black_alpha(9));
+            ui.painter().rect_filled(rect, 12.0, colors.hover);
         }
         let avatar =
             Rect::from_center_size(rect.left_center() + vec2(26.0, 0.0), Vec2::splat(34.0));
@@ -147,14 +182,14 @@ impl MiApp {
             Align2::LEFT_CENTER,
             fit_line(ui, &label, rect.width() - 64.0, 13.0),
             FontId::proportional(13.0),
-            TEXT_PRIMARY,
+            colors.primary,
         );
         ui.painter().text(
             avatar.right_center() + vec2(10.0, 10.0),
             Align2::LEFT_CENTER,
             "账号与登录",
             FontId::proportional(11.0),
-            TEXT_SECONDARY,
+            colors.secondary,
         );
         if r.clicked() {
             self.navigate(ui.ctx(), Screen::Login, self.feature_hub_mode);
@@ -171,6 +206,7 @@ impl MiApp {
     }
 
     fn navigation(&mut self, ui: &Ui, side: Rect) {
+        let colors = palette(ui);
         let top = side.left_top() + vec2(14.0, 76.0);
         let width = side.width() - 28.0;
         let row =
@@ -196,46 +232,58 @@ impl MiApp {
                 ui.painter().rect_filled(
                     r,
                     10.0,
-                    Color32::from_black_alpha(if active { 16 } else { 8 }),
+                    if active {
+                        colors.selected
+                    } else {
+                        colors.hover
+                    },
                 );
             }
             let icon = Rect::from_center_size(r.left_center() + vec2(22.0, 0.0), Vec2::splat(20.0));
-            nav_symbol(ui, tab, icon, if active { BLUE } else { TEXT_SECONDARY });
+            nav_symbol(
+                ui,
+                tab,
+                icon,
+                if active {
+                    colors.link
+                } else {
+                    colors.secondary
+                },
+            );
             ui.painter().text(
                 r.left_center() + vec2(42.0, 0.0),
                 Align2::LEFT_CENTER,
                 title,
                 FontId::proportional(14.0),
-                TEXT_PRIMARY,
+                colors.primary,
             );
         }
         if self.feature_hub_mode && side.height() >= 390.0 {
             let y = row(3).top() + 4.0;
             ui.painter().line_segment(
                 [pos2(top.x + 10.0, y), pos2(side.right() - 24.0, y)],
-                Stroke::new(1.0_f32, DIVIDER),
+                Stroke::new(1.0_f32, colors.divider),
             );
             let quick = row(3).translate(vec2(0.0, 18.0));
             let resp = ui
                 .interact(quick, ui.id().with("quick_send"), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             if resp.hovered() {
-                ui.painter()
-                    .rect_filled(quick, 10.0, Color32::from_black_alpha(8));
+                ui.painter().rect_filled(quick, 10.0, colors.hover);
             }
             let icon =
                 Rect::from_center_size(quick.left_center() + vec2(22.0, 0.0), Vec2::splat(20.0));
-            if !artwork::tinted(ui, "midrop", icon, TEXT_SECONDARY)
+            if !artwork::tinted(ui, "midrop", icon, colors.secondary)
                 && !artwork::paint(ui, "badge", icon)
             {
-                draw_device_glyph(ui, icon.center(), 1, BLUE, 0.9);
+                draw_device_glyph(ui, icon.center(), 1, colors.link, 0.9);
             }
             ui.painter().text(
                 quick.left_center() + vec2(42.0, 0.0),
                 Align2::LEFT_CENTER,
                 "小米互传",
                 FontId::proportional(14.0),
-                TEXT_PRIMARY,
+                colors.primary,
             );
             if resp.clicked() {
                 self.send_window(ui.ctx());
@@ -325,11 +373,25 @@ impl MiApp {
     }
 
     fn general_settings(&mut self, ui: &mut Ui) -> bool {
+        heading(ui, "外观");
+        let mut dirty = segments(
+            ui,
+            &mut self.config.appearance,
+            &[
+                (Appearance::System, "跟随系统"),
+                (Appearance::Light, "浅色"),
+                (Appearance::Dark, "深色"),
+            ],
+        );
+        if dirty {
+            self.theme.select(ui.ctx(), self.config.appearance);
+        }
+        ui.add_space(14.0);
         heading(ui, "本机");
         self.device_settings(ui);
-        ui.add_space(20.0);
+        ui.add_space(14.0);
         heading(ui, "启动与窗口");
-        let mut dirty = options(
+        dirty |= options(
             ui,
             &mut [
                 (
@@ -366,19 +428,20 @@ impl MiApp {
     }
 
     fn about_settings(&mut self, ui: &mut Ui) {
+        let colors = palette(ui);
         let ctx = ui.ctx().clone();
         let w = ui.available_width();
         let area = group(ui, 86.0);
         let icon = Rect::from_center_size(area.left_center() + vec2(41.0, 0.0), Vec2::splat(54.0));
         if !artwork::paint(ui, "app", icon) {
-            draw_device_glyph(ui, icon.center(), 4, BLUE, 1.5);
+            draw_device_glyph(ui, icon.center(), 4, colors.link, 1.5);
         }
         ui.painter().text(
             icon.right_center() + vec2(12.0, -11.0),
             Align2::LEFT_CENTER,
             "小米互联轻量版",
             FontId::proportional(16.0),
-            TEXT_PRIMARY,
+            colors.primary,
         );
         let version = format!(
             "v{}  ·  {}  ·  非官方客户端",
@@ -390,7 +453,7 @@ impl MiApp {
             Align2::LEFT_CENTER,
             fit_line(ui, &version, w - 94.0, 12.0),
             FontId::proportional(12.0),
-            TEXT_SECONDARY,
+            colors.secondary,
         );
         ui.add_space(12.0);
         self.render_check_update_footer(ui, &ctx, w);
@@ -409,14 +472,18 @@ impl MiApp {
                 Align2::LEFT_CENTER,
                 label,
                 FontId::proportional(13.0),
-                if resp.hovered() { BLUE } else { TEXT_PRIMARY },
+                if resp.hovered() {
+                    colors.link
+                } else {
+                    colors.primary
+                },
             );
             artwork::glyph(
                 ui,
                 "chevron-right",
                 row.right_center() - vec2(24.0, 0.0),
                 16.0,
-                TEXT_MUTED,
+                colors.muted,
                 "›",
             );
             if resp.clicked() {
@@ -437,7 +504,7 @@ impl MiApp {
         if self.feature_hub_mode {
             ui.add_space(20.0);
             let (quit, _) = ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
-            if link(ui, quit, "退出程序", super::RED) {
+            if link(ui, quit, "退出程序", colors.error) {
                 self.persist_window_pos_sync(&ctx);
                 if let Some(d) = &self.daemon {
                     d.send_shutdown_and_flush(Duration::from_millis(800));
@@ -452,6 +519,7 @@ impl MiApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
+                let colors = palette(ui);
                 let rect = ui.max_rect();
                 let radius = if self.native_titlebar { 0 } else { 22 };
                 let wide = rect.width() >= 588.0;
@@ -461,7 +529,7 @@ impl MiApp {
                     0.0
                 };
                 let (side, right) = rect.split_left_right_at_x(rect.left() + sw);
-                ui.painter().rect_filled(rect, radius, Color32::WHITE);
+                ui.painter().rect_filled(rect, radius, colors.window);
                 if wide {
                     ui.painter().rect_filled(
                         side,
@@ -470,7 +538,7 @@ impl MiApp {
                             sw: radius,
                             ..Default::default()
                         },
-                        Color32::from_gray(247),
+                        colors.sidebar,
                     );
                     self.navigation(ui, side);
                 }
@@ -518,14 +586,14 @@ impl MiApp {
                             Tab::About => "关于与帮助",
                         },
                         FontId::proportional(24.0),
-                        TEXT_PRIMARY,
+                        colors.primary,
                     );
                     if self.feature_hub_mode {
                         let button = Rect::from_center_size(
                             title.right_center() - vec2(46.0, 0.0),
                             vec2(92.0, 30.0),
                         );
-                        if link(&content, button, "发送文件", BLUE_LINK) {
+                        if link(&content, button, "发送文件", colors.link) {
                             self.send_window(ctx);
                         }
                     }
@@ -572,13 +640,13 @@ impl MiApp {
                             Align2::LEFT_CENTER,
                             format!("已连接 {} 台设备", self.connected_peers.len()),
                             FontId::proportional(12.0),
-                            TEXT_SECONDARY,
+                            colors.secondary,
                         );
                     } else if link(
                         ui,
                         Rect::from_min_size(back.min, vec2(88.0, 36.0)),
                         "上一步",
-                        TEXT_SECONDARY,
+                        colors.secondary,
                     ) {
                         self.navigate(ctx, Screen::Login, false);
                     }
@@ -612,7 +680,7 @@ impl MiApp {
                 ui.painter().rect_stroke(
                     rect,
                     radius,
-                    Stroke::new(1.0_f32, super::OUTER_BORDER),
+                    Stroke::new(1.0_f32, colors.outline),
                     egui::StrokeKind::Inside,
                 );
             });
@@ -621,6 +689,7 @@ impl MiApp {
 
 impl MiApp {
     fn device_settings(&mut self, ui: &mut Ui) {
+        let colors = palette(ui);
         let context = ui.ctx().clone();
         let ctx = &context;
         let width = ui.available_width();
@@ -632,7 +701,7 @@ impl MiApp {
             Align2::LEFT_CENTER,
             "本机设备名称",
             FontId::proportional(13.0),
-            TEXT_PRIMARY,
+            colors.primary,
         );
         let restore_w = 76.0_f32;
         let dev_input_w = inner_w - restore_w - 8.0;
@@ -716,10 +785,11 @@ impl MiApp {
             Align2::LEFT_CENTER,
             "下次连接或重新发现设备时生效",
             FontId::proportional(10.8),
-            TEXT_MUTED,
+            colors.muted,
         );
     }
     fn directory_settings(&mut self, ui: &mut Ui) {
+        let colors = palette(ui);
         let context = ui.ctx().clone();
         let ctx = &context;
         let width = ui.available_width();
@@ -742,7 +812,11 @@ impl MiApp {
             Align2::LEFT_CENTER,
             fit_line(ui, label, c1.right() - pad - 80.0 - title.x, 13.0),
             FontId::proportional(13.0),
-            if self.dir_exists { TEXT_PRIMARY } else { AMBER },
+            if self.dir_exists {
+                colors.primary
+            } else {
+                colors.warning
+            },
         );
         let open_rect = Rect::from_min_size(
             Pos2::new(c1.right() - pad - 72.0, c1.top() + 6.0),
@@ -757,9 +831,9 @@ impl MiApp {
             "打开文件夹",
             FontId::proportional(12.0),
             if open_resp.hovered() {
-                BLUE_HOVER
+                colors.link_hover
             } else {
-                BLUE_LINK
+                colors.link
             },
         );
         if open_resp.clicked() && !self.preview_mode {

@@ -1,4 +1,4 @@
-//! Lightweight native Win32 rounded-corner Light-Mode floating popups
+//! Lightweight native Win32 rounded-corner floating popups
 //! for MiShare transfer progress and clipboard sync notifications.
 //! Uses Per-Monitor V2 native DPI + grayscale mask text compositing (zero ClearType fringes,
 //! zero alpha holes, razor-sharp on 100%-250% scaling), ~0.5 MB RAM, never steals focus.
@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 pub struct OfferResponder {
     tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<bool>>>>,
     #[cfg(target_os = "linux")]
-    deadline: std::time::Instant,
+    pub(crate) deadline: std::time::Instant,
 }
 
 impl OfferResponder {
@@ -78,6 +78,7 @@ mod imp {
     use super::{ClipboardToastPayload, MAX_POPUP_CHANNEL, OfferResponder, PopupUpdate};
     use crate::daemon::TransferSnapshot;
     use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
+    use mi_core::config::Appearance;
     use std::{
         collections::VecDeque,
         ffi::OsStr,
@@ -99,6 +100,8 @@ mod imp {
     const SW_SHOWNOACTIVATE: i32 = 4;
     const SPI_GETWORKAREA: u32 = 0x0030;
     const PM_REMOVE: u32 = 0x0001;
+    const WM_SETTINGCHANGE: u32 = 0x001a;
+    const WM_THEMECHANGED: u32 = 0x031a;
     const WM_LBUTTONDOWN: u32 = 0x0201;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_CAPTURECHANGED: u32 = 0x0215;
@@ -512,6 +515,7 @@ mod imp {
 
     pub struct PopupSender {
         tx: mpsc::SyncSender<PopupUpdate>,
+        appearance: Arc<Mutex<Appearance>>,
         _wake_on_drop: Arc<WakeOnDrop>,
     }
 
@@ -533,12 +537,19 @@ mod imp {
         fn clone(&self) -> Self {
             Self {
                 tx: self.tx.clone(),
+                appearance: self.appearance.clone(),
                 _wake_on_drop: self._wake_on_drop.clone(),
             }
         }
     }
 
     impl PopupSender {
+        pub fn set_appearance(&self, mode: Appearance) {
+            *self.appearance.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+            THEME_DIRTY.store(true, Ordering::Release);
+            wake_popup_thread();
+        }
+
         pub fn send(&self, msg: PopupUpdate) -> Result<(), mpsc::SendError<PopupUpdate>> {
             match self.tx.try_send(msg) {
                 Ok(()) => {
@@ -555,6 +566,10 @@ mod imp {
     }
 
     unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize {
+        if matches!(msg, WM_SETTINGCHANGE | WM_THEMECHANGED) {
+            THEME_DIRTY.store(true, Ordering::Release);
+            wake_popup_thread();
+        }
         if msg == WM_LBUTTONDOWN {
             if hwnd == CF_HWND_ATOMIC.load(Ordering::Acquire) {
                 let mut pressed = 0u8;
@@ -697,7 +712,112 @@ mod imp {
         }
     }
 
+    static THEME_DIRTY: AtomicBool = AtomicBool::new(false);
+
+    fn use_dark_theme(mode: Appearance) -> bool {
+        if mode != Appearance::System {
+            return mode == Appearance::Dark;
+        }
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn RegGetValueW(
+                key: isize,
+                subkey: *const u16,
+                name: *const u16,
+                flags: u32,
+                kind: *mut u32,
+                data: *mut core::ffi::c_void,
+                size: *mut u32,
+            ) -> i32;
+        }
+        const HKEY_CURRENT_USER: isize = -2147483647;
+        const RRF_RT_REG_DWORD: u32 = 0x10;
+        let path = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        let name = wide("AppsUseLightTheme");
+        let mut value = 1u32;
+        let mut size = core::mem::size_of::<u32>() as u32;
+        // SAFETY: both keys are NUL-terminated and the DWORD buffer is valid for `size` bytes.
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                path.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                core::ptr::null_mut(),
+                (&mut value as *mut u32).cast(),
+                &mut size,
+            )
+        };
+        rc == 0 && value == 0
+    }
+
+    type Rgb = (u8, u8, u8);
+
+    struct PopupColors {
+        surface: Rgb,
+        border: Rgb,
+        title: Rgb,
+        body: Rgb,
+        secondary: Rgb,
+        muted: Rgb,
+        preview: Rgb,
+        track: Rgb,
+        soft: Rgb,
+        soft_text: Rgb,
+        button: Rgb,
+        blue: Rgb,
+        blue_bg: Rgb,
+        green: Rgb,
+        green_bg: Rgb,
+        red: Rgb,
+        red_bg: Rgb,
+        failure: Rgb,
+    }
+
+    const LIGHT: PopupColors = PopupColors {
+        surface: (255, 255, 255),
+        border: (203, 213, 225),
+        title: (15, 23, 42),
+        body: (30, 41, 59),
+        secondary: (100, 116, 139),
+        muted: (148, 163, 184),
+        preview: (248, 250, 252),
+        track: (226, 232, 240),
+        soft: (241, 245, 249),
+        soft_text: (51, 65, 85),
+        button: (24, 119, 242),
+        blue: (24, 119, 242),
+        blue_bg: (239, 246, 255),
+        green: (22, 163, 74),
+        green_bg: (230, 247, 237),
+        red: (220, 38, 38),
+        red_bg: (254, 242, 242),
+        failure: (185, 28, 28),
+    };
+
+    const DARK: PopupColors = PopupColors {
+        surface: (32, 33, 38),
+        border: (64, 65, 73),
+        title: (243, 244, 248),
+        body: (227, 229, 236),
+        secondary: (190, 193, 205),
+        muted: (163, 167, 180),
+        preview: (22, 23, 27),
+        track: (54, 56, 63),
+        soft: (50, 52, 59),
+        soft_text: (243, 244, 248),
+        button: (36, 103, 220),
+        blue: (130, 181, 255),
+        blue_bg: (27, 49, 82),
+        green: (111, 221, 161),
+        green_bg: (22, 47, 37),
+        red: (255, 141, 141),
+        red_bg: (56, 33, 37),
+        failure: (255, 141, 141),
+    };
+
     struct Canvas {
+        colors: &'static PopupColors,
         w: i32,
         h: i32,
         hdc: isize,
@@ -707,9 +827,10 @@ mod imp {
     }
 
     impl Canvas {
-        fn new(screen_dc: isize, w: i32, h: i32) -> Option<Self> {
+        fn new(screen_dc: isize, w: i32, h: i32, colors: &'static PopupColors) -> Option<Self> {
             let (hdc, hbmp, old_bmp, bits) = create_dib(screen_dc, w, h)?;
             Some(Self {
+                colors,
                 w,
                 h,
                 hdc,
@@ -754,7 +875,6 @@ mod imp {
             (out_x * out_x + out_y * out_y).sqrt() + qx.max(qy).min(0.0) - r
         }
 
-        /// Soft shadow + crisp Light-Mode rounded card (`#FFFFFF` + `#CBD5E1` border).
         fn draw_card(
             &mut self,
             left: f32,
@@ -768,6 +888,8 @@ mod imp {
             let cy = top + height * 0.5;
             let hw = width * 0.5;
             let hh = height * 0.5;
+            let border = self.colors.border;
+            let fill = self.colors.surface;
             for y in 0..self.h {
                 for x in 0..self.w {
                     let px = x as f32 + 0.5;
@@ -781,11 +903,11 @@ mod imp {
                     let cov = (0.75 - sd).clamp(0.0, 1.0);
                     if cov > 0.0 {
                         if sd >= -border_w - 0.5 {
-                            self.blend_px(x, y, 203, 213, 225, cov);
+                            self.blend_px(x, y, border.0, border.1, border.2, cov);
                         }
                         let inner_cov = (0.75 - (sd + border_w)).clamp(0.0, 1.0);
                         if inner_cov > 0.0 {
-                            self.blend_px(x, y, 255, 255, 255, inner_cov);
+                            self.blend_px(x, y, fill.0, fill.1, fill.2, inner_cov);
                         }
                     }
                 }
@@ -900,7 +1022,8 @@ mod imp {
                     let a = (raw[i + 3] as f32 / 255.0) * cov;
                     self.blend_px(x0 + px, y0 + py, r, g, b, a);
                     if sd >= -border_w - 0.5 && sd <= 0.5 {
-                        self.blend_px(x0 + px, y0 + py, 203, 213, 225, cov * 0.85);
+                        let (r, g, b) = self.colors.border;
+                        self.blend_px(x0 + px, y0 + py, r, g, b, cov * 0.85);
                     }
                 }
             }
@@ -1454,6 +1577,7 @@ mod imp {
         remaining_secs: u64,
         armed_at: Instant,
         bottom_offset: i32,
+        colors: &'static PopupColors,
     ) {
         let (wa, s) = work_area_and_scale();
         let pad = (12.0 * s).round() as i32;
@@ -1475,7 +1599,7 @@ mod imp {
 
         // SAFETY: `GetDC(0)` acquires the desktop DC, balanced with `ReleaseDC(0, screen)` below.
         let screen = unsafe { GetDC(0) };
-        let Some(mut cv) = Canvas::new(screen, w, h) else {
+        let Some(mut cv) = Canvas::new(screen, w, h, colors) else {
             // SAFETY: Releases the desktop DC acquired above.
             unsafe {
                 let _ = ReleaseDC(0, screen);
@@ -1496,7 +1620,7 @@ mod imp {
             badge_w.min((card_w - mx * 2.0).max(1.0)),
             25.0 * s,
             12.5 * s,
-            (239, 246, 255),
+            colors.blue_bg,
         );
         cv.draw_text(
             font,
@@ -1509,7 +1633,7 @@ mod imp {
             },
             badge_px.round() as i32,
             true,
-            (24, 119, 242),
+            colors.blue,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
         cv.draw_text(
@@ -1523,7 +1647,7 @@ mod imp {
             },
             peer_px.round() as i32,
             true,
-            (15, 23, 42),
+            colors.title,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
@@ -1538,7 +1662,7 @@ mod imp {
             },
             (15.5 * s).round() as i32,
             true,
-            (30, 41, 59),
+            colors.body,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
@@ -1564,7 +1688,7 @@ mod imp {
             meta_rect,
             (13.0 * s).round() as i32,
             false,
-            (100, 116, 139),
+            colors.secondary,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
@@ -1576,8 +1700,8 @@ mod imp {
             (decline_rect.right - decline_rect.left) as f32,
             (decline_rect.bottom - decline_rect.top) as f32,
             8.0 * s,
-            (241, 245, 249),
-            Some((203, 213, 225)),
+            colors.soft,
+            Some(colors.border),
             (1.0 * s).max(1.0),
         );
         cv.draw_text(
@@ -1586,7 +1710,7 @@ mod imp {
             decline_rect,
             (14.0 * s).round() as i32,
             true,
-            (51, 65, 85),
+            colors.soft_text,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
 
@@ -1596,7 +1720,7 @@ mod imp {
             (accept_rect.right - accept_rect.left) as f32,
             (accept_rect.bottom - accept_rect.top) as f32,
             8.0 * s,
-            (24, 119, 242),
+            colors.button,
         );
         cv.draw_text(
             font,
@@ -1629,6 +1753,7 @@ mod imp {
         font: Option<&FontArc>,
         tr: &TransferSnapshot,
         bottom_offset: i32,
+        colors: &'static PopupColors,
     ) {
         let (wa, s) = work_area_and_scale();
         let pad = (12.0 * s).round() as i32;
@@ -1650,7 +1775,7 @@ mod imp {
 
         // SAFETY: `GetDC(0)` acquires the desktop DC, balanced with `ReleaseDC(0, screen)` below.
         let screen = unsafe { GetDC(0) };
-        let Some(mut cv) = Canvas::new(screen, w, h) else {
+        let Some(mut cv) = Canvas::new(screen, w, h, colors) else {
             // SAFETY: Releases the desktop DC acquired above.
             unsafe {
                 let _ = ReleaseDC(0, screen);
@@ -1667,18 +1792,18 @@ mod imp {
         cv.draw_card(l, t, card_w, card_h, radius, (1.0 * s).max(1.0));
 
         let accent = if tr.failed {
-            (220, 38, 38)
+            colors.red
         } else if tr.done {
-            (22, 163, 74)
+            colors.green
         } else {
-            (24, 119, 242)
+            colors.blue
         };
         let badge_bg = if tr.failed {
-            (254, 242, 242)
+            colors.red_bg
         } else if tr.done {
-            (230, 247, 237)
+            colors.green_bg
         } else {
-            (239, 246, 255)
+            colors.blue_bg
         };
 
         // Short direction pill ("发送" / "接收") — always sized to fit text cleanly.
@@ -1718,7 +1843,7 @@ mod imp {
             },
             peer_px.round() as i32,
             true,
-            (15, 23, 42),
+            colors.title,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
@@ -1734,7 +1859,7 @@ mod imp {
             },
             (20.0 * s).round() as i32,
             false,
-            (148, 163, 184),
+            colors.muted,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
 
@@ -1764,9 +1889,9 @@ mod imp {
             (15.5 * s).round() as i32,
             true,
             if tr.failed {
-                (185, 28, 28)
+                colors.failure
             } else {
-                (30, 41, 59)
+                colors.body
             },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
@@ -1791,7 +1916,7 @@ mod imp {
         let bar_t = t + 86.0 * s;
         let bar_w = card_w - 32.0 * s;
         let bar_h = 8.0 * s;
-        cv.fill_round_rect(bar_l, bar_t, bar_w, bar_h, bar_h * 0.5, (226, 232, 240));
+        cv.fill_round_rect(bar_l, bar_t, bar_w, bar_h, bar_h * 0.5, colors.track);
         if ratio > 0.01 {
             cv.fill_round_rect(
                 bar_l,
@@ -1818,6 +1943,7 @@ mod imp {
         font: Option<&FontArc>,
         payload: &ClipboardToastPayload,
         bottom_offset: i32,
+        colors: &'static PopupColors,
     ) {
         let (wa, s) = work_area_and_scale();
         let pad = (12.0 * s).round() as i32;
@@ -1842,14 +1968,14 @@ mod imp {
             .clamp(min_card_w, max_card_w)
             .round();
         let accent = if is_outgoing {
-            (24, 119, 242)
+            colors.blue
         } else {
-            (22, 163, 74)
+            colors.green
         };
         let badge_bg = if is_outgoing {
-            (239, 246, 255)
+            colors.blue_bg
         } else {
-            (230, 247, 237)
+            colors.green_bg
         };
         let preview_text = if payload.preview.trim().is_empty() {
             "(空白内容)"
@@ -1874,7 +2000,7 @@ mod imp {
         let w = card_w as i32 + pad * 2;
         let h = card_h as i32 + pad * 2;
 
-        let Some(mut cv) = Canvas::new(screen, w, h) else {
+        let Some(mut cv) = Canvas::new(screen, w, h, colors) else {
             // SAFETY: Releases the desktop DC acquired above in `render_clipboard`.
             unsafe {
                 let _ = ReleaseDC(0, screen);
@@ -1926,7 +2052,7 @@ mod imp {
             },
             title_px.round() as i32,
             true,
-            (15, 23, 42),
+            colors.title,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
@@ -1960,11 +2086,11 @@ mod imp {
             },
             (19.5 * s).round() as i32,
             false,
-            (148, 163, 184),
+            colors.muted,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
 
-        // Inner Light-Mode content preview box
+        // Inner content preview box
         let box_l = l + 15.0 * s;
         let box_t = t + 47.0 * s;
         let box_w = card_w - 30.0 * s;
@@ -1974,8 +2100,8 @@ mod imp {
             box_w,
             box_h,
             8.0 * s,
-            (248, 250, 252),
-            Some((226, 232, 240)),
+            colors.preview,
+            Some(colors.track),
             (1.0 * s).max(1.0),
         );
 
@@ -2007,7 +2133,7 @@ mod imp {
                 },
                 (16.0 * s).round() as i32,
                 true,
-                (15, 23, 42),
+                colors.title,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
             let sub = if payload.meta.is_empty() {
@@ -2026,7 +2152,7 @@ mod imp {
                 },
                 (13.5 * s).round() as i32,
                 false,
-                (100, 116, 139),
+                colors.secondary,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
         } else {
@@ -2041,7 +2167,7 @@ mod imp {
                 },
                 body_font_px,
                 false,
-                (30, 41, 59),
+                colors.body,
                 DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
             );
         }
@@ -2063,7 +2189,7 @@ mod imp {
             },
             (13.0 * s).round() as i32,
             false,
-            (148, 163, 184),
+            colors.muted,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
@@ -2077,7 +2203,9 @@ mod imp {
         }
     }
 
-    pub fn spawn_popup_thread() -> PopupSender {
+    pub fn spawn_popup_thread(appearance: Appearance) -> PopupSender {
+        let appearance = Arc::new(Mutex::new(appearance));
+        let current = appearance.clone();
         let (tx, rx) = mpsc::sync_channel::<PopupUpdate>(MAX_POPUP_CHANNEL);
         let tid_arc = Arc::new(AtomicU32::new(0));
         let tid_bg = tid_arc.clone();
@@ -2118,6 +2246,7 @@ mod imp {
                 tid_bg.store(tid, Ordering::Release);
                 let _ = ready_tx.send(());
 
+                let mut dark = use_dark_theme(*current.lock().unwrap_or_else(|e| e.into_inner()));
                 let mut font_state = FontState::default();
                 let mut active_transfer: Option<TransferSnapshot> = None;
                 let mut tr_hide_at: Option<Instant> = None;
@@ -2132,7 +2261,8 @@ mod imp {
                 let mut cb_last_offset: i32 = 0;
                 let mut last_clipboard_payload: Option<ClipboardToastPayload> = None;
 
-                let show_confirm = |font_state: &mut FontState,
+                let show_confirm = |colors: &'static PopupColors,
+                                    font_state: &mut FontState,
                                     item: &PendingConfirm,
                                     armed_at: Instant,
                                     queued_after: usize,
@@ -2154,6 +2284,7 @@ mod imp {
                         remaining_secs,
                         armed_at,
                         offset,
+                        colors,
                     );
                     *cf_last_offset = offset;
                     *cf_last_queued = queued_after;
@@ -2171,9 +2302,16 @@ mod imp {
                         }
                     }
 
+                    let previous_dark = dark;
+                    if THEME_DIRTY.swap(false, Ordering::AcqRel) {
+                        let mode = *current.lock().unwrap_or_else(|e| e.into_inner());
+                        dark = use_dark_theme(mode);
+                    }
+                    let theme_changed = dark != previous_dark;
+                    let colors = if dark { &DARK } else { &LIGHT };
                     let prev_tr_visible = active_transfer.is_some();
                     let prev_cf_visible = active_confirm.is_some();
-                    let mut confirm_changed = false;
+                    let mut confirm_changed = theme_changed;
 
                     let decision = CONFIRM_DECISION.swap(0, Ordering::AcqRel);
                     if decision != 0
@@ -2201,6 +2339,9 @@ mod imp {
                         }
                     }
 
+                    if theme_changed && let Some(tr) = &active_transfer {
+                        render_transfer(tr_hwnd, font_state.get_or_load(), tr, 0, colors);
+                    }
                     let mut drained = 0usize;
                     while drained < MAX_POPUP_DRAIN_PER_TICK {
                         match rx.try_recv() {
@@ -2221,7 +2362,7 @@ mod imp {
                                         tr_hide_at = None;
                                     }
                                     let font = font_state.get_or_load();
-                                    render_transfer(tr_hwnd, font, &tr, 0);
+                                    render_transfer(tr_hwnd, font, &tr, 0, colors);
                                     active_transfer = Some(tr);
                                 } else {
                                     active_transfer = None;
@@ -2241,7 +2382,7 @@ mod imp {
                                     s,
                                 );
                                 let font = font_state.get_or_load();
-                                render_clipboard(cb_hwnd, font, &payload, offset);
+                                render_clipboard(cb_hwnd, font, &payload, offset, colors);
                                 cb_visible = true;
                                 cb_last_offset = offset;
                                 cb_hide_at = Some(Instant::now() + Duration::from_millis(3600));
@@ -2333,6 +2474,7 @@ mod imp {
                             next.armed_at = Some(armed_at);
                             let rem_secs = confirm_remaining_secs(next.expires_at, now);
                             show_confirm(
+                                colors,
                                 &mut font_state,
                                 &next,
                                 armed_at,
@@ -2375,6 +2517,7 @@ mod imp {
                                 .get_or_insert_with(|| Instant::now() + CONFIRM_ARMED_DELAY);
                             // Preserve `armed_at` and `CONFIRM_PRESSED_BTN` across redraws.
                             show_confirm(
+                                colors,
                                 &mut font_state,
                                 cur,
                                 armed_at,
@@ -2403,12 +2546,12 @@ mod imp {
                             active_confirm.is_some(),
                             s,
                         );
-                        if prev_tr_visible != active_transfer.is_some()
+                        if theme_changed || prev_tr_visible != active_transfer.is_some()
                             || prev_cf_visible != active_confirm.is_some()
                             || desired_offset != cb_last_offset
                         {
                             let font = font_state.get_or_load();
-                            render_clipboard(cb_hwnd, font, payload, desired_offset);
+                            render_clipboard(cb_hwnd, font, payload, desired_offset, colors);
                             cb_last_offset = desired_offset;
                         }
                     }
@@ -2482,6 +2625,7 @@ mod imp {
         let _ = ready_rx.recv_timeout(Duration::from_secs(2));
         PopupSender {
             tx,
+            appearance,
             _wake_on_drop: Arc::new(WakeOnDrop(tid_arc)),
         }
     }
@@ -2492,10 +2636,17 @@ pub use imp::{PopupSender, spawn_popup_thread};
 
 #[cfg(not(target_os = "windows"))]
 #[derive(Clone)]
-pub struct PopupSender(std::sync::mpsc::SyncSender<PopupUpdate>);
+pub struct PopupSender {
+    tx: std::sync::mpsc::SyncSender<PopupUpdate>,
+    appearance: Arc<Mutex<mi_core::config::Appearance>>,
+}
 
 #[cfg(not(target_os = "windows"))]
 impl PopupSender {
+    pub fn set_appearance(&self, appearance: mi_core::config::Appearance) {
+        *self.appearance.lock().unwrap_or_else(|e| e.into_inner()) = appearance;
+    }
+
     pub fn send(&self, msg: PopupUpdate) -> Result<(), std::sync::mpsc::SendError<PopupUpdate>> {
         // Logging-only updates must not fill the confirmation queue while a dialog is open.
         #[cfg(target_os = "linux")]
@@ -2503,7 +2654,7 @@ impl PopupSender {
             tracing::debug!("non-interactive popup update");
             return Ok(());
         }
-        match self.0.try_send(msg) {
+        match self.tx.try_send(msg) {
             Ok(()) => Ok(()),
             Err(std::sync::mpsc::TrySendError::Full(m)) => {
                 tracing::warn!("popup channel full (max {MAX_POPUP_CHANNEL}); dropping update");
@@ -2517,8 +2668,11 @@ impl PopupSender {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn spawn_popup_thread() -> PopupSender {
+pub fn spawn_popup_thread(appearance: mi_core::config::Appearance) -> PopupSender {
     let (tx, rx) = std::sync::mpsc::sync_channel::<PopupUpdate>(MAX_POPUP_CHANNEL);
+    let appearance = Arc::new(Mutex::new(appearance));
+    #[cfg(target_os = "linux")]
+    let current = appearance.clone();
     let _ = std::thread::Builder::new()
         .name("mi-popup".into())
         .spawn(move || {
@@ -2533,13 +2687,14 @@ pub fn spawn_popup_thread() -> PopupSender {
                         total_bytes,
                         reply,
                     } => {
+                        let mode = *current.lock().unwrap_or_else(|e| e.into_inner());
                         crate::ui::receive_confirm::prompt(
                             peer_label,
                             files_summary,
                             file_count,
                             kind,
                             total_bytes,
-                            reply.deadline,
+                            mode,
                             &reply,
                         );
                     }
@@ -2575,7 +2730,7 @@ pub fn spawn_popup_thread() -> PopupSender {
                 }
             }
         });
-    PopupSender(tx)
+    PopupSender { tx, appearance }
 }
 
 /// Builds a shared `PeerConfirmOfferFn` that routes inbound file offers through the popup thread

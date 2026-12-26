@@ -1,9 +1,11 @@
 //! Linux receive confirmation. The daemon has no GUI event loop, and winit needs
 //! the main thread, so each active request gets a short-lived window process.
 use super::artwork::{self, FileKind};
+use super::theme::{self, palette};
 use crate::{daemon::format_bytes, popup_win32::OfferResponder};
 use anyhow::{Context, Result, ensure};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2, ViewportCommand};
+use mi_core::config::Appearance;
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
@@ -29,6 +31,8 @@ struct Offer {
     kind: FileKind,
     bytes: u64,
     remaining_ms: u64,
+    #[serde(default)]
+    appearance: Appearance,
 }
 
 fn display_text(text: &str) -> String {
@@ -99,9 +103,10 @@ pub(crate) fn prompt(
     count: usize,
     kind: FileKind,
     bytes: u64,
-    deadline: Instant,
+    appearance: Appearance,
     reply: &OfferResponder,
 ) {
+    let deadline = reply.deadline;
     let remaining = deadline.saturating_duration_since(Instant::now());
     if reply.is_closed() || remaining <= ARM_DELAY || count == 0 {
         reply.reply(false);
@@ -114,6 +119,7 @@ pub(crate) fn prompt(
         kind,
         bytes,
         remaining_ms: remaining.as_millis() as u64,
+        appearance,
     };
     let accepted = show_offer(offer, deadline, reply).unwrap_or_else(|err| {
         tracing::warn!("cannot display Linux receive confirmation: {err}");
@@ -157,8 +163,9 @@ pub(crate) fn run_dialog() -> Result<()> {
         TITLE,
         options,
         Box::new(move |cc| {
-            super::install_light_theme_and_fonts(&cc.egui_ctx);
+            let theme = theme::WindowTheme::new(&cc.egui_ctx, offer.appearance);
             Ok(Box::new(Dialog {
+                theme,
                 offer,
                 deadline,
                 armed_at: None,
@@ -174,6 +181,7 @@ pub(crate) fn run_dialog() -> Result<()> {
 }
 
 struct Dialog {
+    theme: theme::WindowTheme,
     offer: Offer,
     deadline: Instant,
     armed_at: Option<Instant>,
@@ -201,9 +209,12 @@ fn action(ui: &mut egui::Ui, origin: Pos2, label: &str, primary: bool, enabled: 
         },
     );
     let hovered = enabled && (response.hovered() || response.has_focus());
+    let colors = palette(ui);
     let color = match (primary, hovered) {
-        (true, true) => Color32::from_rgb(31, 111, 229),
-        (true, false) => Color32::from_rgb(52, 130, 255),
+        (true, true) => colors.link_hover,
+        (true, false) => colors.link,
+        (false, true) if ui.visuals().dark_mode => colors.primary,
+        (false, false) if ui.visuals().dark_mode => colors.secondary,
         (false, true) => Color32::from_gray(89),
         (false, false) => Color32::from_gray(153),
     };
@@ -217,6 +228,8 @@ fn action(ui: &mut egui::Ui, origin: Pos2, label: &str, primary: bool, enabled: 
         FontId::proportional(14.0),
         if enabled {
             color
+        } else if ui.visuals().dark_mode {
+            colors.link.gamma_multiply(0.5)
         } else {
             Color32::from_rgb(151, 192, 255)
         },
@@ -225,6 +238,10 @@ fn action(ui: &mut egui::Ui, origin: Pos2, label: &str, primary: bool, enabled: 
 }
 
 impl eframe::App for Dialog {
+    fn raw_input_hook(&mut self, _: &egui::Context, raw: &mut egui::RawInput) {
+        self.theme.input(raw);
+    }
+
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
     }
@@ -247,10 +264,13 @@ impl eframe::App for Dialog {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
+                let colors = palette(ui);
+                let dark = ui.visuals().dark_mode;
+                let surface = ui.visuals().window_fill;
                 let area = ui.max_rect();
                 let p = area.min;
                 let pos = |x, y| p + Vec2::new(x, y);
-                ui.painter().rect_filled(area, 16.0, Color32::WHITE);
+                ui.painter().rect_filled(area, 16.0, surface);
                 let icon = Rect::from_min_size(pos(16.0, 16.0), Vec2::splat(48.0));
                 self.offer.kind.paint(ui, icon);
                 let badge = Rect::from_min_size(pos(52.0, 52.0), Vec2::splat(16.0));
@@ -271,7 +291,11 @@ impl eframe::App for Dialog {
                     Align2::LEFT_CENTER,
                     title,
                     FontId::proportional(14.0),
-                    Color32::from_gray(51),
+                    if dark {
+                        colors.primary
+                    } else {
+                        Color32::from_gray(51)
+                    },
                 );
                 let sender = if self.offer.peer.is_empty() {
                     "来自其他设备".to_owned()
@@ -286,7 +310,11 @@ impl eframe::App for Dialog {
                     Align2::LEFT_CENTER,
                     sender,
                     FontId::proportional(12.0),
-                    Color32::from_gray(102),
+                    if dark {
+                        colors.secondary
+                    } else {
+                        Color32::from_gray(102)
+                    },
                 );
                 let info = ui.interact(
                     Rect::from_min_max(p, pos(288.0, 76.0)),
@@ -315,7 +343,7 @@ impl eframe::App for Dialog {
                 ui.painter().rect_filled(
                     Rect::from_min_size(pos(0.0, 76.0), Vec2::new(area.width(), 1.0)),
                     0.0,
-                    Color32::from_gray(235),
+                    colors.track,
                 );
                 let accept = action(ui, pos(80.0, 89.0), "接收", true, armed);
                 let reject = action(ui, pos(120.0, 89.0), "拒绝", false, true);
@@ -333,10 +361,12 @@ impl eframe::App for Dialog {
                 if fade > 0.0 || close.has_focus() {
                     let strip = Rect::from_min_max(pos(288.0, 76.0), pos(328.0, 77.0));
                     ui.painter()
-                        .rect_filled(strip, 0.0, Color32::WHITE.gamma_multiply(fade));
+                        .rect_filled(strip, 0.0, surface.gamma_multiply(fade));
                     let alpha = if close.has_focus() { 1.0 } else { fade };
                     let ink = if close.is_pointer_button_down_on() {
                         Color32::from_rgb(255, 51, 65)
+                    } else if dark {
+                        colors.secondary
                     } else {
                         Color32::from_gray(102)
                     };
@@ -366,7 +396,9 @@ impl eframe::App for Dialog {
 }
 
 pub(crate) fn preview() -> Result<()> {
-    let ask = crate::popup_win32::make_confirm_offer_fn(crate::popup_win32::spawn_popup_thread());
+    let ask = crate::popup_win32::make_confirm_offer_fn(crate::popup_win32::spawn_popup_thread(
+        theme::preview_appearance(),
+    ));
     let files = ["旅行照片.jpg", "行程.pdf"].map(|name| mi_core::mishare::FileInfo {
         name: name.into(),
         size: 1_310_720,
@@ -422,14 +454,15 @@ mod tests {
     #[test]
     fn expired_or_abandoned_offers_cannot_open_or_accept_a_dialog() {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let reply = OfferResponder::new(tx);
+        let mut reply = OfferResponder::new(tx);
+        reply.deadline = Instant::now();
         prompt(
             "Phone".into(),
             "photo.jpg".into(),
             1,
             FileKind::Picture,
             1024,
-            Instant::now(),
+            Appearance::Dark,
             &reply,
         );
         reply.reply(true);
@@ -444,7 +477,7 @@ mod tests {
             1,
             FileKind::Picture,
             1024,
-            Instant::now() + Duration::from_secs(60),
+            Appearance::System,
             &reply,
         );
         assert!(reply.is_closed());

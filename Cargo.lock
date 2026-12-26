@@ -2357,6 +2357,7 @@ dependencies = [
  "directories",
  "eframe",
  "egui",
+ "futures-lite",
  "if-addrs",
  "image",
  "mi-core",
@@ -2372,6 +2373,7 @@ dependencies = [
  "tracing-subscriber",
  "tray-icon",
  "uuid",
+ "zbus",
 ]
 
 [[package]]

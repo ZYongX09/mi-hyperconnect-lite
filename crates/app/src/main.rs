@@ -37,7 +37,7 @@ struct Cli {
     #[arg(long)]
     settings: bool,
 
-    /// Open the Light-Mode Send Files window, optionally preloaded with files/folders.
+    /// Open the Send Files window, optionally preloaded with files/folders.
     #[arg(long, num_args = 0..)]
     send_ui: Option<Vec<PathBuf>>,
 
@@ -49,7 +49,7 @@ struct Cli {
     #[arg(long, num_args = 1..)]
     send: Vec<PathBuf>,
 
-    /// Open the standalone Light-Mode Update window (spawned when a newer release is found).
+    /// Open the standalone Update window (spawned when a newer release is found).
     #[arg(long)]
     update_ui: bool,
 
@@ -131,7 +131,10 @@ fn main() -> Result<()> {
         mi_core::common::logging::init_logging_for(log_role, "info");
         AppConfig::load()
     } else {
-        AppConfig::default()
+        AppConfig {
+            appearance: ui::theme::preview_appearance(),
+            ..Default::default()
+        }
     };
 
     if cli.status {
@@ -437,11 +440,14 @@ fn run_daemon_host(config: AppConfig) {
 
     let initial_show_tray = config.show_tray_icon;
     let initial_tray_mode = config.tray_open_mode;
-    let popup_tx = popup_win32::spawn_popup_thread();
+    let popup_tx = popup_win32::spawn_popup_thread(config.appearance);
     let (tray_state_tx, tray_state_rx) =
         std::sync::mpsc::channel::<(bool, mi_core::config::TrayOpenMode)>();
     let (ipc_bcast_tx, _) = tokio::sync::broadcast::channel::<DaemonEvent>(128);
-    let snapshot = Arc::new(std::sync::Mutex::new(ipc::DaemonSnapshot::default()));
+    let snapshot = Arc::new(std::sync::Mutex::new(ipc::DaemonSnapshot {
+        appearance: config.appearance,
+        ..Default::default()
+    }));
     let shutdown_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let bcast_ev = ipc_bcast_tx.clone();
@@ -463,6 +469,7 @@ fn run_daemon_host(config: AppConfig) {
             }
             let _ = bcast_ev.send(ev.clone());
             match ev {
+                DaemonEvent::AppearanceChanged(mode) => popup_ev.set_appearance(*mode),
                 DaemonEvent::TransferUpdated(snap) => {
                     if snap.as_ref().is_none_or(|s| s.show_popup) {
                         let _ = popup_ev.send(popup_win32::PopupUpdate::Transfer(snap.clone()));

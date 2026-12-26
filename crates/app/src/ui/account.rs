@@ -1,6 +1,6 @@
 use super::{
-    BLUE, CARD_BG, DaemonCommand, MiApp, Screen, TEXT_PRIMARY, TEXT_SECONDARY, artwork,
-    centered_link_bar, draw_default_avatar, draw_demo_qr, fit_line, primary_button, soft_button,
+    DaemonCommand, MiApp, Screen, artwork, centered_link_bar, draw_default_avatar, draw_demo_qr,
+    fit_line, palette, primary_button, soft_button,
 };
 use egui::{Align, Align2, Color32, FontId, Layout, Rect, Sense, Ui, Vec2, pos2, vec2};
 
@@ -29,6 +29,7 @@ impl MiApp {
     }
 
     pub(super) fn render_login(&mut self, ui: &mut Ui, ctx: &egui::Context, width: f32) {
+        let colors = palette(ui);
         let account = self.account.as_ref().filter(|_| !self.show_qr_panel);
         let body_w = width.min(400.0);
         ui.with_layout(Layout::top_down(Align::Center), |ui| {
@@ -37,13 +38,13 @@ impl MiApp {
             if let Some(acc) = account {
                 let (icon, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
                 if !artwork::paint(ui, "app", icon) {
-                    super::draw_device_glyph(ui, icon.center(), 4, BLUE, 2.0);
+                    super::draw_device_glyph(ui, icon.center(), 4, colors.link, 2.0);
                 }
                 ui.add_space(10.0);
-                line(ui, "小米账号", 20.0, 28.0, TEXT_PRIMARY);
+                line(ui, "小米账号", 20.0, 28.0, colors.primary);
                 ui.add_space(28.0);
                 let (r, _) = ui.allocate_exact_size(vec2(body_w, 204.0), Sense::hover());
-                ui.painter().rect_filled(r, 20.0, Color32::WHITE);
+                ui.painter().rect_filled(r, 20.0, ui.visuals().window_fill);
                 let avatar =
                     Rect::from_center_size(r.center_top() + vec2(0.0, 54.0), Vec2::splat(68.0));
                 if let Some(tex) = &self.avatar_tex {
@@ -66,14 +67,14 @@ impl MiApp {
                     }
                 );
                 for (text, y, size, color) in [
-                    (acc.display_name(), 114.0, 18.0, TEXT_PRIMARY),
+                    (acc.display_name(), 114.0, 18.0, colors.primary),
                     (
                         format!("小米账号 ID：{}", acc.user_id),
                         141.0,
                         13.0,
-                        TEXT_SECONDARY,
+                        colors.secondary,
                     ),
-                    (state, 175.0, 13.0, BLUE),
+                    (state, 175.0, 13.0, colors.link),
                 ] {
                     ui.painter().text(
                         r.center_top() + vec2(0.0, y),
@@ -84,16 +85,16 @@ impl MiApp {
                     );
                 }
             } else {
-                line(ui, "扫码登录", 20.0, 30.0, TEXT_PRIMARY);
+                line(ui, "扫码登录", 20.0, 30.0, colors.primary);
                 ui.add_space(12.0);
                 line(
                     ui,
                     "请在小米手机或平板的「设置」中",
                     14.0,
                     19.0,
-                    TEXT_SECONDARY,
+                    colors.secondary,
                 );
-                line(ui, "打开「小米账号」并扫一扫", 14.0, 19.0, TEXT_SECONDARY);
+                line(ui, "打开「小米账号」并扫一扫", 14.0, 19.0, colors.secondary);
                 ui.add_space(20.0);
                 let side = width.min(220.0);
                 if let Some(tex) = &self.qr_tex {
@@ -109,18 +110,18 @@ impl MiApp {
                     draw_demo_qr(ui, side);
                 } else {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
-                    ui.painter().rect_filled(r, 12.0, Color32::WHITE);
+                    ui.painter().rect_filled(r, 12.0, ui.visuals().window_fill);
                     let mark =
                         Rect::from_center_size(r.center() - vec2(0.0, 12.0), Vec2::splat(64.0));
                     if !artwork::paint(ui, "app", mark) {
-                        super::draw_device_glyph(ui, mark.center(), 1, BLUE, 2.0);
+                        super::draw_device_glyph(ui, mark.center(), 1, colors.link, 2.0);
                     }
                     ui.painter().text(
                         r.center() + vec2(0.0, 42.0),
                         Align2::CENTER_CENTER,
                         "点击下方按钮获取二维码",
                         FontId::proportional(13.0),
-                        TEXT_SECONDARY,
+                        colors.secondary,
                     );
                 }
                 ui.add_space(10.0);
@@ -129,7 +130,7 @@ impl MiApp {
                 } else {
                     &self.qr_status
                 };
-                line(ui, status, 12.0, 20.0, TEXT_SECONDARY);
+                line(ui, status, 12.0, 20.0, colors.secondary);
             }
         });
         ui.add_space(16.0);
@@ -192,24 +193,25 @@ impl MiApp {
                 "轻量版仅使用扫码登录，凭据保存在本机",
                 12.0,
                 20.0,
-                TEXT_SECONDARY,
+                colors.secondary,
             );
         });
     }
 
     pub(super) fn render_launch(&mut self, ui: &mut Ui, ctx: &egui::Context, width: f32) {
+        let colors = palette(ui);
         let (hero, _) = ui.allocate_exact_size(vec2(width, 146.0), Sense::hover());
         let image = Rect::from_center_size(hero.center(), vec2(276.0, 144.6));
         if !artwork::paint(ui, "intro", image) {
-            super::draw_device_glyph(ui, image.center(), 4, BLUE, 3.6);
+            super::draw_device_glyph(ui, image.center(), 4, colors.link, 3.6);
         }
-        line(ui, "准备就绪", 22.0, 34.0, TEXT_PRIMARY);
+        line(ui, "准备就绪", 22.0, 34.0, colors.primary);
         line(
             ui,
             "窗口关闭后，互联服务将在后台运行",
             13.0,
             24.0,
-            TEXT_SECONDARY,
+            colors.secondary,
         );
         ui.add_space(22.0);
         let rows = [
@@ -248,14 +250,14 @@ impl MiApp {
             ),
         ];
         let (card, _) = ui.allocate_exact_size(vec2(width, 168.0), Sense::hover());
-        ui.painter().rect_filled(card, 12.0, CARD_BG);
+        ui.painter().rect_filled(card, 12.0, colors.card);
         for (i, (k, v)) in rows.into_iter().enumerate() {
             let r = Rect::from_min_size(card.min + vec2(0.0, i as f32 * 42.0), vec2(width, 42.0))
                 .shrink2(vec2(16.0, 0.0));
             if i > 0 {
                 ui.painter().line_segment(
                     [r.left_top(), r.right_top()],
-                    egui::Stroke::new(1.0_f32, super::DIVIDER),
+                    egui::Stroke::new(1.0_f32, colors.divider),
                 );
             }
             ui.painter().text(
@@ -263,14 +265,14 @@ impl MiApp {
                 Align2::LEFT_CENTER,
                 k,
                 FontId::proportional(13.0),
-                TEXT_PRIMARY,
+                colors.primary,
             );
             ui.painter().text(
                 r.right_center(),
                 Align2::RIGHT_CENTER,
                 fit_line(ui, &v, r.width() - 100.0, 13.0),
                 FontId::proportional(13.0),
-                TEXT_SECONDARY,
+                colors.secondary,
             );
             ui.interact(r, ui.id().with(("summary", i)), Sense::hover())
                 .on_hover_text(v);

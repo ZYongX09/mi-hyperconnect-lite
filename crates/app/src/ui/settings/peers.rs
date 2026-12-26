@@ -1,7 +1,4 @@
-use super::{
-    BLUE, CARD_BG, DIVIDER, MiApp, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, artwork, fit_line,
-    group, heading, link, options,
-};
+use super::{MiApp, artwork, fit_line, group, heading, link, options, palette, segments};
 use crate::ui::SettingsSubPage;
 use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, vec2};
 use mi_core::{
@@ -75,33 +72,33 @@ fn targets(
 }
 
 pub(super) fn details(ui: &Ui, row: Rect, title: &str, value: &str) -> bool {
+    let colors = palette(ui);
     let resp = ui
         .interact(row, ui.id().with(title), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.hovered() || resp.has_focus() {
-        ui.painter()
-            .rect_filled(row, 10.0, Color32::from_black_alpha(9));
+        ui.painter().rect_filled(row, 10.0, colors.hover);
     }
     ui.painter().text(
         row.left_center() + vec2(16.0, 0.0),
         Align2::LEFT_CENTER,
         title,
         FontId::proportional(13.0),
-        TEXT_PRIMARY,
+        colors.primary,
     );
     ui.painter().text(
         row.right_center() - vec2(38.0, 0.0),
         Align2::RIGHT_CENTER,
         fit_line(ui, value, (row.width() - 166.0).max(44.0), 12.0),
         FontId::proportional(12.0),
-        TEXT_SECONDARY,
+        colors.secondary,
     );
     artwork::glyph(
         ui,
         "chevron-right",
         row.right_center() - vec2(22.0, 0.0),
         16.0,
-        TEXT_MUTED,
+        colors.muted,
         "›",
     );
     resp.clicked()
@@ -109,6 +106,7 @@ pub(super) fn details(ui: &Ui, row: Rect, title: &str, value: &str) -> bool {
 
 impl MiApp {
     pub(super) fn detail_header(&mut self, ui: &Ui, rect: Rect) {
+        let colors = palette(ui);
         let title = match self.settings_sub_page {
             SettingsSubPage::ClipboardSync => "剪贴板同步范围",
             SettingsSubPage::LanPcTransfer => "局域网电脑互传",
@@ -120,15 +118,15 @@ impl MiApp {
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text("返回互联设置");
         if response.hovered() {
-            ui.painter().circle_filled(back.center(), 15.0, CARD_BG);
+            ui.painter().circle_filled(back.center(), 15.0, colors.card);
         }
-        artwork::glyph(ui, "chevron-left", back.center(), 20.0, TEXT_PRIMARY, "‹");
+        artwork::glyph(ui, "chevron-left", back.center(), 20.0, colors.primary, "‹");
         ui.painter().text(
             rect.left_center() + vec2(38.0, 0.0),
             Align2::LEFT_CENTER,
             title,
             FontId::proportional(22.0),
-            TEXT_PRIMARY,
+            colors.primary,
         );
         if response.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.settings_sub_page = SettingsSubPage::Main;
@@ -137,6 +135,7 @@ impl MiApp {
     }
 
     pub(super) fn clipboard_settings(&mut self, ui: &mut Ui) -> bool {
+        let colors = palette(ui);
         let mut dirty = options(
             ui,
             &mut [
@@ -157,21 +156,14 @@ impl MiApp {
         );
         ui.add_space(18.0);
         heading(ui, "同步范围");
-        let card = group(ui, 44.0).shrink(4.0);
-        let (all, selected) = card.split_left_right_at_fraction(0.5);
-        for (r, mode, title) in [
-            (all, ClipboardSyncMode::All, "所有设备"),
-            (selected, ClipboardSyncMode::AllowList, "仅指定设备"),
-        ] {
-            let active = self.config.clipboard_sync_mode == mode;
-            if active {
-                ui.painter().rect_filled(r, 9.0, Color32::WHITE);
-            }
-            if link(ui, r, title, if active { BLUE } else { TEXT_SECONDARY }) && !active {
-                self.config.clipboard_sync_mode = mode;
-                dirty = true;
-            }
-        }
+        dirty |= segments(
+            ui,
+            &mut self.config.clipboard_sync_mode,
+            &[
+                (ClipboardSyncMode::All, "所有设备"),
+                (ClipboardSyncMode::AllowList, "仅指定设备"),
+            ],
+        );
         ui.add_space(8.0);
         let restricted = self.config.clipboard_sync_mode == ClipboardSyncMode::AllowList;
         let tip = if !restricted {
@@ -181,7 +173,7 @@ impl MiApp {
         } else {
             "只与勾选的设备双向同步。离线设备可取消选择。"
         };
-        ui.label(egui::RichText::new(tip).size(12.0).color(TEXT_SECONDARY));
+        ui.label(egui::RichText::new(tip).size(12.0).color(colors.secondary));
         if !restricted {
             return dirty;
         }
@@ -197,17 +189,17 @@ impl MiApp {
             Align2::LEFT_CENTER,
             format!("已选 {} 台", self.config.clipboard_target_peers.len()),
             FontId::proportional(13.0),
-            TEXT_SECONDARY,
+            colors.secondary,
         );
         let action =
             |dx, w| Rect::from_center_size(bar.right_center() - vec2(dx, 0.0), vec2(w, 26.0));
-        if link(ui, action(108.0, 76.0), "全选在线", BLUE) {
+        if link(ui, action(108.0, 76.0), "全选在线", colors.link) {
             for entry in entries.iter().filter(|t| t.connected) {
                 entry.set_selected(&mut self.config.clipboard_target_peers, true);
             }
             dirty = true;
         }
-        if link(ui, action(36.0, 58.0), "清空", BLUE) {
+        if link(ui, action(36.0, 58.0), "清空", colors.link) {
             self.config.clipboard_target_peers.clear();
             dirty = true;
         }
@@ -218,7 +210,7 @@ impl MiApp {
                 Align2::CENTER_CENTER,
                 "尚未发现设备，请检查局域网连接",
                 FontId::proportional(13.0),
-                TEXT_SECONDARY,
+                colors.secondary,
             );
         }
         for entry in entries {
@@ -248,12 +240,12 @@ impl MiApp {
                 icon,
                 Rect::from_center_size(center, Vec2::splat(30.0)),
                 if entry.device_type == 0 {
-                    TEXT_SECONDARY
+                    colors.secondary
                 } else {
                     Color32::WHITE
                 },
             ) {
-                crate::ui::draw_device_glyph(ui, center, entry.device_type, TEXT_SECONDARY, 1.0);
+                crate::ui::draw_device_glyph(ui, center, entry.device_type, colors.secondary, 1.0);
             }
             let pos = row.left_center() + vec2(56.0, 0.0);
             ui.painter().text(
@@ -261,7 +253,7 @@ impl MiApp {
                 Align2::LEFT_CENTER,
                 fit_line(ui, &entry.name, row.width() - 102.0, 13.0),
                 FontId::proportional(13.0),
-                TEXT_PRIMARY,
+                colors.primary,
             );
             let status = if entry.connected {
                 "已连接"
@@ -275,12 +267,13 @@ impl MiApp {
                 Align2::LEFT_CENTER,
                 status,
                 FontId::proportional(11.0),
-                TEXT_MUTED,
+                colors.muted,
             );
             let marker =
                 Rect::from_center_size(row.right_center() - vec2(24.0, 0.0), Vec2::splat(20.0));
             if on {
-                ui.painter().circle_filled(marker.center(), 10.0, BLUE);
+                ui.painter()
+                    .circle_filled(marker.center(), 10.0, colors.accent);
                 artwork::glyph(ui, "check", marker.center(), 15.0, Color32::WHITE, "✓");
             } else {
                 ui.painter().rect_stroke(
@@ -289,7 +282,9 @@ impl MiApp {
                     Stroke::new(
                         1.5_f32,
                         if resp.hovered() {
-                            BLUE
+                            colors.link
+                        } else if ui.visuals().dark_mode {
+                            colors.muted
                         } else {
                             Color32::from_gray(184)
                         },
@@ -310,6 +305,7 @@ impl MiApp {
     }
 
     pub(super) fn pc_settings(&mut self, ui: &mut Ui) -> bool {
+        let colors = palette(ui);
         heading(ui, "实验性功能");
         let dirty = options(
             ui,
@@ -361,7 +357,7 @@ impl MiApp {
             if i > 0 {
                 ui.painter().line_segment(
                     [row.left_top(), row.right_top()],
-                    Stroke::new(1.0_f32, DIVIDER),
+                    Stroke::new(1.0_f32, colors.divider),
                 );
             }
             ui.painter().text(
@@ -369,18 +365,18 @@ impl MiApp {
                 Align2::LEFT_CENTER,
                 title,
                 FontId::proportional(13.0),
-                TEXT_PRIMARY,
+                colors.primary,
             );
             ui.painter().text(
                 row.right_center(),
                 Align2::RIGHT_CENTER,
                 value,
                 FontId::proportional(12.0),
-                TEXT_SECONDARY,
+                colors.secondary,
             );
         }
         ui.add_space(18.0);
-        ui.label(egui::RichText::new("两台电脑登录同一小米账号并接入同一局域网后，可在发送窗口选择对方。电脑之间只走局域网，不切换 Wi-Fi。关闭会停止电脑监听和广播，断开电脑会话，不关闭手机互传。").size(13.0).color(TEXT_SECONDARY));
+        ui.label(egui::RichText::new("两台电脑登录同一小米账号并接入同一局域网后，可在发送窗口选择对方。电脑之间只走局域网，不切换 Wi-Fi。关闭会停止电脑监听和广播，断开电脑会话，不关闭手机互传。").size(13.0).color(colors.secondary));
         dirty
     }
 }

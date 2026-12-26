@@ -1,4 +1,4 @@
-//! Native Win32 window drag & Windows 11 DWM rounded corners (zero new crates).
+//! Native Win32 window drag, DWM frame colors and rounded corners (zero new crates).
 //! Bypasses winit 0.30's async PostMessageW(&stack_points) dragging issue.
 
 #[cfg(target_os = "windows")]
@@ -37,22 +37,31 @@ mod imp {
 
     const WM_NCLBUTTONDOWN: u32 = 0x00A1;
     const HTCAPTION: usize = 2;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
     const DWMWCP_ROUND: u32 = 2;
     const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
+    const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
     const SW_RESTORE: i32 = 9;
     const SW_SHOW: i32 = 5;
 
+    #[link(name = "dwmapi")]
     unsafe extern "system" {
-        fn ReleaseCapture() -> i32;
-        fn GetCursorPos(lp_point: *mut Point) -> i32;
-        fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
         fn DwmSetWindowAttribute(
             hwnd: isize,
             dw_attribute: u32,
             pv_attribute: *const core::ffi::c_void,
             cb_attribute: u32,
         ) -> i32;
+    }
+
+    unsafe extern "system" {
+        fn ReleaseCapture() -> i32;
+        fn GetCursorPos(lp_point: *mut Point) -> i32;
+        fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
         fn FindWindowW(class_name: *const u16, window_name: *const u16) -> isize;
         fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
         fn SetForegroundWindow(hwnd: isize) -> i32;
@@ -279,26 +288,36 @@ mod imp {
         }
     }
 
-    pub fn apply_rounded_corners(frame: &Frame) {
-        if let Some(hwnd) = extract_hwnd(frame) {
-            let pref: u32 = DWMWCP_ROUND;
-            // COLORREF is 0x00BBGGRR for #CBD5E1 (203, 213, 225)
-            let border: u32 = 0x00E1D5CB;
-            // SAFETY: `hwnd` comes from live `eframe::Frame`; attribute pointers match `size_of::<u32>()`.
-            unsafe {
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_WINDOW_CORNER_PREFERENCE,
-                    (&pref as *const u32).cast(),
-                    core::mem::size_of::<u32>() as u32,
-                );
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_BORDER_COLOR,
-                    (&border as *const u32).cast(),
-                    core::mem::size_of::<u32>() as u32,
-                );
-            }
+    pub fn apply_window_theme(frame: &Frame, native_titlebar: bool, dark: bool) {
+        let Some(hwnd) = extract_hwnd(frame) else {
+            return;
+        };
+        // SAFETY: the live frame owns this HWND; all attributes below take one DWORD.
+        let set = |key, value: u32| unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                key,
+                (&value as *const u32).cast(),
+                core::mem::size_of::<u32>() as u32,
+            )
+        };
+        if set(DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(dark)) < 0 {
+            set(DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, u32::from(dark));
+        }
+        // DWM uses COLORREF (0x00BBGGRR), not RGB.
+        if native_titlebar {
+            set(
+                DWMWA_CAPTION_COLOR,
+                if dark { 0x001B1716 } else { 0x00FFFFFF },
+            );
+            set(DWMWA_TEXT_COLOR, if dark { 0x00F8F4F3 } else { 0x00281F1C });
+            set(DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT);
+        } else {
+            set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
+            set(
+                DWMWA_BORDER_COLOR,
+                if dark { 0x00413938 } else { 0x00E1D5CB },
+            );
         }
     }
 
@@ -318,7 +337,7 @@ mod imp {
 
 #[cfg(target_os = "windows")]
 pub use imp::{
-    apply_rounded_corners, attach_parent_console, begin_drag, clamp_pos_to_virtual_screen,
+    apply_window_theme, attach_parent_console, begin_drag, clamp_pos_to_virtual_screen,
     enable_dpi_awareness, focus_existing_window_by_title, primary_work_area_logical_size,
     window_work_area_logical_size,
 };
@@ -342,7 +361,7 @@ pub fn clamp_pos_to_virtual_screen(pos: [f32; 2], _win_w: f32, _win_h: f32) -> O
 pub fn enable_dpi_awareness() {}
 
 #[cfg(not(target_os = "windows"))]
-pub fn apply_rounded_corners(_frame: &eframe::Frame) {}
+pub fn apply_window_theme(_frame: &eframe::Frame, _native_titlebar: bool, _dark: bool) {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn attach_parent_console() {}

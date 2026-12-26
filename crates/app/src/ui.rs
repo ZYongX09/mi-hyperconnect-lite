@@ -30,26 +30,8 @@ pub(crate) mod receive_confirm;
 mod send;
 mod settings;
 
-const WIN_BG: Color32 = Color32::WHITE;
-const OUTER_BORDER: Color32 = Color32::from_black_alpha(20);
-const CARD_BG: Color32 = Color32::from_gray(245);
-const CARD_BORDER: Color32 = Color32::from_gray(236);
-const STEP_TRACK_BG: Color32 = Color32::from_gray(235);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(28, 31, 40);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(99, 104, 120);
-const TEXT_MUTED: Color32 = Color32::from_gray(116);
-const BLUE: Color32 = Color32::from_rgb(52, 130, 255);
-const BLUE_HOVER: Color32 = Color32::from_rgb(31, 111, 229);
-const BLUE_LINK: Color32 = BLUE;
-const GREEN_TEXT: Color32 = Color32::from_rgb(21, 128, 61);
-const GREEN_BG: Color32 = Color32::from_rgb(230, 247, 237);
-const GREEN_BORDER: Color32 = Color32::from_rgb(187, 230, 204);
-const AMBER: Color32 = Color32::from_rgb(180, 83, 9);
-const RED: Color32 = Color32::from_rgb(250, 56, 46);
-const BTN_SOFT_BG: Color32 = Color32::from_gray(240);
-const BTN_SOFT_HOVER: Color32 = Color32::from_gray(231);
-const TOGGLE_OFF: Color32 = Color32::from_gray(231);
-const DIVIDER: Color32 = Color32::from_black_alpha(13);
+pub(crate) mod theme;
+use theme::{WindowTheme, palette};
 
 const WIN_W: f32 = 748.0;
 const WIN_H_LOGIN: f32 = 608.0;
@@ -236,12 +218,12 @@ pub struct MiApp {
     dir_check_gen: u64,
     dir_check_due_at: Option<std::time::Instant>,
     dir_check_started_at: Option<std::time::Instant>,
-    rounded_applied: bool,
+    theme: WindowTheme,
     window_visible: Arc<AtomicBool>,
     update_checking: bool,
     update_check_manual: bool,
     update_check_rx: Option<std::sync::mpsc::Receiver<Result<CheckOutcome, String>>>,
-    update_status_banner: Option<(String, Color32, std::time::Instant)>,
+    update_status_banner: Option<(String, Severity, std::time::Instant)>,
     update_available: Option<ReleaseInfo>,
 }
 
@@ -254,7 +236,7 @@ impl MiApp {
         initial_send_files: Vec<PathBuf>,
         send_mode: SendUiMode,
     ) -> Self {
-        install_light_theme_and_fonts(&cc.egui_ctx);
+        let theme = WindowTheme::new(&cc.egui_ctx, config.appearance);
         let preview_mode = preview_step.is_some();
         let mut config = config;
         if preview_mode {
@@ -340,7 +322,7 @@ impl MiApp {
                 }
                 Err(e) => {
                     tracing::warn!("IPC unavailable, falling back to in-process daemon: {e:#}");
-                    let popup_tx = crate::popup_win32::spawn_popup_thread();
+                    let popup_tx = crate::popup_win32::spawn_popup_thread(config.appearance);
                     let popup_sink = popup_tx.clone();
                     let confirm_fn = crate::popup_win32::make_confirm_offer_fn(popup_tx);
                     // Non-primary fallback: skip destructive P2P/partial startup cleanup,
@@ -349,6 +331,9 @@ impl MiApp {
                         config.clone(),
                         false,
                         move |ev: &DaemonEvent| match ev {
+                            DaemonEvent::AppearanceChanged(mode) => {
+                                popup_sink.set_appearance(*mode)
+                            }
                             DaemonEvent::TransferUpdated(snap) => {
                                 if snap.as_ref().is_none_or(|s| s.show_popup) {
                                     let _ = popup_sink.send(
@@ -506,7 +491,7 @@ impl MiApp {
             dir_check_gen,
             dir_check_due_at: None,
             dir_check_started_at,
-            rounded_applied: false,
+            theme,
             window_visible,
             update_checking: false,
             update_check_manual: false,
@@ -808,6 +793,12 @@ impl MiApp {
                 DaemonEvent::QrStatus(s) => self.qr_status = s,
                 DaemonEvent::DevicesUpdated(list) => self.devices = list,
                 DaemonEvent::DiscoveryRefreshing(active) => self.refreshing = active,
+                DaemonEvent::AppearanceChanged(mode) => {
+                    if self.config.appearance != mode {
+                        self.config.appearance = mode;
+                        self.theme.select(ctx, mode);
+                    }
+                }
                 DaemonEvent::ConnectedPeersUpdated(keys) => self.connected_peers = keys,
                 DaemonEvent::AppendSendFiles(paths) => {
                     // External appends (e.g. Explorer right-click) are kept
@@ -969,6 +960,7 @@ impl MiApp {
     }
 
     fn render_modals(&mut self, ctx: &egui::Context) {
+        let colors = theme::colors_for(ctx.theme());
         let star_modal_visible = self.show_star_prompt && self.send_result_overlay.is_none();
         if self.show_devices_modal
             || self.show_logs_modal
@@ -982,11 +974,8 @@ impl MiApp {
                 .show(ctx, |ui| {
                     let rect = ctx.screen_rect();
                     ui.allocate_exact_size(rect.size(), Sense::click());
-                    ui.painter().rect_filled(
-                        rect,
-                        CornerRadius::same(14),
-                        Color32::from_black_alpha(51),
-                    );
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(14), colors.scrim);
                 });
         }
         if self.show_devices_modal {
@@ -1003,7 +992,7 @@ impl MiApp {
                         ui.label(
                             RichText::new(&self.session_status)
                                 .size(12.0)
-                                .color(TEXT_MUTED),
+                                .color(colors.muted),
                         );
                         let label = if self.refreshing {
                             "扫描中…"
@@ -1021,7 +1010,7 @@ impl MiApp {
                                 "暂未发现设备，请确保与手机/平板同一局域网并登录同一小米账号。",
                             )
                             .size(12.0)
-                            .color(TEXT_MUTED),
+                            .color(colors.muted),
                         );
                     } else {
                         for ep in self.devices.clone() {
@@ -1035,9 +1024,9 @@ impl MiApp {
                                     ))
                                     .size(12.5)
                                     .color(if is_conn {
-                                        GREEN_TEXT
+                                        colors.success
                                     } else {
-                                        TEXT_PRIMARY
+                                        colors.primary
                                     }),
                                 );
                                 if soft_button(ui, "连接", Vec2::new(48.0, 24.0)).clicked()
@@ -1061,12 +1050,16 @@ impl MiApp {
                         ui.label(
                             RichText::new(format!("{} · {}", tr.status, tr.filename))
                                 .size(12.0)
-                                .color(if tr.failed { RED } else { TEXT_PRIMARY }),
+                                .color(if tr.failed {
+                                    colors.error
+                                } else {
+                                    colors.primary
+                                }),
                         );
                         ui.add(egui::ProgressBar::new(ratio).fill(if tr.failed {
-                            RED
+                            colors.error
                         } else {
-                            BLUE
+                            colors.link
                         }));
                         if tr.failed
                             && soft_button(ui, "解析日志定位原因", Vec2::new(124.0, 26.0)).clicked()
@@ -1095,7 +1088,7 @@ impl MiApp {
                         .max_height(206.0)
                         .show(ui, |ui| {
                             for line in self.logs.iter().rev() {
-                                ui.label(RichText::new(line).size(11.5).color(TEXT_SECONDARY));
+                                ui.label(RichText::new(line).size(11.5).color(colors.secondary));
                             }
                         });
                     ui.separator();
@@ -1136,12 +1129,12 @@ impl MiApp {
                         ui.add_space(120.0);
                         ui.vertical_centered(|ui| {
                             if self.diag_rx.is_some() {
-                                ui.add(egui::Spinner::new().size(24.0).color(BLUE));
+                                ui.add(egui::Spinner::new().size(24.0).color(colors.link));
                                 ui.add_space(10.0);
                                 ui.label(
                                     RichText::new("正在后台分析日志与网络环境，请稍候…")
                                         .size(12.5)
-                                        .color(TEXT_SECONDARY),
+                                        .color(colors.secondary),
                                 );
                             } else {
                                 let msg = if self.diag_timed_out {
@@ -1149,7 +1142,7 @@ impl MiApp {
                                 } else {
                                     "未能生成诊断报告，请重试。"
                                 };
-                                ui.label(RichText::new(msg).size(12.5).color(TEXT_SECONDARY));
+                                ui.label(RichText::new(msg).size(12.5).color(colors.secondary));
                                 ui.add_space(10.0);
                                 if soft_button(ui, "重新解析", Vec2::new(88.0, 28.0)).clicked() {
                                     reanalyze = true;
@@ -1159,9 +1152,9 @@ impl MiApp {
                     }
                     if let Some(report) = &self.diag_report {
                         let (badge_bg, badge_fg) = match report.overall {
-                            Severity::Ok => (GREEN_BG, GREEN_TEXT),
-                            Severity::Warn => (Color32::from_rgb(254, 243, 199), AMBER),
-                            Severity::Error => (Color32::from_rgb(254, 226, 226), RED),
+                            Severity::Ok => (colors.success_bg, colors.success),
+                            Severity::Warn => (colors.warning_bg, colors.warning),
+                            Severity::Error => (colors.error_bg, colors.error),
                         };
                         ui.horizontal(|ui| {
                             Frame::new()
@@ -1183,7 +1176,7 @@ impl MiApp {
                                     report.log_size_bytes / 1024
                                 ))
                                 .size(11.5)
-                                .color(TEXT_MUTED),
+                                .color(colors.muted),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if soft_button(ui, "重新解析", Vec2::new(72.0, 26.0)).clicked() {
@@ -1203,14 +1196,14 @@ impl MiApp {
                                 report.stats.tcp_timeout_count,
                             ))
                             .size(11.0)
-                            .color(TEXT_SECONDARY),
+                            .color(colors.secondary),
                         );
                         ui.separator();
                         egui::ScrollArea::vertical().max_height(report_height).show(ui, |ui| {
                             if report.issues.is_empty() {
                                 Frame::new()
-                                    .fill(GREEN_BG)
-                                    .stroke(Stroke::new(1.0_f32, GREEN_BORDER))
+                                    .fill(colors.success_bg)
+                                    .stroke(Stroke::new(1.0_f32, colors.success_border))
                                     .corner_radius(CornerRadius::same(12))
                                     .inner_margin(Margin::same(12))
                                     .show(ui, |ui| {
@@ -1219,28 +1212,28 @@ impl MiApp {
                                             RichText::new("近期日志未检测到典型传输错误。")
                                                 .size(12.5)
                                                 .strong()
-                                                .color(GREEN_TEXT),
+                                                .color(colors.success),
                                         );
                                         ui.label(
                                             RichText::new("如刚刚传输失败，请先复现一次后点击右上角「重新解析」。")
                                                 .size(11.5)
-                                                .color(TEXT_SECONDARY),
+                                                .color(colors.secondary),
                                         );
                                     });
                             } else {
                                 for issue in &report.issues {
                                     let (bg, border, title_fg) = match issue.severity {
                                         Severity::Error => (
-                                            Color32::from_rgb(254, 242, 242),
-                                            Color32::from_rgb(254, 202, 202),
-                                            RED,
+                                            colors.error_bg,
+                                            colors.error_border,
+                                            colors.error,
                                         ),
                                         Severity::Warn => (
-                                            Color32::from_rgb(255, 251, 235),
-                                            Color32::from_rgb(253, 230, 138),
-                                            AMBER,
+                                            colors.warning_bg,
+                                            colors.warning_border,
+                                            colors.warning,
                                         ),
-                                        Severity::Ok => (GREEN_BG, GREEN_BORDER, GREEN_TEXT),
+                                        Severity::Ok => (colors.success_bg, colors.success_border, colors.success),
                                     };
                                     Frame::new()
                                         .fill(bg)
@@ -1262,19 +1255,19 @@ impl MiApp {
                                                 ui.label(
                                                     RichText::new(diagnostics::redact_sensitive(&issue.evidence))
                                                         .size(10.5)
-                                                        .color(TEXT_MUTED),
+                                                        .color(colors.muted),
                                                 );
                                             }
                                             ui.add_space(2.0);
                                             ui.label(
                                                 RichText::new(format!("原因：{}", issue.cause))
                                                     .size(11.0)
-                                                    .color(TEXT_PRIMARY),
+                                                    .color(colors.primary),
                                             );
                                             ui.label(
                                                 RichText::new(format!("建议：{}", issue.suggestion))
                                                     .size(11.0)
-                                                    .color(TEXT_SECONDARY),
+                                                    .color(colors.secondary),
                                             );
                                         });
                                     ui.add_space(6.0);
@@ -1283,20 +1276,20 @@ impl MiApp {
                             if !report.env_notes.is_empty() {
                                 ui.add_space(2.0);
                                 Frame::new()
-                                    .fill(CARD_BG)
-                                    .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                                    .fill(colors.card)
+                                    .stroke(Stroke::new(1.0_f32, colors.border))
                                     .corner_radius(CornerRadius::same(10))
                                     .inner_margin(Margin::same(9))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         ui.label(
-                                            RichText::new("环境检查").size(11.5).strong().color(TEXT_PRIMARY),
+                                            RichText::new("环境检查").size(11.5).strong().color(colors.primary),
                                         );
                                         for note in &report.env_notes {
                                             ui.label(
                                                 RichText::new(format!("• {}", diagnostics::redact_sensitive(note)))
                                                     .size(11.0)
-                                                    .color(TEXT_SECONDARY),
+                                                    .color(colors.secondary),
                                             );
                                         }
                                     });
@@ -1349,8 +1342,8 @@ impl MiApp {
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .frame(
                     Frame::new()
-                        .fill(WIN_BG)
-                        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                        .fill(colors.window)
+                        .stroke(Stroke::new(1.0_f32, colors.border))
                         .corner_radius(CornerRadius::same(16))
                         .inner_margin(Margin::same(20)),
                 )
@@ -1367,7 +1360,7 @@ impl MiApp {
                     let close_resp = ui
                         .interact(close_rect, ui.id().with("star_prompt_close"), Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    artwork::glyph(ui,"x",close_rect.center(),16.0,if close_resp.hovered() {TEXT_PRIMARY} else {TEXT_MUTED},"×");
+                    artwork::glyph(ui,"x",close_rect.center(),16.0,if close_resp.hovered() {colors.primary} else {colors.muted},"×");
                     if close_resp.clicked() {
                         snooze = true;
                     }
@@ -1376,7 +1369,7 @@ impl MiApp {
                             RichText::new("如果觉得好用，就点一个 Star")
                                 .size(16.0)
                                 .strong()
-                                .color(TEXT_PRIMARY),
+                                .color(colors.primary),
                         );
                         ui.add_space(10.0);
                         ui.label(
@@ -1385,7 +1378,7 @@ impl MiApp {
                                 self.config.send_success_count.max(STAR_PROMPT_THRESHOLD)
                             ))
                             .size(12.0)
-                            .color(TEXT_SECONDARY),
+                            .color(colors.secondary),
                         );
                     });
                     ui.add_space(20.0);
@@ -1426,7 +1419,7 @@ impl MiApp {
         if self.preview_mode {
             self.update_status_banner = Some((
                 "预览模式不检查更新".into(),
-                TEXT_SECONDARY,
+                Severity::Ok,
                 std::time::Instant::now() + UPDATE_UP_TO_DATE_DURATION,
             ));
             return;
@@ -1471,7 +1464,7 @@ impl MiApp {
             if manual {
                 self.update_status_banner = Some((
                     "检查失败，点击重试".into(),
-                    AMBER,
+                    Severity::Warn,
                     std::time::Instant::now() + UPDATE_ERROR_BANNER_DURATION,
                 ));
             }
@@ -1507,7 +1500,7 @@ impl MiApp {
                                 self.push_log(format!("打开更新窗口失败：{err:#}"));
                                 self.update_status_banner = Some((
                                     "打开更新窗口失败".into(),
-                                    AMBER,
+                                    Severity::Warn,
                                     std::time::Instant::now() + UPDATE_ERROR_BANNER_DURATION,
                                 ));
                                 ctx.request_repaint_after(UPDATE_ERROR_BANNER_DURATION);
@@ -1519,7 +1512,7 @@ impl MiApp {
                             if manual {
                                 self.update_status_banner = Some((
                                     "已是最新版本".into(),
-                                    GREEN_TEXT,
+                                    Severity::Ok,
                                     std::time::Instant::now() + UPDATE_UP_TO_DATE_DURATION,
                                 ));
                                 ctx.request_repaint_after(UPDATE_UP_TO_DATE_DURATION);
@@ -1530,7 +1523,7 @@ impl MiApp {
                             if manual {
                                 self.update_status_banner = Some((
                                     "检查失败，点击重试".into(),
-                                    AMBER,
+                                    Severity::Warn,
                                     std::time::Instant::now() + UPDATE_ERROR_BANNER_DURATION,
                                 ));
                                 ctx.request_repaint_after(UPDATE_ERROR_BANNER_DURATION);
@@ -1548,7 +1541,7 @@ impl MiApp {
                     if self.update_check_manual {
                         self.update_status_banner = Some((
                             "检查失败，点击重试".into(),
-                            AMBER,
+                            Severity::Warn,
                             std::time::Instant::now() + UPDATE_ERROR_BANNER_DURATION,
                         ));
                     }
@@ -1559,19 +1552,26 @@ impl MiApp {
     }
 
     fn render_check_update_footer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
+        let colors = palette(ui);
         let (label, color, can_click, opens_existing) = if self.update_checking {
-            ("正在检查更新…".to_owned(), TEXT_MUTED, false, false)
-        } else if let Some((ref text, col, _)) = self.update_status_banner {
-            (text.clone(), col, text != "已是最新版本", false)
+            ("正在检查更新…".to_owned(), colors.muted, false, false)
+        } else if let Some((ref text, level, _)) = self.update_status_banner {
+            let color = match level {
+                Severity::Ok if self.preview_mode => colors.secondary,
+                Severity::Ok => colors.success,
+                Severity::Warn => colors.warning,
+                Severity::Error => colors.error,
+            };
+            (text.clone(), color, text != "已是最新版本", false)
         } else if let Some(ref info) = self.update_available {
             (
                 format!("发现新版本 {} · 点击更新", info.tag),
-                BLUE_LINK,
+                colors.link,
                 true,
                 true,
             )
         } else {
-            ("检查更新".to_owned(), TEXT_MUTED, true, false)
+            ("检查更新".to_owned(), colors.muted, true, false)
         };
 
         let (row, _) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::hover());
@@ -1595,7 +1595,7 @@ impl MiApp {
             resp
         };
         let fg = if resp.hovered() && can_click {
-            BLUE_HOVER
+            colors.link_hover
         } else {
             color
         };
@@ -1684,7 +1684,7 @@ pub struct UpdateWindowApp {
     config: AppConfig,
     preview_mode: bool,
     native_titlebar: bool,
-    rounded_applied: bool,
+    theme: WindowTheme,
     last_window_w: f32,
     last_window_h: f32,
     last_pixels_per_point: f32,
@@ -1709,7 +1709,7 @@ impl UpdateWindowApp {
         info: ReleaseInfo,
         preview_mode: bool,
     ) -> Self {
-        install_light_theme_and_fonts(&cc.egui_ctx);
+        let theme = WindowTheme::new(&cc.egui_ctx, config.appearance);
         let native_titlebar = should_use_native_titlebar(&config);
         let [initial_w, initial_h] = clamped_window_size([UPDATE_WIN_W, UPDATE_WIN_H]);
         let initial_ppp = cc.egui_ctx.pixels_per_point();
@@ -1718,7 +1718,7 @@ impl UpdateWindowApp {
             config,
             preview_mode,
             native_titlebar,
-            rounded_applied: false,
+            theme,
             last_window_w: initial_w,
             last_window_h: initial_h,
             last_pixels_per_point: initial_ppp,
@@ -1928,19 +1928,20 @@ impl UpdateWindowApp {
 }
 
 impl eframe::App for UpdateWindowApp {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+    #[cfg(target_os = "linux")]
+    fn raw_input_hook(&mut self, _: &egui::Context, raw: &mut egui::RawInput) {
+        self.theme.input(raw);
+    }
+
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         if self.native_titlebar {
-            WIN_BG.to_normalized_gamma_f32()
+            visuals.panel_fill.to_normalized_gamma_f32()
         } else {
             egui::Rgba::TRANSPARENT.to_array()
         }
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        if !self.rounded_applied && !self.native_titlebar {
-            win32_window::apply_rounded_corners(frame);
-            self.rounded_applied = true;
-        }
         let ppp = ctx.pixels_per_point();
         if (ppp - self.last_pixels_per_point).abs() > 0.01 {
             self.last_pixels_per_point = ppp;
@@ -1960,10 +1961,12 @@ impl eframe::App for UpdateWindowApp {
         let downloading = self.dl_rx.is_some();
         let installing = self.install_rx.is_some();
 
+        self.theme.frame(ctx, frame, self.native_titlebar);
+        let colors = theme::colors_for(ctx.theme());
         let outer_frame = Frame::new()
             .corner_radius(if self.native_titlebar { 0 } else { 22 })
-            .fill(WIN_BG)
-            .stroke(Stroke::new(1.0_f32, OUTER_BORDER))
+            .fill(colors.window)
+            .stroke(Stroke::new(1.0_f32, colors.outline))
             .inner_margin(Margin::same(20));
 
         egui::CentralPanel::default()
@@ -1980,7 +1983,7 @@ impl eframe::App for UpdateWindowApp {
 
                 // Version banner card
                 Frame::new()
-                    .fill(CARD_BG)
+                    .fill(colors.card)
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(Margin::symmetric(14, 12))
                     .show(ui, |ui| {
@@ -1990,14 +1993,14 @@ impl eframe::App for UpdateWindowApp {
                                 RichText::new(format!("有可用更新 {}", self.info.tag))
                                     .size(16.0)
                                     .strong()
-                                    .color(TEXT_PRIMARY),
+                                    .color(colors.primary),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if !self.info.published_at.is_empty() {
                                     ui.label(
                                         RichText::new(&self.info.published_at)
                                             .size(11.0)
-                                            .color(TEXT_MUTED),
+                                            .color(colors.muted),
                                     );
                                 }
                             });
@@ -2017,7 +2020,7 @@ impl eframe::App for UpdateWindowApp {
                                 size_hint
                             ))
                             .size(11.5)
-                            .color(TEXT_SECONDARY),
+                            .color(colors.secondary),
                         );
                     });
 
@@ -2026,7 +2029,7 @@ impl eframe::App for UpdateWindowApp {
                     RichText::new("更新内容")
                         .size(12.5)
                         .strong()
-                        .color(TEXT_PRIMARY),
+                        .color(colors.primary),
                 );
                 ui.add_space(6.0);
 
@@ -2069,8 +2072,8 @@ impl eframe::App for UpdateWindowApp {
                 let reserve_bottom = 24.0 + 12.0 + 52.0 + 12.0 + status_reserve + 40.0;
                 let notes_h = (ui.available_height() - reserve_bottom).max(48.0);
                 Frame::new()
-                    .fill(CARD_BG)
-                    .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                    .fill(colors.card)
+                    .stroke(Stroke::new(1.0_f32, colors.border))
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
@@ -2088,11 +2091,11 @@ impl eframe::App for UpdateWindowApp {
                 // Download source slider card (GitHub / 国内镜像源)
                 let (scard, _) = ui.allocate_exact_size(Vec2::new(w, 52.0), Sense::hover());
                 ui.painter()
-                    .rect_filled(scard, CornerRadius::same(14), CARD_BG);
+                    .rect_filled(scard, CornerRadius::same(14), colors.card);
                 ui.painter().rect_stroke(
                     scard,
                     CornerRadius::same(14),
-                    Stroke::new(1.0_f32, CARD_BORDER),
+                    Stroke::new(1.0_f32, colors.border),
                     StrokeKind::Inside,
                 );
                 if paint_update_source_slider(
@@ -2128,11 +2131,11 @@ impl eframe::App for UpdateWindowApp {
                     } else {
                         format!("正在下载… {}", format_bytes_mb(p.downloaded))
                     };
-                    ui.label(RichText::new(text).size(11.5).color(TEXT_SECONDARY));
+                    ui.label(RichText::new(text).size(11.5).color(colors.secondary));
                     ui.add_space(5.0);
                     ui.add(
                         egui::ProgressBar::new(ratio)
-                            .fill(BLUE)
+                            .fill(colors.link)
                             .corner_radius(CornerRadius::same(4))
                             .desired_height(8.0),
                     );
@@ -2141,12 +2144,12 @@ impl eframe::App for UpdateWindowApp {
                 if installing {
                     // FIX_PLAN 2.1-3: self-install prep runs in background.
                     ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(14.0).color(BLUE));
+                        ui.add(egui::Spinner::new().size(14.0).color(colors.link));
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new("正在自动解压并启动新版…")
                                 .size(11.5)
-                                .color(TEXT_SECONDARY),
+                                .color(colors.secondary),
                         );
                     });
                     ui.add_space(10.0);
@@ -2156,20 +2159,20 @@ impl eframe::App for UpdateWindowApp {
                 // success card; both can be visible at once.
                 if let Some(ref err) = self.dl_error {
                     Frame::new()
-                        .fill(Color32::from_rgb(254, 242, 242))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(254, 202, 202)))
+                        .fill(colors.error_bg)
+                        .stroke(Stroke::new(1.0_f32, colors.error_border))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(RichText::new(err).size(11.0).color(RED));
+                            ui.label(RichText::new(err).size(11.0).color(colors.error));
                         });
                     ui.add_space(10.0);
                 }
                 if let Some(ref res) = self.dl_result {
                     Frame::new()
-                        .fill(GREEN_BG)
-                        .stroke(Stroke::new(1.0_f32, GREEN_BORDER))
+                        .fill(colors.success_bg)
+                        .stroke(Stroke::new(1.0_f32, colors.success_border))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
@@ -2179,11 +2182,16 @@ impl eframe::App for UpdateWindowApp {
                             } else {
                                 "✓ 下载完成（该版本未附带校验文件）"
                             };
-                            ui.label(RichText::new(title).size(12.0).strong().color(GREEN_TEXT));
+                            ui.label(
+                                RichText::new(title)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(colors.success),
+                            );
                             ui.label(
                                 RichText::new(res.path.display().to_string())
                                     .size(10.5)
-                                    .color(TEXT_SECONDARY),
+                                    .color(colors.secondary),
                             );
                         });
                     ui.add_space(10.0);
@@ -2333,6 +2341,7 @@ fn format_bytes_mb(bytes: u64) -> String {
 }
 
 fn render_release_notes(ui: &mut egui::Ui, body: &str) {
+    let colors = palette(ui);
     let text = if body.trim().is_empty() {
         "暂无更新说明，可前往 GitHub Release 页面查看详情。"
     } else {
@@ -2354,7 +2363,7 @@ fn render_release_notes(ui: &mut egui::Ui, body: &str) {
                 RichText::new(heading.trim())
                     .size(12.5)
                     .strong()
-                    .color(TEXT_PRIMARY),
+                    .color(colors.primary),
             );
             ui.add_space(2.0);
         } else if let Some(bullet) = trimmed
@@ -2364,13 +2373,13 @@ fn render_release_notes(ui: &mut egui::Ui, body: &str) {
             ui.label(
                 RichText::new(format!("• {}", bullet.replace("**", "").replace('`', "")))
                     .size(11.5)
-                    .color(TEXT_SECONDARY),
+                    .color(colors.secondary),
             );
         } else {
             ui.label(
                 RichText::new(trimmed.replace("**", ""))
                     .size(11.5)
-                    .color(TEXT_SECONDARY),
+                    .color(colors.secondary),
             );
         }
     }
@@ -2383,13 +2392,14 @@ fn paint_update_source_slider(
     source: &mut UpdateSource,
     enabled: bool,
 ) -> bool {
+    let colors = palette(ui);
     let is_mirror = *source == UpdateSource::Mirror;
     ui.painter().text(
         Pos2::new(row.left() + pad, row.center().y - 7.5),
         Align2::LEFT_CENTER,
         "下载源",
         FontId::proportional(13.0),
-        TEXT_PRIMARY,
+        colors.primary,
     );
     ui.painter().text(
         Pos2::new(row.left() + pad, row.center().y + 9.0),
@@ -2400,7 +2410,7 @@ fn paint_update_source_slider(
             "当前：GitHub 官方源（github.com）"
         },
         FontId::proportional(10.6),
-        TEXT_MUTED,
+        colors.muted,
     );
     let track_w = 136.0_f32;
     let track_h = 28.0_f32;
@@ -2440,11 +2450,11 @@ fn paint_update_source_slider(
     let now_mirror = *source == UpdateSource::Mirror;
     let t = ui.ctx().animate_bool_responsive(resp.id, now_mirror);
     ui.painter()
-        .rect_filled(track, CornerRadius::same(14), STEP_TRACK_BG);
+        .rect_filled(track, CornerRadius::same(14), colors.track);
     ui.painter().rect_stroke(
         track,
         CornerRadius::same(14),
-        Stroke::new(1.0_f32, CARD_BORDER),
+        Stroke::new(1.0_f32, colors.border),
         StrokeKind::Inside,
     );
     let thumb_w = (track_w - 6.0) * 0.5;
@@ -2456,7 +2466,11 @@ fn paint_update_source_slider(
     ui.painter().rect_filled(
         thumb,
         CornerRadius::same(11),
-        if enabled { BLUE } else { TOGGLE_OFF },
+        if enabled {
+            colors.accent
+        } else {
+            colors.toggle_off
+        },
     );
     ui.painter().text(
         Pos2::new(track.left() + track_w * 0.25 + 1.0, track.center().y),
@@ -2464,7 +2478,7 @@ fn paint_update_source_slider(
         "GitHub",
         FontId::proportional(11.0),
         if now_mirror {
-            TEXT_SECONDARY
+            colors.secondary
         } else {
             Color32::WHITE
         },
@@ -2477,29 +2491,31 @@ fn paint_update_source_slider(
         if now_mirror {
             Color32::WHITE
         } else {
-            TEXT_SECONDARY
+            colors.secondary
         },
     );
     changed
 }
 
 impl eframe::App for MiApp {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+    #[cfg(target_os = "linux")]
+    fn raw_input_hook(&mut self, _: &egui::Context, raw: &mut egui::RawInput) {
+        self.theme.input(raw);
+    }
+
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         if self.native_titlebar {
-            WIN_BG.to_normalized_gamma_f32()
+            visuals.panel_fill.to_normalized_gamma_f32()
         } else {
             egui::Rgba::TRANSPARENT.to_array()
         }
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        if !self.rounded_applied && !self.native_titlebar {
-            win32_window::apply_rounded_corners(frame);
-            self.rounded_applied = true;
-        }
         self.sync_dpi_window_size(ctx, frame);
         log_ui_size_diag(ctx, &mut self.last_ui_size_diag, "main");
         self.drain_events(ctx);
+        self.theme.frame(ctx, frame, self.native_titlebar);
         if self.send_awaiting_result {
             let now = std::time::Instant::now();
             if check_send_awaiting_timeout(
@@ -2578,15 +2594,12 @@ impl eframe::App for MiApp {
         } else if self.screen == Screen::Settings {
             self.render_settings(ctx, frame);
         } else {
+            let colors = theme::colors_for(ctx.theme());
             let login = self.screen == Screen::Login;
             let outer = Frame::new()
                 .corner_radius(if self.native_titlebar { 0 } else { 22 })
-                .fill(if login {
-                    Color32::from_gray(243)
-                } else {
-                    WIN_BG
-                })
-                .stroke(Stroke::new(1.0_f32, OUTER_BORDER))
+                .fill(if login { colors.login } else { colors.window })
+                .stroke(Stroke::new(1.0_f32, colors.outline))
                 .inner_margin(Margin::same(20));
             egui::CentralPanel::default().frame(outer).show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -2640,6 +2653,7 @@ impl eframe::App for MiApp {
 }
 
 fn chrome(ui: &mut egui::Ui, _frame: &eframe::Frame, row: Rect, native: bool, title: &str) -> bool {
+    let colors = palette(ui);
     let close =
         Rect::from_center_size(row.right_center() - Vec2::new(10.0, 0.0), Vec2::splat(28.0));
     if !native {
@@ -2659,14 +2673,14 @@ fn chrome(ui: &mut egui::Ui, _frame: &eframe::Frame, row: Rect, native: bool, ti
     }
     let icon = Rect::from_center_size(row.left_center() + Vec2::new(14.0, 0.0), Vec2::splat(28.0));
     if !artwork::paint(ui, "app", icon) {
-        draw_device_glyph(ui, icon.center(), 4, BLUE, 1.15);
+        draw_device_glyph(ui, icon.center(), 4, colors.link, 1.15);
     }
     ui.painter().text(
         icon.right_center() + Vec2::new(8.0, 0.0),
         Align2::LEFT_CENTER,
         title,
         FontId::proportional(14.0),
-        TEXT_PRIMARY,
+        colors.primary,
     );
     if native {
         return false;
@@ -2676,7 +2690,7 @@ fn chrome(ui: &mut egui::Ui, _frame: &eframe::Frame, row: Rect, native: bool, ti
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if r.hovered() {
         ui.painter()
-            .circle_filled(close.center(), 14.0, Color32::from_black_alpha(14));
+            .circle_filled(close.center(), 14.0, colors.hover);
     }
     artwork::glyph(
         ui,
@@ -2684,9 +2698,9 @@ fn chrome(ui: &mut egui::Ui, _frame: &eframe::Frame, row: Rect, native: bool, ti
         close.center(),
         18.0,
         if r.hovered() {
-            TEXT_PRIMARY
+            colors.primary
         } else {
-            TEXT_SECONDARY
+            colors.secondary
         },
         "×",
     );
@@ -2694,19 +2708,20 @@ fn chrome(ui: &mut egui::Ui, _frame: &eframe::Frame, row: Rect, native: bool, ti
 }
 
 fn paint_tray_mode_row(ui: &mut egui::Ui, row: Rect, pad: f32, mode: &mut TrayOpenMode) -> bool {
+    let colors = palette(ui);
     ui.painter().text(
         Pos2::new(row.left() + pad, row.center().y - 7.5),
         Align2::LEFT_CENTER,
         "托盘打开设置方式",
         FontId::proportional(13.0),
-        TEXT_PRIMARY,
+        colors.primary,
     );
     ui.painter().text(
         Pos2::new(row.left() + pad, row.center().y + 9.0),
         Align2::LEFT_CENTER,
         "从托盘打开设置",
         FontId::proportional(10.6),
-        TEXT_MUTED,
+        colors.muted,
     );
     let track_w = 96.0_f32;
     let track_h = 26.0_f32;
@@ -2739,11 +2754,11 @@ fn paint_tray_mode_row(ui: &mut egui::Ui, row: Rect, pad: f32, mode: &mut TrayOp
     let is_right = *mode == TrayOpenMode::RightClick;
     let t = ui.ctx().animate_bool_responsive(resp.id, is_right);
     ui.painter()
-        .rect_filled(track, CornerRadius::same(13), STEP_TRACK_BG);
+        .rect_filled(track, CornerRadius::same(13), colors.track);
     ui.painter().rect_stroke(
         track,
         CornerRadius::same(13),
-        Stroke::new(1.0_f32, CARD_BORDER),
+        Stroke::new(1.0_f32, colors.border),
         StrokeKind::Inside,
     );
     let thumb_w = (track_w - 6.0) * 0.5;
@@ -2753,14 +2768,14 @@ fn paint_tray_mode_row(ui: &mut egui::Ui, row: Rect, pad: f32, mode: &mut TrayOp
         Vec2::new(thumb_w, track_h - 6.0),
     );
     ui.painter()
-        .rect_filled(thumb, CornerRadius::same(10), BLUE);
+        .rect_filled(thumb, CornerRadius::same(10), colors.accent);
     ui.painter().text(
         Pos2::new(track.left() + track_w * 0.25 + 1.0, track.center().y),
         Align2::CENTER_CENTER,
         "双击",
         FontId::proportional(11.0),
         if is_right {
-            TEXT_SECONDARY
+            colors.secondary
         } else {
             Color32::WHITE
         },
@@ -2773,7 +2788,7 @@ fn paint_tray_mode_row(ui: &mut egui::Ui, row: Rect, pad: f32, mode: &mut TrayOp
         if is_right {
             Color32::WHITE
         } else {
-            TEXT_SECONDARY
+            colors.secondary
         },
     );
     changed
@@ -2788,6 +2803,7 @@ fn paint_toggle_row(
     on: &mut bool,
     id: &str,
 ) -> bool {
+    let colors = palette(ui);
     let toggle_w = 36.0_f32;
     let toggle_h = 16.0_f32;
     let toggle_rect = Rect::from_min_size(
@@ -2802,14 +2818,14 @@ fn paint_toggle_row(
         Align2::LEFT_CENTER,
         title,
         FontId::proportional(13.0),
-        TEXT_PRIMARY,
+        colors.primary,
     );
     ui.painter().text(
         Pos2::new(row.left() + pad, row.center().y + 9.0),
         Align2::LEFT_CENTER,
         fit_line(ui, sub, row.width() - pad * 2.0 - 50.0, 11.0),
         FontId::proportional(11.0),
-        TEXT_MUTED,
+        colors.muted,
     );
 
     // Entire right-hand pill + row click toggles reliably
@@ -2823,9 +2839,9 @@ fn paint_toggle_row(
     }
     let how_on = ui.ctx().animate_bool_responsive(resp.id, *on);
     let fill = if *on {
-        Color32::from_rgb(13, 111, 255)
+        colors.toggle_on
     } else {
-        TOGGLE_OFF
+        colors.toggle_off
     };
     ui.painter().rect_filled(toggle_rect, 8.0, fill);
     let thumb = Rect::from_min_size(
@@ -2844,14 +2860,15 @@ fn paint_toggle_row(
 }
 
 fn primary_button(ui: &mut egui::Ui, label: &str, width: f32, height: f32) -> egui::Response {
+    let colors = palette(ui);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let fill = if resp.is_pointer_button_down_on() {
-        BLUE_HOVER
-    } else if resp.hovered() {
-        Color32::from_rgb(41, 119, 241)
+        colors.accent_pressed
+    } else if resp.hovered() || resp.has_focus() {
+        colors.accent_hover
     } else {
-        BLUE
+        colors.accent
     };
     ui.painter().rect_filled(rect, rect.height() * 0.5, fill);
     ui.painter().text(
@@ -2865,6 +2882,7 @@ fn primary_button(ui: &mut egui::Ui, label: &str, width: f32, height: f32) -> eg
 }
 
 fn soft_button(ui: &mut egui::Ui, label: &str, size: Vec2) -> egui::Response {
+    let colors = palette(ui);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     paint_button_body(
@@ -2872,15 +2890,16 @@ fn soft_button(ui: &mut egui::Ui, label: &str, size: Vec2) -> egui::Response {
         rect,
         &resp,
         label,
-        BTN_SOFT_BG,
-        BTN_SOFT_HOVER,
-        TEXT_PRIMARY,
+        colors.soft,
+        colors.soft_hover,
+        colors.primary,
         12.0,
     );
     resp
 }
 
 fn paint_soft_button(ui: &mut egui::Ui, rect: Rect, label: &str, id: &str) -> egui::Response {
+    let colors = palette(ui);
     let resp = ui
         .interact(rect, ui.id().with(id), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2889,9 +2908,9 @@ fn paint_soft_button(ui: &mut egui::Ui, rect: Rect, label: &str, id: &str) -> eg
         rect,
         &resp,
         label,
-        BTN_SOFT_BG,
-        BTN_SOFT_HOVER,
-        TEXT_PRIMARY,
+        colors.soft,
+        colors.soft_hover,
+        colors.primary,
         12.0,
     );
     resp
@@ -2903,6 +2922,7 @@ fn paint_preset_button(
     label: &str,
     id: impl std::hash::Hash,
 ) -> egui::Response {
+    let colors = palette(ui);
     let resp = ui
         .interact(rect, ui.id().with(id), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2911,9 +2931,9 @@ fn paint_preset_button(
         rect,
         &resp,
         label,
-        Color32::WHITE,
-        BTN_SOFT_BG,
-        TEXT_SECONDARY,
+        colors.raised,
+        colors.soft,
+        colors.secondary,
         11.0,
     );
     resp
@@ -2942,13 +2962,14 @@ fn paint_button_body(
 }
 
 fn centered_link_bar(ui: &mut egui::Ui, width: f32, items: &[&str]) -> Option<usize> {
+    let colors = palette(ui);
     let sep = "   ·   ";
     let font = FontId::proportional(12.0);
     let widths: Vec<f32> = items
         .iter()
         .map(|s| {
             ui.painter()
-                .layout_no_wrap((*s).into(), font.clone(), TEXT_SECONDARY)
+                .layout_no_wrap((*s).into(), font.clone(), colors.secondary)
                 .size()
                 .x
                 + 8.0
@@ -2956,7 +2977,7 @@ fn centered_link_bar(ui: &mut egui::Ui, width: f32, items: &[&str]) -> Option<us
         .collect();
     let sep_w = ui
         .painter()
-        .layout_no_wrap(sep.into(), font.clone(), TEXT_MUTED)
+        .layout_no_wrap(sep.into(), font.clone(), colors.muted)
         .size()
         .x;
     let total_w: f32 = widths.iter().sum::<f32>() + sep_w * items.len().saturating_sub(1) as f32;
@@ -2970,9 +2991,9 @@ fn centered_link_bar(ui: &mut egui::Ui, width: f32, items: &[&str]) -> Option<us
             .interact(r, ui.id().with(("link_bar", items[0], i)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         let color = if resp.hovered() {
-            BLUE_LINK
+            colors.link
         } else {
-            TEXT_SECONDARY
+            colors.secondary
         };
         ui.painter().text(
             r.center(),
@@ -3043,10 +3064,11 @@ fn draw_device_glyph(ui: &egui::Ui, c: Pos2, device_type: u32, fg: Color32, scal
 }
 
 fn fit_line(ui: &egui::Ui, text: &str, width: f32, size: f32) -> String {
+    let colors = palette(ui);
     let text = text.replace(['\n', '\r'], " ");
     let fits = |value: &str| {
         ui.painter()
-            .layout_no_wrap(value.to_owned(), FontId::proportional(size), TEXT_PRIMARY)
+            .layout_no_wrap(value.to_owned(), FontId::proportional(size), colors.primary)
             .size()
             .x
             <= width
@@ -3140,11 +3162,16 @@ fn wrap_orb_name_two_lines(s: &str, max_units_per_line: usize) -> (String, Optio
 
 #[allow(dead_code)]
 fn draw_device_icon(ui: &egui::Ui, rect: Rect, device_type: u32, connected: bool) {
-    let bg = if connected { GREEN_BG } else { STEP_TRACK_BG };
-    let fg = if connected {
-        GREEN_TEXT
+    let colors = palette(ui);
+    let bg = if connected {
+        colors.success_bg
     } else {
-        TEXT_SECONDARY
+        colors.track
+    };
+    let fg = if connected {
+        colors.success
+    } else {
+        colors.secondary
     };
     ui.painter().rect_filled(rect, CornerRadius::same(9), bg);
     draw_device_glyph(ui, rect.center(), device_type, fg, 1.0);
@@ -3240,7 +3267,7 @@ fn draw_demo_qr(ui: &mut egui::Ui, size: f32) {
                         Vec2::splat(cell),
                     );
                     ui.painter()
-                        .rect_filled(r, CornerRadius::ZERO, TEXT_PRIMARY);
+                        .rect_filled(r, CornerRadius::ZERO, Color32::from_rgb(28, 31, 40));
                 }
             }
         }
@@ -3365,32 +3392,7 @@ fn try_load_cjk_font(path: &str, index: u32) -> Option<FontData> {
     try_load_cjk_font_bytes(bytes, index)
 }
 
-fn install_light_theme_and_fonts(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::light();
-    visuals.window_fill = WIN_BG;
-    visuals.panel_fill = WIN_BG;
-    visuals.window_stroke = Stroke::new(1.0_f32, OUTER_BORDER);
-    visuals.window_corner_radius = CornerRadius::same(18);
-    visuals.window_shadow = egui::Shadow {
-        offset: [0, 4],
-        blur: 30,
-        spread: 0,
-        color: Color32::from_black_alpha(22),
-    };
-    visuals.extreme_bg_color = WIN_BG;
-    visuals.hyperlink_color = BLUE;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, CARD_BORDER);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BLUE);
-    visuals.widgets.noninteractive.bg_fill = CARD_BG;
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(9);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(9);
-    visuals.widgets.active.corner_radius = CornerRadius::same(9);
-    visuals.selection.bg_fill = Color32::from_rgb(191, 219, 254);
-    ctx.set_visuals(visuals);
-    ctx.style_mut(|s| {
-        s.animation_time = 0.15;
-    });
-
+fn install_fonts(ctx: &egui::Context) {
     #[cfg(target_os = "windows")]
     let candidates: Vec<(String, u32)> = {
         let mut list = vec![
