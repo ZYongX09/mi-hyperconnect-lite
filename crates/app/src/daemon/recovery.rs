@@ -1,6 +1,10 @@
-//! Short-lived reconnect hints, scoped to the current signed-in daemon. A hint
-//! is never a UI device and never authorizes a transfer.
+//! Reconnect hints are scoped to the signed-in account and original network.
+//! A hint is never a UI device and never authorizes a transfer.
+#[cfg(target_os = "linux")]
+mod disk;
 use super::{DeviceEndpoint, PeerKey};
+#[cfg(target_os = "linux")]
+pub(super) use disk::PeerHistory;
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -15,11 +19,24 @@ pub(super) struct ExpectedPeer {
     pub profile: String,
     pub device_id: String,
     expires: Instant,
+    boot_expires: Option<std::time::SystemTime>,
+    pub(super) needs_live_label: bool,
 }
 
 impl ExpectedPeer {
+    pub(super) fn is_boot_hint(&self) -> bool {
+        self.boot_expires.is_some()
+    }
+
+    fn valid(&self, now: Instant) -> bool {
+        now < self.expires
+            && self
+                .boot_expires
+                .is_none_or(|end| std::time::SystemTime::now() < end)
+    }
+
     pub fn on_network(&self, profile: Option<&str>, now: Instant) -> bool {
-        now < self.expires && profile == Some(self.profile.as_str())
+        self.valid(now) && profile == Some(self.profile.as_str())
     }
 
     pub fn matches(&self, id: Option<&str>, profile: Option<&str>, now: Instant) -> bool {
@@ -44,26 +61,31 @@ struct Hint {
 #[derive(Default)]
 pub(super) struct RecentPeers(BTreeMap<PeerKey, Hint>);
 
+fn admissible(ep: &DeviceEndpoint, id: &str, profile: &str) -> bool {
+    (8..=256).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_graphic())
+        && !profile.is_empty()
+        && ep.port != 0
+        && ep.ip.is_private()
+        && ep.local_ip.is_private()
+        && ep.ip != ep.local_ip
+        && ep.ip.octets()[..3] != [192, 168, 49]
+        && ep.local_ip.octets()[..3] != [192, 168, 49]
+}
+
 impl RecentPeers {
-    pub fn remember(
+    pub fn remember_session(
         &mut self,
         ep: &DeviceEndpoint,
         id: Option<&str>,
         profile: Option<&str>,
         now: Instant,
+        needs_live_label: bool,
     ) -> bool {
         let (Some(id), Some(profile)) = (id, profile) else {
             return false;
         };
-        if !(8..=256).contains(&id.len())
-            || !id.bytes().all(|b| b.is_ascii_graphic())
-            || profile.is_empty()
-            || ep.port == 0
-            || !ep.ip.is_private()
-            || !ep.local_ip.is_private()
-            || ep.ip == ep.local_ip
-            || ep.ip.octets()[..3] == [192, 168, 49]
-        {
+        if !admissible(ep, id, profile) {
             return false;
         }
         self.forget(ep, Some(id));
@@ -80,12 +102,60 @@ impl RecentPeers {
                     profile: profile.to_owned(),
                     device_id: id.to_owned(),
                     expires: now + TTL,
+                    boot_expires: None,
+                    needs_live_label,
                 },
                 attempts: 0,
                 retry_at: now,
             },
         );
         true
+    }
+
+    #[cfg(target_os = "linux")]
+    fn remember_boot(
+        &mut self,
+        ep: &DeviceEndpoint,
+        id: &str,
+        profile: &str,
+        now: Instant,
+        remaining: Duration,
+        wall: std::time::SystemTime,
+    ) -> bool {
+        let remaining = remaining.min(TTL);
+        let Some(expires) = wall.checked_add(remaining) else {
+            return false;
+        };
+        if remaining.is_zero() || !self.remember_session(ep, Some(id), Some(profile), now, true) {
+            return false;
+        }
+        let Some(hint) = self.0.get_mut(&(ep.ip, ep.port)) else {
+            return false;
+        };
+        hint.expected.expires = now + remaining;
+        hint.expected.boot_expires = Some(expires);
+        // Let fresh advertisements win; the saved endpoint gets just one handshake.
+        hint.retry_at = now + Duration::from_secs(3);
+        hint.attempts = RETRY_AFTER.len();
+        true
+    }
+
+    /// Only re-arm a boot hint when preflight failed before sending any handshake.
+    pub fn defer_boot(&mut self, ep: DeviceEndpoint, expected: ExpectedPeer, now: Instant) {
+        if expected.is_boot_hint()
+            && expected.valid(now)
+            && self.0.len() < MAX_RECENT
+            && !self.0.values().any(|h| {
+                h.expected.device_id == expected.device_id || h.endpoint.instance == ep.instance
+            })
+        {
+            self.0.entry((ep.ip, ep.port)).or_insert(Hint {
+                endpoint: ep,
+                expected,
+                attempts: RETRY_AFTER.len(),
+                retry_at: now + Duration::from_secs(12),
+            });
+        }
     }
 
     pub fn forget(&mut self, ep: &DeviceEndpoint, id: Option<&str>) {
@@ -103,7 +173,7 @@ impl RecentPeers {
         now: Instant,
         eligible: impl Fn(&DeviceEndpoint) -> bool,
     ) -> Option<(DeviceEndpoint, ExpectedPeer)> {
-        self.0.retain(|_, h| now < h.expected.expires);
+        self.0.retain(|_, h| h.expected.valid(now));
         let key = *self
             .0
             .iter()
@@ -126,6 +196,18 @@ impl RecentPeers {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    impl RecentPeers {
+        fn remember(
+            &mut self,
+            ep: &DeviceEndpoint,
+            id: Option<&str>,
+            profile: Option<&str>,
+            now: Instant,
+        ) -> bool {
+            self.remember_session(ep, id, profile, now, false)
+        }
+    }
 
     fn phone() -> DeviceEndpoint {
         let mut ep = DeviceEndpoint::new(
@@ -208,6 +290,49 @@ mod tests {
         }
         assert_eq!(ports.len(), MAX_RECENT);
         assert!(!ports.contains(&phone().port));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn boot_preflight_can_wait_for_network_but_not_extend_or_replace_a_hint() {
+        let now = Instant::now();
+        let mut cache = RecentPeers::default();
+        let wall = std::time::SystemTime::now();
+        assert!(cache.remember_boot(&phone(), "original-phone", "wifi", now, TTL, wall));
+        assert!(cache.next(now, |_| true).is_none());
+        let tick = now + Duration::from_secs(4);
+        let (ep, expected) = cache.next(tick, |_| true).unwrap();
+        assert!(expected.is_boot_hint());
+        assert!(!expected.on_network(Some("elsewhere"), tick));
+        cache.defer_boot(ep, expected, tick);
+        assert!(cache.next(tick, |_| true).is_none());
+        let (ep, expected) = cache
+            .next(tick + Duration::from_secs(12), |_| true)
+            .unwrap();
+        assert!(!expected.matches(Some("original-phone"), Some("wifi"), now + TTL));
+        assert!(cache.remember(&ep, Some("another-phone"), Some("wifi"), tick));
+        cache.defer_boot(ep, expected, tick);
+        let (_, next) = cache.next(tick, |_| true).unwrap();
+        assert_eq!(next.device_id, "another-phone");
+        assert!(!next.is_boot_hint());
+    }
+
+    #[test]
+    fn a_second_disconnect_cannot_promote_a_cached_clipboard_label() {
+        let now = Instant::now();
+        let mut cache = RecentPeers::default();
+        for pending in [true, false] {
+            assert!(cache.remember_session(
+                &phone(),
+                Some("original-phone"),
+                Some("wifi"),
+                now,
+                pending
+            ));
+            let (_, expected) = cache.next(now, |_| true).unwrap();
+            assert!(!expected.is_boot_hint());
+            assert_eq!(expected.needs_live_label, pending);
+        }
     }
 
     #[test]

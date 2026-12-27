@@ -75,8 +75,21 @@ struct ConnectResult {
     epoch: u64,
     endpoint: DeviceEndpoint,
     profile: Option<String>,
-    recovered: bool,
+    recovery: Option<recovery::ExpectedPeer>,
     result: Result<Session, String>,
+}
+
+// A cached name may identify an authenticated phone in the UI, but must not
+// activate a name-based clipboard allowlist until a matching live advert arrives.
+fn clipboard_identity(
+    ep: &DeviceEndpoint,
+    needs_live_label: bool,
+    live: Option<&DeviceEndpoint>,
+) -> (String, String) {
+    if needs_live_label && live != Some(ep) {
+        return Default::default();
+    }
+    (ep.instance.clone(), ep.name.clone())
 }
 
 fn send_targets<'a>(
@@ -297,6 +310,17 @@ struct ConnectedPeer {
 }
 
 impl ConnectedPeer {
+    fn remember_for_reconnect(&self, recent: &mut RecentPeers) -> bool {
+        let identity = lock_unpoisoned(&self.peer_identity);
+        recent.remember_session(
+            &self.endpoint,
+            self.session.peer_device_id(),
+            self.lan_profile.as_deref(),
+            Instant::now(),
+            identity.0.is_empty() && identity.1.is_empty(),
+        )
+    }
+
     fn abort_workers(self) -> Session {
         self.receive_task.abort();
         self.clipboard_task.abort();
@@ -1217,7 +1241,7 @@ async fn connect_with_p2p(
         )
     {
         let _ = sess.close().await;
-        return (ep, Err("已忽略身份或网络不匹配的历史设备".into()), None);
+        return (ep, Err("已忽略身份或网络不匹配的历史设备".into()), profile);
     }
     if !is_pc_peer
         && let Ok(ref sess) = res
@@ -1735,6 +1759,8 @@ where
                 let mut sessions: BTreeMap<PeerKey, ConnectedPeer> = BTreeMap::new();
                 let mut connecting: BTreeMap<PeerKey, PendingConnect> = BTreeMap::new();
                 let mut recent = RecentPeers::default();
+                #[cfg(target_os = "linux")]
+                let mut history = None;
                 let mut active_send_aborts: Vec<(bool, tokio::task::AbortHandle)> = Vec::new();
                 let mut last_manual_connect: Option<Instant> = None;
                 let mut connect_backoff: BTreeMap<PeerKey, (u32, Instant)> = BTreeMap::new();
@@ -1819,8 +1845,10 @@ where
                                 }
                             }
                         });
-                        // M-04: Do not advertise an un-listened LAN port until an inbound
-                        // LAN UDP/KCP acceptor is implemented; keep browse-only discovery.
+                        #[cfg(target_os = "linux")]
+                        if run_startup_cleanup {
+                            history = Some(recovery::PeerHistory::load(&acc, &mut recent).await);
+                        }
                         active_account = Some((rec, acc));
                     }
                     Ok(None) => emit(DaemonEvent::AccountUpdated(None)),
@@ -1911,18 +1939,21 @@ where
                     connecting_ref.insert(key, PendingConnect {cancel: cancel.clone(), is_pc: is_pc_peer});
                     let tx_c = connect_done_tx.clone();
                     tokio::spawn(async move {
-                        let recovered = matches!(reason, ConnectReason::Recover(_));
+                        let recovery = match &reason {
+                            ConnectReason::Recover(peer) => Some(peer.clone()),
+                            _ => None,
+                        };
                         let attempt = connect_with_p2p(&acc_c, ep, dev_name, high_speed, &reason, cancelled);
                         tokio::pin!(attempt);
                         // Cancel the handshake, not the actor. Never shorten subsequent file operations.
                         let (endpoint, result, profile) = tokio::select! {
                             out = &mut attempt => out,
-                            _ = tokio::time::sleep(Duration::from_secs(6)), if recovered => {
+                            _ = tokio::time::sleep(Duration::from_secs(6)), if recovery.is_some() => {
                                 cancel.send_replace(true);
                                 attempt.await
                             }
                         };
-                        if let Err(err) = tx_c.send(ConnectResult { epoch, endpoint, result, profile, recovered }).await
+                        if let Err(err) = tx_c.send(ConnectResult { epoch, endpoint, result, profile, recovery }).await
                             && let Ok(session) = err.0.result
                         {
                             let _ = session.close().await;
@@ -1957,7 +1988,7 @@ where
                     if !dropped_keys.is_empty() {
                         for (key, name, reason) in dropped_keys {
                             if let Some(peer) = sessions.remove(&key) {
-                                if recent.remember(&peer.endpoint, peer.session.peer_device_id(), peer.lan_profile.as_deref(), Instant::now()) {
+                                if peer.remember_for_reconnect(&mut recent) {
                                     // Withdraw stale send targets; a hint is for reconnection only.
                                     devices_by_instance.retain(|_, ep| (ep.ip, ep.port) != key);
                                     device_last_seen.retain(|instance, _| devices_by_instance.contains_key(instance));
@@ -1986,7 +2017,8 @@ where
                             emit(DaemonEvent::Log(format!("当前已发现 {count} 台局域网设备，已连接 {live} 台。")));
                         }
                         Some(done) = connect_done_rx.recv() => {
-                            let ConnectResult { epoch, endpoint: ep, profile, recovered, result } = done;
+                            let ConnectResult { epoch, endpoint: ep, profile, recovery, result } = done;
+                            let recovered = recovery.is_some();
                             let key = (ep.ip, ep.port);
                             if epoch != account_epoch || active_account.is_none() {
                                 if let Ok(stale_sess) = result {
@@ -2005,16 +2037,29 @@ where
                             }
                             match result {
                                 Ok(sess) => {
-                                    if recovered && (sessions.contains_key(&key) || sessions.values().any(|p| {
-                                        !p.session.is_closed() && p.session.peer_device_id() == sess.peer_device_id()
-                                    })) {
+                                    if recovered && (sess.is_closed()
+                                        || !mdns_watcher.local_ips().contains(&ep.local_ip)
+                                        || sessions.contains_key(&key) || sessions.values().any(|p| {
+                                            !p.session.is_closed() && p.session.peer_device_id() == sess.peer_device_id()
+                                        })) {
                                         recent.forget(&ep, sess.peer_device_id());
                                         tokio::spawn(async move { let _ = sess.close().await; });
                                         continue;
                                     }
                                     recent.forget(&ep, sess.peer_device_id());
-                                    if recovered {
-                                        emit(DaemonEvent::Log("已在原局域网重新认证并连接近期设备。".into()));
+                                    #[cfg(target_os = "linux")]
+                                    if let Some(history) = &mut history
+                                        && !sess.is_closed() && mdns_watcher.local_ips().contains(&ep.local_ip)
+                                    {
+                                        history.authenticated(&ep, sess.peer_device_id(), profile.as_deref());
+                                    }
+                                    if let Some(expected) = &recovery {
+                                        let message = if expected.is_boot_hint() {
+                                            "已在原局域网重新认证并连接上次使用的手机。"
+                                        } else {
+                                            "已在原局域网重新认证并连接近期设备。"
+                                        };
+                                        emit(DaemonEvent::Log(message.into()));
                                     }
                                     connect_backoff.remove(&key);
                                     if let Some(old) = sessions.remove(&key) {
@@ -2025,13 +2070,13 @@ where
                                     let events = sess.events();
                                     let dev_name = lock_unpoisoned(&cfg).device_name.clone();
                                     let live_key = Arc::new(Mutex::new(key));
-                                    let peer_identity = Arc::new(Mutex::new((
-                                        ep.instance.clone(),
-                                        ep.name.clone(),
+                                    let needs_live_label = recovery.as_ref().is_some_and(|h| h.needs_live_label);
+                                    let peer_identity = Arc::new(Mutex::new(clipboard_identity(
+                                        &ep, needs_live_label, devices_by_instance.get(&ep.instance),
                                     )));
                                     let (receive_task, clipboard_task) = spawn_peer_workers(
                                         live_key.clone(),
-                                        ep.local_ip,
+                                        &ep,
                                         &sess,
                                         peer_identity.clone(),
                                         dev_name,
@@ -2069,6 +2114,15 @@ where
                                     broadcast_connected(&devices_by_instance, &sessions);
                                 }
                                 Err(_) if recovered => {
+                                    // No profile on a recovery result means preflight stopped before
+                                    // a handshake. A failed handshake must not re-arm a disk hint.
+                                    if profile.is_none() && let Some(expected) = recovery
+                                        && !devices_by_instance.contains_key(&ep.instance)
+                                        && !devices_by_instance.values().any(|d| (d.ip, d.port) == key)
+                                        && !sessions.values().any(|p| p.session.peer_device_id() == Some(expected.device_id.as_str()))
+                                    {
+                                        recent.defer_boot(ep, expected, Instant::now());
+                                    }
                                     tracing::debug!("recent peer unavailable; keeping normal discovery active");
                                 }
                                 Err(err) => {
@@ -2188,7 +2242,7 @@ where
                                     Err(e) => Err(format!("{e:#}")),
                                 };
                                 if let Err(err) = tx_c.send(ConnectResult {
-                                    epoch, endpoint: ep, profile: None, recovered: false, result: res,
+                                    epoch, endpoint: ep, profile: None, recovery: None, result: res,
                                 }).await && let Ok(session) = err.0.result {
                                     let _ = session.close().await;
                                 }
@@ -2255,6 +2309,13 @@ where
                                     rec.display_name(),
                                     acc.short_id()
                                 )));
+                                #[cfg(target_os = "linux")]
+                                if run_startup_cleanup {
+                                    if let Some(previous) = history.take() {
+                                        previous.finish(true).await;
+                                    }
+                                    history = Some(recovery::PeerHistory::load(&acc, &mut recent).await);
+                                }
                                 active_account = Some((rec, acc.clone()));
                                 connect_backoff.clear();
                                 if service_running && lock_unpoisoned(&cfg).lan_pc_transfer_enabled && lan_listener.is_none() {
@@ -2343,6 +2404,16 @@ where
                                     recent.forget(&ep, None);
                                     device_last_seen.insert(ep.instance.clone(), Instant::now());
                                     devices_by_instance.insert(ep.instance.clone(), ep.clone());
+                                    if let Some(peer) = sessions.get(&key)
+                                        && peer.endpoint == ep && !peer.session.is_closed()
+                                    {
+                                        let mut identity = lock_unpoisoned(&peer.peer_identity);
+                                        if identity.0.is_empty() && identity.1.is_empty() {
+                                            *identity = (ep.instance.clone(), ep.name.clone());
+                                            drop(identity);
+                                            clip_policy_tx.send_modify(|_| {});
+                                        }
+                                    }
                                     // If an inbound PC session arrived before mDNS discovery,
                                     // promote its key to `(ep.ip, ep.port)`, refresh its live
                                     // clipboard identity, and remove any temporary `lan-in:`
@@ -2491,7 +2562,7 @@ where
                                             .collect();
                                         for key in stale {
                                             if let Some(peer) = sessions.remove(&key) {
-                                                recent.remember(&peer.endpoint, peer.session.peer_device_id(), peer.lan_profile.as_deref(), Instant::now());
+                                                peer.remember_for_reconnect(&mut recent);
                                                 let s = peer.abort_workers();
                                                 lock_unpoisoned(&cb_state.peers).remove(&key);
                                                 tokio::spawn(async move { let _ = s.close().await; });
@@ -2796,6 +2867,10 @@ where
                                     recent = RecentPeers::default();
                                     #[cfg(target_os = "linux")]
                                     mdns_watcher.cancel_unicast();
+                                    #[cfg(target_os = "linux")]
+                                    if let Some(previous) = history.take() {
+                                        previous.finish(true).await;
+                                    }
                                     devices_by_instance.retain(|_, ep| !ep.instance.starts_with("lan-in:"));
                                     device_last_seen.retain(|inst, _| devices_by_instance.contains_key(inst));
                                     connect_backoff.clear();
@@ -3531,6 +3606,10 @@ where
                                         }
                                     }
                                     lock_unpoisoned(&cb_state.peers).clear();
+                                    #[cfg(target_os = "linux")]
+                                    if let Some(history) = history.take() {
+                                        history.finish(false).await;
+                                    }
                                     // Flush any pending serialized config save before exiting.
                                     if let Some(tx) = cfg_save_tx.take() {
                                         drop(tx);
@@ -3593,7 +3672,7 @@ pub fn expand_send_paths(inputs: Vec<PathBuf>) -> Vec<PathBuf> {
 #[allow(clippy::too_many_arguments)]
 fn spawn_peer_workers<F>(
     live_key: Arc<Mutex<PeerKey>>,
-    local_ip: Ipv4Addr,
+    ep: &DeviceEndpoint,
     session: &Session,
     peer_identity: Arc<Mutex<(String, String)>>,
     device_name: String,
@@ -3608,7 +3687,7 @@ fn spawn_peer_workers<F>(
 where
     F: Fn(DaemonEvent) + Send + Sync + Clone + 'static,
 {
-    let peer_label = lock_unpoisoned(&peer_identity).1.clone();
+    let local_ip = ep.local_ip;
     let peer_ip = lock_unpoisoned(&live_key).0;
     // 1. Per-device MiShare receive loop.
     let mishare = MiShare::new(session.clone(), device_name);
@@ -3616,7 +3695,7 @@ where
     let cfg_r = cfg.clone();
     let auto_accept_r = auto_accept_flag;
     let emit_r = emit.clone();
-    let peer_r = peer_label.clone();
+    let peer_r = ep.name.clone();
     let confirm_r = confirm_offer.clone();
     let receive_task = spawn_supervised("mishare-receive", false, emit.clone(), move || {
         let mishare = mishare.clone();
@@ -4848,6 +4927,36 @@ mod win_clip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_label_alone_cannot_grant_clipboard_allowlist_access() {
+        let mut phone = DeviceEndpoint::new(
+            Ipv4Addr::new(192, 168, 1, 2),
+            Ipv4Addr::new(192, 168, 1, 3),
+            45001,
+        );
+        phone.instance = "phone._lyra-mdns._udp.local.".into();
+        phone.name = "Phone".into();
+        let mut changed = phone.clone();
+        changed.port += 1;
+        let cfg = AppConfig {
+            clipboard_sync_enabled: true,
+            clipboard_sync_mode: mi_core::ClipboardSyncMode::AllowList,
+            clipboard_target_peers: vec![phone.instance.clone(), phone.name.clone()],
+            ..Default::default()
+        };
+        let policy = ClipboardSyncPolicy::from_config(&cfg);
+        for live in [None, Some(&changed), Some(&phone)] {
+            let (inst, name) = clipboard_identity(&phone, true, live);
+            assert_eq!(policy.allows(&inst, &name), live == Some(&phone));
+            assert_eq!(
+                cfg.clipboard_allows_peer(&inst, &name),
+                live == Some(&phone)
+            );
+        }
+        let (inst, name) = clipboard_identity(&phone, false, None);
+        assert!(policy.allows(&inst, &name));
+    }
 
     #[tokio::test]
     async fn refresh_coalesces_repeated_clicks_without_blocking_commands() {

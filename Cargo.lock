@@ -2361,6 +2361,7 @@ dependencies = [
  "futures-lite",
  "if-addrs",
  "image",
+ "libc",
  "mi-core",
  "open",
  "qrcode",
