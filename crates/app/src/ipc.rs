@@ -597,6 +597,37 @@ fn perform_client_handshake(
     Ok(reader)
 }
 
+// Only read the initial snapshot prefix. Do not request a window, drain the
+// pending file queue, or start/take over a daemon for a status query.
+fn read_connected_count(reader: &mut impl BufRead, account: &str) -> Option<usize> {
+    let mut next = || {
+        let line = read_line_sync_limited(reader, MAX_IPC_LINE_BYTES).ok()??;
+        serde_json::from_str::<DaemonEvent>(&line).ok()
+    };
+    let DaemonEvent::AccountUpdated(Some(active)) = next()? else {
+        return None;
+    };
+    if active.id != account || !matches!(next()?, DaemonEvent::DevicesUpdated(_)) {
+        return None;
+    }
+    match next()? {
+        DaemonEvent::ConnectedPeersUpdated(peers) => Some(peers.len()),
+        _ => None,
+    }
+}
+
+pub fn connected_count(account: &str) -> Option<usize> {
+    let ep = load_endpoint()?;
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, ep.port));
+    let budget = Duration::from_millis(250);
+    let mut stream = TcpStream::connect_timeout(&addr, budget).ok()?;
+    stream.set_read_timeout(Some(budget)).ok()?;
+    stream.set_write_timeout(Some(budget)).ok()?;
+    let mut reader =
+        perform_client_handshake(&mut stream, &ep.token, false, false, false, &[]).ok()?;
+    read_connected_count(&mut reader, account)
+}
+
 /// Ask an already-running daemon to open/focus the settings window.
 pub fn ping_existing_show() -> bool {
     let Some(ep) = load_endpoint() else {
@@ -1342,6 +1373,46 @@ mod tests {
             ));
             assert!(events.iter().any(|ev| matches!(ev, DaemonEvent::ConnectedPeersUpdated(peers) if peers.as_slice() == [key])));
         }
+    }
+
+    #[test]
+    fn status_counts_only_authenticated_sessions_from_the_same_account() {
+        let mut snapshot = DaemonSnapshot {
+            account: Some(mi_core::AccountRecord {
+                id: "signed-in".into(),
+                user_id: "test".into(),
+                profile: Default::default(),
+                region: Default::default(),
+                label: String::new(),
+                avatar_path: None,
+            }),
+            ..Default::default()
+        };
+        let count = |snapshot: &DaemonSnapshot, account: &str| {
+            let mut wire = Vec::new();
+            for event in snapshot.events() {
+                serde_json::to_writer(&mut wire, &event).unwrap();
+                wire.push(b'\n');
+            }
+            read_connected_count(&mut wire.as_slice(), account)
+        };
+        let device = mi_core::discovery::DeviceEndpoint::new(
+            Ipv4Addr::new(192, 168, 1, 2),
+            Ipv4Addr::new(192, 168, 1, 7),
+            4100,
+        );
+        snapshot.apply(&DaemonEvent::DevicesUpdated(vec![device.clone()]));
+        assert_eq!(count(&snapshot, "signed-in"), Some(0));
+        snapshot.apply(&DaemonEvent::ConnectedPeersUpdated(vec![(
+            device.ip,
+            device.port,
+        )]));
+        snapshot.apply(&DaemonEvent::DevicesUpdated(Vec::new()));
+        assert_eq!(count(&snapshot, "signed-in"), Some(1));
+        assert_eq!(count(&snapshot, "other"), None);
+        snapshot.apply(&DaemonEvent::AccountUpdated(None));
+        assert_eq!(count(&snapshot, "signed-in"), None);
+        assert_eq!(read_connected_count(&mut &b"{}\n"[..], "signed-in"), None);
     }
 
     #[test]

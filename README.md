@@ -188,7 +188,7 @@ Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-rende
 - `mi-hyperconnect --daemon`：纯后台单实例守护模式（含托盘、双击唤起、高 DPI 圆角悬浮窗）
 - `mi-hyperconnect --settings`：直接唤起设置中心（关闭即释放全部 GUI 内存）
 - `mi-hyperconnect --send-ui [文件或文件夹...]`：打开「发送文件」窗口（支持拖拽、多选合并与多设备选择）
-- `mi-hyperconnect --status`：打印配置、账号和本次 3 秒 mDNS 查询发现的设备，不代表后台已连接的设备数。发送窗口会合并仍在线的已认证会话与附近设备；打开窗口自动刷新，连续点击合并为一次查询，不阻塞收件或退出。
+- `mi-hyperconnect --status`：`LAN devices` 是本次最多 3 秒的 mDNS 发现结果，`Daemon peers` 是同一账号后台的已认证连接数。若前者为 0、后者为 1，表示本次没搜到新应答，但已有连接仍可用。后台未运行、账号不匹配或无法读取时显示 `unavailable`，不会启动或重启后台。发送窗口会合并仍在线的已认证会话与附近设备；打开窗口自动刷新，连续点击合并为一次查询，不阻塞收件或退出。
 - `mi-hyperconnect --send <文件...>`：直发文件到局域网首个小米设备（无界面 CLI）
 - `mi-hyperconnect --preview-step 1|2|3|4|5|6|7`：用示例数据预览登录、设置、启动、诊断、发送队列、独立发送或更新窗口。`9` 预览 Star 提示（Windows 也可用 `8`）；`10`、`11`、`12`、`13` 分别预览设置主页、扫码、通用、关于与帮助。`14` 和 `15` 预览[剪贴板同步范围与电脑互传](docs/desktop-ui.md)。
 - `mi-hyperconnect --preview-step 8`（Linux）：用模拟请求测试收件确认窗口，不接收真实文件。关闭「自动接收文件」时，即使设置窗口已关闭，后台也会逐批询问。仅点击「接收」才会接收；拒绝、按 Esc、关闭窗口、超过 60 秒或无法显示窗口均不会放行。

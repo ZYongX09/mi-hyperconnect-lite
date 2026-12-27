@@ -150,12 +150,20 @@ fn main() -> Result<()> {
             println!(
                 "Account     : {}",
                 active
+                    .as_ref()
                     .map(|a| format!("{} ({})", a.display_name(), a.profile.label()))
                     .unwrap_or_else(|| "not logged in".into())
             );
+            let daemon = tokio::task::spawn_blocking(move || {
+                active.and_then(|account| ipc::connected_count(&account.id))
+            });
             let found = discovery::discover_all(Duration::from_secs(3))
                 .await
                 .unwrap_or_default();
+            match daemon.await.ok().flatten() {
+                Some(count) => println!("Daemon peers: {count}"),
+                None => println!("Daemon peers: unavailable"),
+            }
             println!("LAN devices : {}", found.len());
             for ep in found {
                 println!("  - {} ({}:{})", ep.name, ep.ip, ep.port);
