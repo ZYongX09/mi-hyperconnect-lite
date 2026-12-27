@@ -1,12 +1,12 @@
 use egui::{Context, Theme};
-use futures_lite::{StreamExt, future};
+use futures_lite::StreamExt;
 use tokio::sync::watch;
-use zbus::{Connection, Proxy, zvariant::OwnedValue};
+use zbus::{Connection, OwnedVariant, Proxy};
 
 const NAMESPACE: &str = "org.freedesktop.appearance";
 const KEY: &str = "color-scheme";
 
-fn decode(value: &OwnedValue) -> Option<Theme> {
+fn decode(value: &OwnedVariant) -> Option<Theme> {
     // Read wraps the value in one more variant than ReadOne and SettingChanged.
     match value.downcast_ref::<u32>().ok()? {
         1 => Some(Theme::Dark),
@@ -27,7 +27,7 @@ async fn listen(ctx: &Context, tx: &watch::Sender<Option<Theme>>) -> zbus::Resul
     let mut changes = settings
         .receive_signal_with_args("SettingChanged", &[(0, NAMESPACE), (1, KEY)])
         .await?;
-    let publish = |value: OwnedValue| {
+    let publish = |value: OwnedVariant| {
         let next = decode(&value);
         if tx.send_replace(next) != next {
             ctx.request_repaint();
@@ -40,8 +40,9 @@ async fn listen(ctx: &Context, tx: &watch::Sender<Option<Theme>>) -> zbus::Resul
         }
     }
     while let Some(message) = changes.next().await {
-        if let Ok((namespace, key, value)) =
-            message.body().deserialize::<(String, String, OwnedValue)>()
+        if let Ok((namespace, key, value)) = message
+            .body()
+            .deserialize::<(String, String, OwnedVariant)>()
             && namespace == NAMESPACE
             && key == KEY
         {
@@ -57,11 +58,22 @@ pub(super) fn watch(ctx: Context) -> watch::Receiver<Option<Theme>> {
     let _ = std::thread::Builder::new()
         .name("mi-appearance".into())
         .spawn(move || {
-            future::block_on(future::or(tx.closed(), async {
-                if let Err(err) = listen(&ctx, &tx).await {
-                    tracing::debug!("desktop appearance unavailable: {err}");
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async {
+                tokio::select! {
+                    _ = tx.closed() => {}
+                    result = listen(&ctx, &tx) => {
+                        if let Err(err) = result {
+                            tracing::debug!("desktop appearance unavailable: {err}");
+                        }
+                    }
                 }
-            }));
+            });
         });
     rx
 }
@@ -69,7 +81,7 @@ pub(super) fn watch(ctx: Context) -> watch::Receiver<Option<Theme>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zbus::zvariant::Value;
+    use zbus::Variant;
 
     #[test]
     fn understands_both_portal_formats_and_no_preference() {
@@ -79,10 +91,10 @@ mod tests {
             (0, None),
             (3, None),
         ] {
-            assert_eq!(decode(&OwnedValue::from(code)), expected);
-            let wrapped = Value::Value(Box::new(Value::U32(code)));
-            assert_eq!(decode(&OwnedValue::try_from(wrapped).unwrap()), expected);
+            assert_eq!(decode(&OwnedVariant::from(code)), expected);
+            let wrapped = Variant::Variant(Box::new(Variant::U32(code)));
+            assert_eq!(decode(&OwnedVariant::try_from(wrapped).unwrap()), expected);
         }
-        assert_eq!(decode(&OwnedValue::from(true)), None);
+        assert_eq!(decode(&OwnedVariant::from(true)), None);
     }
 }

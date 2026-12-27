@@ -55,7 +55,8 @@ qrcode = "0.14"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui = "0.31"
 rfd = "0.18"
-tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
+tray-icon = { version = "0.28", default-features = false }
+zbus = { version = "6.9", default-features = false, features = ["tokio", "proxy"] }
 zeroize = "1"
 
 [profile.dev]

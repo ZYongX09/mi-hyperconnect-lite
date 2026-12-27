@@ -44,7 +44,7 @@ zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 simple-dns = "0.13.1"
-zbus = { version = "5", default-features = false, features = ["async-io"] }
+zbus.workspace = true
 socket2 = { version = "0.6", features = ["all"] }
 
 [build-dependencies]

@@ -47,6 +47,22 @@ impl Role {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn menu_png(self) -> Option<Vec<u8>> {
+        use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+        let mut bytes = Vec::new();
+        PngEncoder::new(&mut bytes)
+            .write_image(
+                &self.pixels(16, load_png)?,
+                16,
+                16,
+                ExtendedColorType::Rgba8,
+            )
+            .ok()?;
+        Some(bytes)
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub fn menu(self) -> Option<tray_icon::menu::Icon> {
         tray_icon::menu::Icon::from_rgba(self.pixels(16, load_png)?, 16, 16).ok()
     }

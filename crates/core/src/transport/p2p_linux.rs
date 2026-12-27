@@ -14,9 +14,8 @@ use tokio::{
     time::{sleep, timeout},
 };
 use zbus::{
-    Connection, Proxy,
+    Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Proxy, Variant,
     proxy::{Builder, CacheProperties},
-    zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value},
 };
 
 const NM: &str = "org.freedesktop.NetworkManager";
@@ -33,7 +32,7 @@ const CAP_5GHZ: u32 = 0x400;
 const RSN_PSK: u32 = 0x100;
 const POLL: Duration = Duration::from_millis(200);
 
-type Properties<'a> = HashMap<&'static str, Value<'a>>;
+type Properties<'a> = HashMap<&'static str, Variant<'a>>;
 type Settings<'a> = HashMap<&'static str, Properties<'a>>;
 
 async fn proxy<'a>(
@@ -42,16 +41,16 @@ async fn proxy<'a>(
     interface: &'static str,
 ) -> zbus::Result<Proxy<'a>> {
     Builder::new(bus)
-        .destination(NM)?
-        .path(path)?
-        .interface(interface)?
+        .destination(NM)
+        .path(path)
+        .interface(interface)
         .cache_properties(CacheProperties::No)
         .build()
         .await
 }
 
 async fn system_bus() -> zbus::Result<Connection> {
-    zbus::connection::Builder::system()?
+    zbus::connection::Builder::system()
         .method_timeout(Duration::from_secs(2))
         .build()
         .await
@@ -237,46 +236,49 @@ fn profile<'a>(iface: &'a str, wifi: &'a WifiInfo) -> Settings<'a> {
         (
             "connection",
             HashMap::from([
-                ("id", Value::from("MiHyperConnect temporary Wi-Fi")),
-                ("type", Value::from("802-11-wireless")),
-                ("interface-name", Value::from(iface)),
-                ("autoconnect", Value::from(false)),
+                ("id", Variant::from("MiHyperConnect temporary Wi-Fi")),
+                ("type", Variant::from("802-11-wireless")),
+                ("interface-name", Variant::from(iface)),
+                ("autoconnect", Variant::from(false)),
             ]),
         ),
         (
             "802-11-wireless",
             HashMap::from([
-                ("ssid", Value::from(wifi.ssid.as_bytes())),
-                ("mode", Value::from("infrastructure")),
+                ("ssid", Variant::from(wifi.ssid.as_bytes())),
+                ("mode", Variant::from("infrastructure")),
                 // The legacy D-Bus property `cloned-mac-address` accepts only a byte array.
-                ("assigned-mac-address", Value::from("preserve")),
+                ("assigned-mac-address", Variant::from("preserve")),
             ]),
         ),
         (
             "802-11-wireless-security",
             HashMap::from([
-                ("key-mgmt", Value::from("wpa-psk")),
-                ("psk", Value::from(wifi.password.as_str())),
+                ("key-mgmt", Variant::from("wpa-psk")),
+                ("psk", Variant::from(wifi.password.as_str())),
             ]),
         ),
         (
             "ipv4",
             HashMap::from([
-                ("method", Value::from("auto")),
-                ("never-default", Value::from(true)),
-                ("ignore-auto-dns", Value::from(true)),
-                ("ignore-auto-routes", Value::from(true)),
-                ("may-fail", Value::from(false)),
+                ("method", Variant::from("auto")),
+                ("never-default", Variant::from(true)),
+                ("ignore-auto-dns", Variant::from(true)),
+                ("ignore-auto-routes", Variant::from(true)),
+                ("may-fail", Variant::from(false)),
             ]),
         ),
-        ("ipv6", HashMap::from([("method", Value::from("disabled"))])),
+        (
+            "ipv6",
+            HashMap::from([("method", Variant::from("disabled"))]),
+        ),
     ])
 }
 
 fn activation_options() -> Properties<'static> {
     HashMap::from([
-        ("persist", Value::from("volatile")),
-        ("bind-activation", Value::from("dbus-client")),
+        ("persist", Variant::from("volatile")),
+        ("bind-activation", Variant::from("dbus-client")),
     ])
 }
 
@@ -460,7 +462,7 @@ async fn activate(
     let (_, active, _): (
         OwnedObjectPath,
         OwnedObjectPath,
-        HashMap<String, OwnedValue>,
+        HashMap<String, OwnedVariant>,
     ) = nm
         .call(
             "AddAndActivateConnection2",

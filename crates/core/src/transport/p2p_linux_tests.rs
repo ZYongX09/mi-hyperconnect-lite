@@ -1,6 +1,6 @@
 use super::*;
 use prost::Message as _;
-use zbus::zvariant::Type;
+use zbus::Type;
 
 fn go() -> WifiInfo {
     WifiInfo {
@@ -51,22 +51,21 @@ fn ephemeral_profile_uses_networkmanager_wire_types_and_no_default_route() {
             .to_string(),
         "ay"
     );
-    assert_eq!(settings["connection"]["autoconnect"], Value::from(false));
+    assert_eq!(settings["connection"]["autoconnect"], Variant::from(false));
     assert_eq!(
         settings["802-11-wireless"]["assigned-mac-address"],
-        Value::from("preserve")
+        Variant::from("preserve")
     );
     assert!(!settings["802-11-wireless"].contains_key("cloned-mac-address"));
     for name in ["never-default", "ignore-auto-dns", "ignore-auto-routes"] {
-        assert_eq!(settings["ipv4"][name], Value::from(true));
+        assert_eq!(settings["ipv4"][name], Variant::from(true));
     }
-    assert_eq!(settings["ipv6"]["method"], Value::from("disabled"));
-    assert_eq!(options["persist"], Value::from("volatile"));
-    assert_eq!(options["bind-activation"], Value::from("dbus-client"));
+    assert_eq!(settings["ipv6"]["method"], Variant::from("disabled"));
+    assert_eq!(options["persist"], Variant::from("volatile"));
+    assert_eq!(options["bind-activation"], Variant::from("dbus-client"));
     let dev = ObjectPath::from_static_str("/device").unwrap();
     let ap = ObjectPath::from_static_str("/ap").unwrap();
     let msg = zbus::Message::method_call(MANAGER, "AddAndActivateConnection2")
-        .unwrap()
         .build(&(settings, dev, ap, options))
         .unwrap();
     assert_eq!(
