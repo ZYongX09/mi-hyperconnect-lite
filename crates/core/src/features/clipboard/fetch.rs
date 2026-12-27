@@ -1,5 +1,5 @@
 //! UniversalClipboard content pulling.
-use std::{collections::BTreeMap, sync::atomic::Ordering};
+use std::collections::BTreeMap;
 
 use anyhow::{Context, bail, ensure};
 use prost::Message as _;
@@ -143,9 +143,9 @@ pub(super) async fn fetch(
     metadata: &TopicAdvertisement,
     mut stopped: watch::Receiver<bool>,
     generation: u64,
-    mut updates: watch::Receiver<()>,
+    mut updates: watch::Receiver<u64>,
 ) -> Result<Option<ClipboardContent>> {
-    if context.generation.load(Ordering::Acquire) != generation {
+    if *updates.borrow() != generation {
         return Ok(None);
     }
     context.session.report_phase(format!(
@@ -162,7 +162,7 @@ pub(super) async fn fetch(
         channel.id()
     ));
     let mut incoming = channel.subscribe();
-    if context.generation.load(Ordering::Acquire) != generation {
+    if *updates.borrow() != generation {
         release(context, &channel).await;
         return Ok(None);
     }
@@ -203,8 +203,9 @@ async fn fetch_contents(
     incoming: &mut broadcast::Receiver<ChannelEvent>,
     metadata: &TopicAdvertisement,
 ) -> Result<ClipboardContent> {
-    let (mut content, files) = fetch_text_contents(channel, incoming, metadata).await?;
-    content.files = fetch_files(context, channel, incoming, metadata, files).await?;
+    let (content, files) = fetch_text_contents(channel, incoming, metadata).await?;
+    let fetched = fetch_files(context, channel, incoming, metadata, files).await;
+    let content = combine_contents(content, fetched)?;
     context.session.report_phase(format!(
         "clipboard: fetched full content sequence={} text={} html={} files={}",
         metadata.sequence,
@@ -212,6 +213,21 @@ async fn fetch_contents(
         content.html.is_some(),
         content.files.len()
     ));
+    Ok(content)
+}
+
+fn combine_contents(
+    mut content: ClipboardContent,
+    fetched: Result<Vec<ClipboardFile>>,
+) -> Result<ClipboardContent> {
+    match fetched {
+        Ok(files) => content.files = files,
+        Err(_) if content.text.is_some() || content.html.is_some() => {
+            // File errors can include private paths. Deliver only the text/HTML (C-08).
+            tracing::warn!("clipboard: companion file fetch failed; delivering text/html only");
+        }
+        Err(err) => return Err(err),
+    }
     Ok(content)
 }
 
@@ -400,6 +416,27 @@ async fn fetch_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_companion_file_preserves_text_or_html_but_file_only_fails() {
+        let failure = || Err(anyhow::anyhow!("incomplete file"));
+        for content in [
+            ClipboardContent {
+                text: Some("sample".into()),
+                ..Default::default()
+            },
+            ClipboardContent {
+                html: Some("<p>sample</p>".into()),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                combine_contents(content.clone(), failure()).unwrap(),
+                content
+            );
+        }
+        assert!(combine_contents(ClipboardContent::default(), failure()).is_err());
+    }
 
     #[test]
     fn clipboard_safe_name_and_size_caps_enforced() {

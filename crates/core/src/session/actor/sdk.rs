@@ -132,12 +132,20 @@ impl FragmentBuffer {
     }
 }
 
-fn validate_media_packet_encryption(is_encrypted: bool, kind: u16) -> Result<()> {
-    if !is_encrypted {
-        ensure!(
-            kind == 0 || kind == 4,
-            "rejected unencrypted SDK media frame kind={kind}"
-        );
+fn validate_media_packet(packet: &MediaPacket, is_encrypted: bool, sdk_id: u32) -> Result<()> {
+    match packet.kind {
+        // Only association controls may be plaintext. Check the actual field, since
+        // MediaPacket::id also returns zero for a missing or malformed ID.
+        0 | 4 => ensure!(
+            packet.value(0) == Some(sdk_id.to_be_bytes().as_slice()),
+            "SDK association ID mismatch"
+        ),
+        1..=3 => ensure!(
+            is_encrypted,
+            "rejected unencrypted SDK media frame kind={}",
+            packet.kind
+        ),
+        kind => anyhow::bail!("unknown SDK media frame kind={kind}"),
     }
     Ok(())
 }
@@ -390,6 +398,7 @@ impl PhysicalActor {
             kcp: Kcp::new()?,
             key: c.trans_key.clone(),
             peer,
+            candidate_peer: None,
             peer_ip,
             sdk_id,
             generation,
@@ -447,14 +456,17 @@ struct ServerReadyGate {
     settle_until: Option<Instant>,
 }
 
-/// Verify an inbound SDK UDP packet comes from the expected peer IP (and, once
-/// locked, the exact peer socket address) without weakening source filtering.
+/// Only the peer on this logical channel's physical route can negotiate a port.
+/// The original LAN peer is not an alternate source for a Direct channel.
 fn should_accept_udp_source(
     expected_ip: Ipv4Addr,
     locked_peer: Option<SocketAddr>,
     actual: SocketAddr,
 ) -> bool {
-    actual.ip() == std::net::IpAddr::V4(expected_ip) && locked_peer.is_none_or(|p| p == actual)
+    !expected_ip.is_unspecified()
+        && actual.ip() == std::net::IpAddr::V4(expected_ip)
+        && actual.port() != 0
+        && locked_peer.is_none_or(|peer| peer == actual)
 }
 
 struct MediaActor {
@@ -462,6 +474,7 @@ struct MediaActor {
     kcp: Kcp,
     key: Zeroizing<Vec<u8>>,
     peer: Option<SocketAddr>,
+    candidate_peer: Option<SocketAddr>,
     peer_ip: Ipv4Addr,
     sdk_id: u32,
     generation: u64,
@@ -572,8 +585,25 @@ impl MediaActor {
             self.deferred_event = Some((data, Instant::now()));
         }
     }
+    fn input_datagram(&mut self, source: SocketAddr, data: &[u8]) -> Result<()> {
+        if self.peer.is_some() {
+            return self.kcp.input(data);
+        }
+        // Never attribute a queued KCP frame or partial SDK message to a different
+        // candidate port. A malformed datagram must not evict the current candidate.
+        if self.candidate_peer.is_some_and(|addr| addr != source) {
+            let mut candidate = Kcp::new()?;
+            candidate.input(data)?;
+            self.kcp = candidate;
+            self.fragments.clear();
+        } else {
+            self.kcp.input(data)?;
+        }
+        self.candidate_peer = Some(source);
+        Ok(())
+    }
     async fn send_kcp_packets(&mut self, packets: Vec<Vec<u8>>) -> Result<()> {
-        let Some(peer) = self.peer else {
+        let Some(peer) = self.peer.or(self.candidate_peer) else {
             return Ok(());
         };
         for packet in packets {
@@ -640,6 +670,11 @@ impl MediaActor {
         loop {
             if !self.associated && Instant::now() >= self.associate_deadline {
                 self.ready_channel.take();
+                if dropped_unexpected_source > 0 {
+                    anyhow::bail!(
+                        "SDK media association timed out (dropped {dropped_unexpected_source} UDP packets from unexpected source IP; check proxy/multi-NIC routing)"
+                    );
+                }
                 anyhow::bail!("SDK media association timed out");
             }
             let now_ms = self.started.elapsed().as_millis() as u32;
@@ -800,7 +835,7 @@ impl MediaActor {
                         }
                         continue;
                     }
-                    if let Err(error) = self.kcp.input(&buffer[..n]) {
+                    if let Err(error) = self.input_datagram(source, &buffer[..n]) {
                         dropped_udp = dropped_udp.saturating_add(1);
                         if dropped_udp == 1 || dropped_udp.is_multiple_of(100) {
                             tracing::debug!(
@@ -810,7 +845,6 @@ impl MediaActor {
                         }
                         continue;
                     }
-                    self.peer = Some(source);
                 }
             }
             self.flush_deferred_event();
@@ -850,15 +884,14 @@ impl MediaActor {
                         continue;
                     }
                 };
-                if let Err(err) = validate_media_packet_encryption(is_encrypted, packet.kind) {
-                    tracing::warn!(target: "session", "[session] {err:#}");
+                if let Err(err) = validate_media_packet(&packet, is_encrypted, self.sdk_id) {
+                    tracing::debug!(target: "session", "[session] ignoring SDK packet full={}: {err:#}", self.full);
                     continue;
                 }
+                if self.peer.is_none() {
+                    self.peer = self.candidate_peer.take();
+                }
                 if packet.kind == 0 || packet.kind == 4 {
-                    ensure!(
-                        packet.id() == self.sdk_id,
-                        "SDK associated channel ID mismatch"
-                    );
                     if self.server {
                         self.kcp.send(&media::server_info(self.sdk_id))?;
                         self.flush_now().await?;
@@ -909,14 +942,27 @@ mod tests {
 
     #[test]
     fn rejects_unencrypted_application_data_frames() {
-        assert!(validate_media_packet_encryption(false, 0).is_ok());
-        assert!(validate_media_packet_encryption(false, 4).is_ok());
-        assert!(validate_media_packet_encryption(false, 1).is_err());
-        assert!(validate_media_packet_encryption(false, 2).is_err());
-        assert!(validate_media_packet_encryption(false, 3).is_err());
-        assert!(validate_media_packet_encryption(true, 1).is_ok());
-        assert!(validate_media_packet_encryption(true, 2).is_ok());
-        assert!(validate_media_packet_encryption(true, 3).is_ok());
+        let mut packet = MediaPacket::decode(&media::application_data(b"data")).unwrap();
+        for kind in 1..=3 {
+            packet.kind = kind;
+            assert!(validate_media_packet(&packet, false, 42).is_err());
+            assert!(validate_media_packet(&packet, true, 42).is_ok());
+        }
+        packet.kind = 99;
+        assert!(validate_media_packet(&packet, true, 42).is_err());
+    }
+
+    #[test]
+    fn control_id_must_match_before_locking_a_candidate_even_when_encrypted() {
+        for frame in [media::association(42).unwrap(), media::server_info(42)] {
+            let mut packet = MediaPacket::decode(&frame).unwrap();
+            for encrypted in [false, true] {
+                assert!(validate_media_packet(&packet, encrypted, 42).is_ok());
+                assert!(validate_media_packet(&packet, encrypted, 43).is_err());
+            }
+            packet.values.remove(&0);
+            assert!(validate_media_packet(&packet, false, 0).is_err());
+        }
     }
 
     #[test]
@@ -952,16 +998,29 @@ mod tests {
     #[test]
     fn should_accept_udp_source_filters_wrong_ip_and_port() {
         let expected_ip = Ipv4Addr::new(192, 168, 1, 20);
-        let peer_a: SocketAddr = "192.168.1.20:50000".parse().unwrap();
-        let peer_b: SocketAddr = "192.168.1.20:50001".parse().unwrap();
-        let proxy: SocketAddr = "127.0.0.1:50000".parse().unwrap();
-        let other: SocketAddr = "192.168.1.99:50000".parse().unwrap();
-
+        let peer_a = SocketAddr::from((expected_ip, 50000));
+        let peer_b = SocketAddr::from((expected_ip, 50001));
         assert!(should_accept_udp_source(expected_ip, None, peer_a));
-        assert!(!should_accept_udp_source(expected_ip, None, proxy));
-        assert!(!should_accept_udp_source(expected_ip, None, other));
+        assert!(should_accept_udp_source(expected_ip, None, peer_b));
         assert!(should_accept_udp_source(expected_ip, Some(peer_a), peer_a));
         assert!(!should_accept_udp_source(expected_ip, Some(peer_a), peer_b));
+        for source in [
+            "192.168.1.20:0",
+            "192.168.1.21:50000",
+            "10.0.0.5:50000",
+            "127.0.0.1:50000",
+            "198.18.0.5:50000",
+            "[::1]:50000",
+        ] {
+            let addr = source.parse().unwrap();
+            assert!(!should_accept_udp_source(expected_ip, None, addr));
+            assert!(!should_accept_udp_source(expected_ip, Some(peer_a), addr));
+        }
+        assert!(!should_accept_udp_source(
+            Ipv4Addr::UNSPECIFIED,
+            None,
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 50000)),
+        ));
     }
 
     #[test]

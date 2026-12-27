@@ -130,27 +130,41 @@ pub fn should_use_native_titlebar(config: &AppConfig) -> bool {
 /// Pure helper capping a desired `[width, height]` (egui logical points) to
 /// `work_area` so the window never overflows the current monitor at high DPI
 /// scaling (e.g. 1080p @ 150%/200%, 768p @ 125%).
-fn clamped_window_size_for_work_area(desired: [f32; 2], work_area: Option<[f32; 2]>) -> [f32; 2] {
+///
+/// When `native_titlebar` is enabled, reserves extra vertical space (`40pt`)
+/// for the OS titlebar and window frame so the inner client area + non-client
+/// chrome stays strictly inside `work_area` (P2-M1).
+fn clamped_window_size_for_work_area(
+    desired: [f32; 2],
+    work_area: Option<[f32; 2]>,
+    native_titlebar: bool,
+) -> [f32; 2] {
     let Some([work_w, work_h]) = work_area else {
         return desired;
     };
+    let chrome_h = if native_titlebar { 40.0 } else { 0.0 };
+    let usable_h = (work_h - chrome_h).max(320.0);
     let max_w = if work_w >= 384.0 {
         (work_w - 24.0).max(360.0)
     } else {
         work_w.max(300.0)
     };
-    let max_h = if work_h >= 484.0 {
-        (work_h - 24.0).max(460.0)
+    let max_h = if usable_h >= 484.0 {
+        (usable_h - 24.0).max(460.0)
     } else {
-        (work_h - 16.0).max(320.0)
+        (usable_h - 16.0).max(320.0)
     };
     [desired[0].min(max_w), desired[1].min(max_h)]
 }
 
 /// Cap a desired `[width, height]` (egui logical points) to the primary work
 /// area before a window handle exists.
-pub fn clamped_window_size(desired: [f32; 2]) -> [f32; 2] {
-    clamped_window_size_for_work_area(desired, win32_window::primary_work_area_logical_size())
+pub fn clamped_window_size(desired: [f32; 2], native_titlebar: bool) -> [f32; 2] {
+    clamped_window_size_for_work_area(
+        desired,
+        win32_window::primary_work_area_logical_size(),
+        native_titlebar,
+    )
 }
 
 pub struct MiApp {
@@ -181,6 +195,12 @@ pub struct MiApp {
     transfer: Option<TransferSnapshot>,
     logs: VecDeque<String>,
     daemon: Option<DaemonHandle>,
+    /// Held when GUI falls back to an in-process daemon so no duplicate daemon
+    /// can ever run concurrently with a background daemon (F-M4).
+    _in_process_daemon_guard: Option<crate::single_instance::InstanceGuard>,
+    /// True when IPC failed AND another daemon already holds the single-instance mutex:
+    /// blocks direct config writes, duplicate tray creation, and hide-to-tray (R-F1).
+    ipc_blocked: bool,
     preview_mode: bool,
     feature_hub_mode: bool,
     settings_tab: settings::Tab,
@@ -192,6 +212,7 @@ pub struct MiApp {
     last_window_w: f32,
     last_window_h: f32,
     last_pixels_per_point: f32,
+    last_work_area: Option<[f32; 2]>,
     last_outer_pos: Option<[f32; 2]>,
     pos_dirty_at: Option<std::time::Instant>,
     show_devices_modal: bool,
@@ -225,6 +246,10 @@ pub struct MiApp {
     update_check_rx: Option<std::sync::mpsc::Receiver<Result<CheckOutcome, String>>>,
     update_status_banner: Option<(String, Severity, std::time::Instant)>,
     update_available: Option<ReleaseInfo>,
+    #[cfg(windows)]
+    firewall_status: Option<(bool, String)>,
+    #[cfg(windows)]
+    firewall_rx: Option<std::sync::mpsc::Receiver<crate::firewall::FirewallOutcome>>,
 }
 
 impl MiApp {
@@ -303,8 +328,8 @@ impl MiApp {
         };
 
         let window_visible = Arc::new(AtomicBool::new(true));
-        let (daemon, tray) = if preview_mode {
-            (None, None)
+        let (daemon, tray, in_process_daemon_guard, ipc_fallback_err) = if preview_mode {
+            (None, None, None, None)
         } else {
             match crate::ipc::ensure_daemon_and_connect(
                 cc.egui_ctx.clone(),
@@ -318,93 +343,105 @@ impl MiApp {
                         );
                     }
                     // Remote daemon owns the system tray icon (avoids duplicate icons!).
-                    (Some(h), None)
+                    (Some(h), None, None, None)
                 }
                 Err(e) => {
-                    tracing::warn!("IPC unavailable, falling back to in-process daemon: {e:#}");
-                    let popup_tx = crate::popup_win32::spawn_popup_thread(config.appearance);
-                    let popup_sink = popup_tx.clone();
-                    let confirm_fn = crate::popup_win32::make_confirm_offer_fn(popup_tx);
-                    // Non-primary fallback: skip destructive P2P/partial startup cleanup,
-                    // but still forward transfer & clipboard popups like `main.rs` (M-26).
-                    let h = crate::daemon::spawn_daemon_with_sink(
-                        config.clone(),
-                        false,
-                        move |ev: &DaemonEvent| match ev {
-                            DaemonEvent::AppearanceChanged(mode) => {
-                                popup_sink.set_appearance(*mode)
-                            }
-                            DaemonEvent::TransferUpdated(snap) => {
-                                if snap.as_ref().is_none_or(|s| s.show_popup) {
+                    // Hold the same lock as --daemon for the full lifetime of the fallback.
+                    if let Some(daemon_guard) = crate::single_instance::acquire_daemon() {
+                        tracing::warn!("IPC unavailable, falling back to in-process daemon: {e:#}");
+                        let popup_tx = crate::popup_win32::spawn_popup_thread(config.appearance);
+                        let popup_sink = popup_tx.clone();
+                        let confirm_fn = crate::popup_win32::make_confirm_offer_fn(popup_tx);
+                        // Non-primary fallback: skip destructive P2P/partial startup cleanup,
+                        // but still forward transfer & clipboard popups like `main.rs` (M-26).
+                        let h = crate::daemon::spawn_daemon_with_sink(
+                            config.clone(),
+                            false,
+                            move |ev: &DaemonEvent| match ev {
+                                DaemonEvent::AppearanceChanged(mode) => {
+                                    popup_sink.set_appearance(*mode)
+                                }
+                                DaemonEvent::TransferUpdated(snap) => {
+                                    if snap.as_ref().is_none_or(|s| s.show_popup) {
+                                        let _ = popup_sink.send(
+                                            crate::popup_win32::PopupUpdate::Transfer(snap.clone()),
+                                        );
+                                    }
+                                }
+                                DaemonEvent::ClipboardToast {
+                                    direction,
+                                    preview,
+                                    kind,
+                                    meta,
+                                    thumb_path,
+                                } => {
                                     let _ = popup_sink.send(
-                                        crate::popup_win32::PopupUpdate::Transfer(snap.clone()),
+                                        crate::popup_win32::PopupUpdate::Clipboard(
+                                            crate::popup_win32::ClipboardToastPayload {
+                                                direction: direction.clone(),
+                                                preview: preview.clone(),
+                                                kind: kind.clone(),
+                                                meta: meta.clone(),
+                                                thumb_path: thumb_path.clone(),
+                                            },
+                                        ),
                                     );
                                 }
-                            }
-                            DaemonEvent::ClipboardToast {
-                                direction,
-                                preview,
-                                kind,
-                                meta,
-                                thumb_path,
-                            } => {
-                                let _ =
-                                    popup_sink.send(crate::popup_win32::PopupUpdate::Clipboard(
-                                        crate::popup_win32::ClipboardToastPayload {
-                                            direction: direction.clone(),
-                                            preview: preview.clone(),
-                                            kind: kind.clone(),
-                                            meta: meta.clone(),
-                                            thumb_path: thumb_path.clone(),
-                                        },
-                                    ));
-                            }
-                            _ => {}
-                        },
-                        Some((cc.egui_ctx.clone(), window_visible.clone())),
-                        Some(confirm_fn),
-                    );
-                    if config.setup_completed {
-                        let _ = h.send_reliable(
-                            DaemonCommand::StartService,
-                            std::time::Duration::from_millis(250),
+                                _ => {}
+                            },
+                            Some((cc.egui_ctx.clone(), window_visible.clone())),
+                            Some(confirm_fn),
                         );
-                    }
-                    let tr = if config.show_tray_icon {
-                        let ctx_wake = cc.egui_ctx.clone();
-                        AppTray::new(
-                            Arc::new(move || ctx_wake.request_repaint()),
-                            config.tray_open_mode,
-                        )
-                        .ok()
+                        if config.setup_completed {
+                            let _ = h.send_reliable(
+                                DaemonCommand::StartService,
+                                std::time::Duration::from_millis(250),
+                            );
+                        }
+                        let tr = if config.show_tray_icon {
+                            let ctx_wake = cc.egui_ctx.clone();
+                            AppTray::new(
+                                Arc::new(move || ctx_wake.request_repaint()),
+                                config.tray_open_mode,
+                            )
+                            .ok()
+                        } else {
+                            None
+                        };
+                        (Some(h), tr, Some(daemon_guard), None)
                     } else {
-                        None
-                    };
-                    (Some(h), tr)
+                        let msg = format!(
+                            "后台服务正在运行，但无法连接（{e}）。请从托盘重新打开窗口，或重启小米互联轻量版。"
+                        );
+                        tracing::error!("{msg}");
+                        (None, None, None, Some(msg))
+                    }
                 }
             }
         };
+        let ipc_blocked = ipc_fallback_err.is_some();
         let dir_presets = build_dir_presets();
-        let (dir_exists, dir_check_rx, dir_check_gen, dir_check_started_at) = if preview_mode {
-            (true, None, 0, None)
-        } else {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let path = config.receive_dir.clone();
-            let ctx_wake = cc.egui_ctx.clone();
-            let started = std::thread::Builder::new()
-                .name("mi-dir-check".into())
-                .spawn(move || {
-                    let exists = path.exists();
-                    let _ = tx.send((1u64, exists));
-                    ctx_wake.request_repaint();
-                })
-                .ok();
-            if started.is_some() {
-                (false, Some(rx), 1, Some(std::time::Instant::now()))
+        let (dir_exists, dir_check_rx, dir_check_gen, dir_check_started_at) =
+            if preview_mode || ipc_blocked {
+                (true, None, 0, None)
             } else {
-                (false, None, 1, None)
-            }
-        };
+                let (tx, rx) = std::sync::mpsc::channel();
+                let path = config.receive_dir.clone();
+                let ctx_wake = cc.egui_ctx.clone();
+                let started = std::thread::Builder::new()
+                    .name("mi-dir-check".into())
+                    .spawn(move || {
+                        let exists = path.exists();
+                        let _ = tx.send((1u64, exists));
+                        ctx_wake.request_repaint();
+                    })
+                    .ok();
+                if started.is_some() {
+                    (false, Some(rx), 1, Some(std::time::Instant::now()))
+                } else {
+                    (false, None, 1, None)
+                }
+            };
 
         let connected_peers = if preview_mode {
             vec![
@@ -417,10 +454,13 @@ impl MiApp {
 
         let tray_state_mode = config.tray_open_mode;
         let native_titlebar = should_use_native_titlebar(&config);
-        let [initial_w, initial_h] = clamped_window_size([
-            initial_screen.window_width(),
-            initial_screen.window_height(),
-        ]);
+        let [initial_w, initial_h] = clamped_window_size(
+            [
+                initial_screen.window_width(),
+                initial_screen.window_height(),
+            ],
+            native_titlebar,
+        );
         let initial_ppp = cc.egui_ctx.pixels_per_point();
         let mut app = Self {
             screen: initial_screen,
@@ -436,7 +476,7 @@ impl MiApp {
             qr_tex: None,
             show_qr_panel: preview_step == Some(11),
             qr_status,
-            session_status,
+            session_status: ipc_fallback_err.clone().unwrap_or(session_status),
             lan_pc_listening_port: None,
             lan_pc_advertising: false,
             devices,
@@ -449,11 +489,19 @@ impl MiApp {
             sending_files: Vec::new(),
             send_result_overlay: None,
             transfer: None,
-            logs: VecDeque::from([format!(
-                "小米互联轻量版 v{}（纯 Rust 原生协议）已启动",
-                env!("CARGO_PKG_VERSION")
-            )]),
+            logs: {
+                let mut logs = VecDeque::from([format!(
+                    "小米互联轻量版 v{}（纯 Rust 原生协议）已启动",
+                    env!("CARGO_PKG_VERSION")
+                )]);
+                if let Some(err) = ipc_fallback_err {
+                    logs.push_back(err);
+                }
+                logs
+            },
             daemon,
+            _in_process_daemon_guard: in_process_daemon_guard,
+            ipc_blocked,
             preview_mode,
             feature_hub_mode: feature_hub_mode || matches!(preview_step, Some(4 | 10 | 12..=15)),
             settings_tab: match preview_step {
@@ -469,6 +517,7 @@ impl MiApp {
             last_window_w: initial_w,
             last_window_h: initial_h,
             last_pixels_per_point: initial_ppp,
+            last_work_area: win32_window::primary_work_area_logical_size(),
             last_outer_pos: None,
             pos_dirty_at: None,
             show_devices_modal: false,
@@ -498,10 +547,14 @@ impl MiApp {
             update_check_rx: None,
             update_status_banner: None,
             update_available: None,
+            #[cfg(windows)]
+            firewall_status: None,
+            #[cfg(windows)]
+            firewall_rx: None,
         };
         if initial_screen == Screen::SendFiles {
             app.refresh_devices();
-        } else if !preview_mode {
+        } else if !preview_mode && !ipc_blocked {
             app.start_update_check(&cc.egui_ctx, false);
         }
         app
@@ -513,7 +566,7 @@ impl MiApp {
         desired: [f32; 2],
         work_area: Option<[f32; 2]>,
     ) {
-        let [w, h] = clamped_window_size_for_work_area(desired, work_area);
+        let [w, h] = clamped_window_size_for_work_area(desired, work_area, self.native_titlebar);
         if (self.last_window_w - w).abs() > 1.0 || (self.last_window_h - h).abs() > 1.0 {
             self.last_window_w = w;
             self.last_window_h = h;
@@ -522,12 +575,20 @@ impl MiApp {
     }
 
     fn sync_dpi_window_size(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let work_area = win32_window::window_work_area_logical_size(frame);
+        let work_area_changed = match (self.last_work_area, work_area) {
+            (Some(a), Some(b)) => (a[0] - b[0]).abs() > 1.0 || (a[1] - b[1]).abs() > 1.0,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if work_area.is_some() {
+            self.last_work_area = work_area;
+        }
         let ppp = ctx.pixels_per_point();
-        if (ppp - self.last_pixels_per_point).abs() <= 0.01 {
+        if (ppp - self.last_pixels_per_point).abs() <= 0.01 && !work_area_changed {
             return;
         }
         self.last_pixels_per_point = ppp;
-        let work_area = win32_window::window_work_area_logical_size(frame);
         let desired = [self.screen.window_width(), self.screen.window_height()];
         self.apply_clamped_window_size(ctx, desired, work_area);
     }
@@ -552,19 +613,26 @@ impl MiApp {
         self.show_logs_modal = false;
         self.show_diagnostics_modal = false;
         let desired = [self.screen.window_width(), self.screen.window_height()];
-        self.apply_clamped_window_size(
-            ctx,
-            desired,
-            win32_window::primary_work_area_logical_size(),
-        );
+        self.apply_clamped_window_size(ctx, desired, self.last_work_area);
     }
 
     fn record_window_pos(&mut self, ctx: &egui::Context) {
-        if self.preview_mode {
+        if self.preview_mode || self.ipc_blocked {
             return;
         }
         if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
-            let p = [rect.min.x, rect.min.y];
+            // Convert host-monitor egui logical points -> physical pixels -> system-DPI
+            // logical points so saved positions share the exact coordinate space used by
+            // `clamp_pos_to_virtual_screen` and winit `with_position` on mixed-DPI setups (FA-H2).
+            let host_ppp = ctx.pixels_per_point();
+            let sys_scale = win32_window::system_dpi_scale();
+            let ratio =
+                if cfg!(windows) && host_ppp.is_finite() && host_ppp > 0.0 && sys_scale > 0.0 {
+                    host_ppp / sys_scale
+                } else {
+                    1.0
+                };
+            let p = [rect.min.x * ratio, rect.min.y * ratio];
             if !p[0].is_finite() || !p[1].is_finite() {
                 return;
             }
@@ -584,7 +652,7 @@ impl MiApp {
     }
 
     fn persist_window_pos_sync(&mut self, ctx: &egui::Context) {
-        if self.preview_mode {
+        if self.preview_mode || self.ipc_blocked {
             return;
         }
         self.record_window_pos(ctx);
@@ -592,17 +660,15 @@ impl MiApp {
             && let Some(pos) = self.last_outer_pos
         {
             let is_send = self.screen == Screen::SendFiles;
-            if let Some(d) = &self.daemon {
-                if !d.send_reliable(
+            if let Some(d) = &self.daemon
+                && !d.send_reliable(
                     DaemonCommand::UpdateWindowPos { is_send, pos },
                     std::time::Duration::from_millis(250),
-                ) {
-                    tracing::warn!(
-                        "UpdateWindowPos IPC enqueue timed out; persisting directly to disk"
-                    );
-                    let _ = AppConfig::save_window_pos(is_send, pos);
-                }
-            } else {
+                )
+            {
+                tracing::warn!(
+                    "UpdateWindowPos IPC enqueue timed out; persisting directly to disk"
+                );
                 let _ = AppConfig::save_window_pos(is_send, pos);
             }
         }
@@ -872,6 +938,7 @@ impl MiApp {
             {
                 tracing::info!("daemon IPC disconnected; closing idle GUI window");
                 self.daemon_close_requested = true;
+                self.ipc_blocked = true;
                 self.allow_quit = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
@@ -898,24 +965,21 @@ impl MiApp {
     }
 
     fn save_config(&mut self, ctx: &egui::Context) {
-        self.schedule_dir_exists_check(ctx, 0);
-        if let Some(d) = &self.daemon {
-            if !d.send_reliable(
-                DaemonCommand::UpdateConfig(self.config.clone()),
-                std::time::Duration::from_millis(250),
-            ) {
-                self.logs
-                    .push_back("保存设置指令未能入队（IPC 通道繁忙或已断开），请重试。".into());
-            }
-        } else if !self.preview_mode {
-            let cfg = self.config.clone();
-            std::thread::spawn(move || {
-                let _ = cfg.save();
-            });
+        // Only a connected daemon or the lock-owning fallback may persist settings.
+        if self.preview_mode || self.ipc_blocked {
+            return;
         }
-        let is_remote = self.daemon.as_ref().is_some_and(|d| d.is_remote_ipc);
-        if !is_remote {
-            if self.tray.is_none() && self.config.show_tray_icon && !self.preview_mode {
+        self.schedule_dir_exists_check(ctx, 0);
+        let Some(d) = &self.daemon else { return };
+        if !d.send_reliable(
+            DaemonCommand::UpdateConfig(self.config.clone()),
+            std::time::Duration::from_millis(250),
+        ) {
+            self.logs
+                .push_back("保存设置指令未能入队（IPC 通道繁忙或已断开），请重试。".into());
+        }
+        if !d.is_remote_ipc {
+            if self.tray.is_none() && self.config.show_tray_icon {
                 self.tray_state_mode = self.config.tray_open_mode;
                 let ctx_wake = ctx.clone();
                 self.tray = AppTray::new(
@@ -936,7 +1000,7 @@ impl MiApp {
     fn close_or_hide(&mut self, ctx: &egui::Context) {
         self.persist_window_pos_sync(ctx);
         let is_remote = self.daemon.as_ref().is_some_and(|d| d.is_remote_ipc);
-        if is_remote {
+        if is_remote || self.ipc_blocked {
             // Drain recently queued UpdateConfig / StartService commands before
             // exiting the GUI process so settings are never dropped (H-05).
             if let Some(d) = &self.daemon {
@@ -1004,7 +1068,14 @@ impl MiApp {
                         }
                     });
                     ui.separator();
-                    if self.devices.is_empty() {
+                    // BLE placeholders are send targets, not LAN ConnectDevice endpoints.
+                    let lan_devices: Vec<_> = self
+                        .devices
+                        .iter()
+                        .filter(|ep| !ep.instance.starts_with("ble:"))
+                        .cloned()
+                        .collect();
+                    if lan_devices.is_empty() {
                         ui.label(
                             RichText::new(
                                 "暂未发现设备，请确保与手机/平板同一局域网并登录同一小米账号。",
@@ -1013,7 +1084,7 @@ impl MiApp {
                             .color(colors.muted),
                         );
                     } else {
-                        for ep in self.devices.clone() {
+                        for ep in lan_devices {
                             let is_conn = self.connected_peers.contains(&(ep.ip, ep.port));
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -1471,6 +1542,54 @@ impl MiApp {
         }
     }
 
+    #[cfg(windows)]
+    fn start_firewall_config(&mut self, ctx: &egui::Context) {
+        if self.preview_mode || self.ipc_blocked || self.firewall_rx.is_some() {
+            return;
+        }
+        self.firewall_status = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx_bg = ctx.clone();
+        match std::thread::Builder::new()
+            .name("mi-firewall".into())
+            .spawn(move || {
+                let outcome = crate::firewall::configure_windows_firewall();
+                let _ = tx.send(outcome);
+                ctx_bg.request_repaint();
+            }) {
+            Ok(_) => self.firewall_rx = Some(rx),
+            Err(e) => self.firewall_status = Some((false, format!("无法启动防火墙配置：{e}"))),
+        }
+    }
+
+    #[cfg(windows)]
+    fn poll_firewall_config(&mut self, ctx: &egui::Context) {
+        use crate::firewall::FirewallOutcome;
+        use std::sync::mpsc::TryRecvError;
+        let Some(rx) = &self.firewall_rx else { return };
+        let outcome = match rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                return;
+            }
+            Err(TryRecvError::Disconnected) => FirewallOutcome::Failed("配置任务异常中断".into()),
+        };
+        self.firewall_rx = None;
+        self.firewall_status = Some(match outcome {
+            FirewallOutcome::Configured => {
+                self.push_log("已添加 Windows 防火墙本地子网 TCP/UDP 入站放行规则".into());
+                (true, "已为本程序添加本地子网入站放行规则。".into())
+            }
+            FirewallOutcome::Cancelled => (false, "已取消管理员授权。".into()),
+            FirewallOutcome::Failed(err) => {
+                let detail = format!("防火墙配置失败：{err}");
+                self.push_log(detail.clone());
+                (false, detail)
+            }
+        });
+    }
+
     fn poll_updates(&mut self, ctx: &egui::Context) {
         if let Some((_, _, expires_at)) = &self.update_status_banner {
             let now = std::time::Instant::now();
@@ -1688,6 +1807,7 @@ pub struct UpdateWindowApp {
     last_window_w: f32,
     last_window_h: f32,
     last_pixels_per_point: f32,
+    last_work_area: Option<[f32; 2]>,
     dl_rx: Option<std::sync::mpsc::Receiver<UpdateDownloadMsg>>,
     dl_cancel: Option<Arc<AtomicBool>>,
     dl_done_signal: Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
@@ -1711,7 +1831,8 @@ impl UpdateWindowApp {
     ) -> Self {
         let theme = WindowTheme::new(&cc.egui_ctx, config.appearance);
         let native_titlebar = should_use_native_titlebar(&config);
-        let [initial_w, initial_h] = clamped_window_size([UPDATE_WIN_W, UPDATE_WIN_H]);
+        let [initial_w, initial_h] =
+            clamped_window_size([UPDATE_WIN_W, UPDATE_WIN_H], native_titlebar);
         let initial_ppp = cc.egui_ctx.pixels_per_point();
         Self {
             info,
@@ -1722,6 +1843,7 @@ impl UpdateWindowApp {
             last_window_w: initial_w,
             last_window_h: initial_h,
             last_pixels_per_point: initial_ppp,
+            last_work_area: None,
             dl_rx: None,
             dl_cancel: None,
             dl_done_signal: None,
@@ -1943,11 +2065,19 @@ impl eframe::App for UpdateWindowApp {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let ppp = ctx.pixels_per_point();
-        if (ppp - self.last_pixels_per_point).abs() > 0.01 {
+        let work_area = win32_window::window_work_area_logical_size(frame);
+        let work_area_changed = match (self.last_work_area, work_area) {
+            (Some([pw, ph]), Some([cw, ch])) => (pw - cw).abs() > 1.0 || (ph - ch).abs() > 1.0,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if (ppp - self.last_pixels_per_point).abs() > 0.01 || work_area_changed {
             self.last_pixels_per_point = ppp;
+            self.last_work_area = work_area;
             let [w, h] = clamped_window_size_for_work_area(
                 [UPDATE_WIN_W, UPDATE_WIN_H],
-                win32_window::window_work_area_logical_size(frame),
+                work_area,
+                self.native_titlebar,
             );
             if (self.last_window_w - w).abs() > 1.0 || (self.last_window_h - h).abs() > 1.0 {
                 self.last_window_w = w;
@@ -2516,6 +2646,43 @@ impl eframe::App for MiApp {
         log_ui_size_diag(ctx, &mut self.last_ui_size_diag, "main");
         self.drain_events(ctx);
         self.theme.frame(ctx, frame, self.native_titlebar);
+        if self.ipc_blocked {
+            // Do not present editable settings, login or send actions without a daemon.
+            let colors = theme::colors_for(ctx.theme());
+            let outer = Frame::new()
+                .corner_radius(if self.native_titlebar { 0 } else { 22 })
+                .fill(colors.window)
+                .stroke(Stroke::new(1.0_f32, colors.outline))
+                .inner_margin(Margin::same(20));
+            egui::CentralPanel::default().frame(outer).show(ctx, |ui| {
+                let (row, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
+                if chrome(ui, frame, row, self.native_titlebar, "小米互联轻量版") {
+                    self.close_or_hide(ctx);
+                }
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("无法连接后台服务")
+                            .size(18.0)
+                            .color(colors.primary),
+                    );
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(&self.session_status)
+                            .size(13.0)
+                            .color(colors.secondary),
+                    );
+                    ui.add_space(20.0);
+                    if primary_button(ui, "关闭", 112.0, 36.0).clicked() {
+                        self.close_or_hide(ctx);
+                    }
+                });
+            });
+            return;
+        }
+        #[cfg(windows)]
+        self.poll_firewall_config(ctx);
         if self.send_awaiting_result {
             let now = std::time::Instant::now();
             if check_send_awaiting_timeout(
@@ -2631,6 +2798,7 @@ impl eframe::App for MiApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if !self.preview_mode
+            && !self.ipc_blocked
             && self.pos_dirty_at.take().is_some()
             && let Some(pos) = self.last_outer_pos
         {
@@ -3289,6 +3457,15 @@ const MAX_FONTCONFIG_CJK_CANDIDATES: usize = 32;
 #[cfg(not(target_os = "windows"))]
 const FC_MATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1800);
 
+/// fontconfig encodes a variable-font instance in the upper 16 bits of `%{index}`
+/// (`namedinstance << 16 | face_index`), while `ab_glyph` only understands a plain
+/// face index inside a collection. Mask the instance off so a fontconfig hit like
+/// `262146` (Noto Sans CJK SC Regular) resolves to face 2 instead of being rejected.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn normalize_fc_index(index: u32) -> u32 {
+    index & 0xffff
+}
+
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 fn parse_fc_match_output(output: &str) -> Vec<(String, u32)> {
     let mut seen = std::collections::HashSet::new();
@@ -3304,6 +3481,7 @@ fn parse_fc_match_output(output: &str) -> Vec<(String, u32)> {
         let Ok(index) = raw_index.trim().parse::<u32>() else {
             continue;
         };
+        let index = normalize_fc_index(index);
         let key = (path.to_owned(), index);
         if seen.insert(key.clone()) {
             out.push(key);
@@ -3316,10 +3494,10 @@ fn parse_fc_match_output(output: &str) -> Vec<(String, u32)> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn query_fontconfig_cjk_candidates() -> Vec<(String, u32)> {
+fn query_fontconfig_sorted(pattern: &str) -> Vec<(String, u32)> {
     use std::io::Read as _;
     let Ok(mut child) = std::process::Command::new("fc-match")
-        .args(["-s", "-f", "%{file}\t%{index}\n", "sans-serif:lang=zh-cn"])
+        .args(["-s", "-f", "%{file}\t%{index}\n", pattern])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -3372,6 +3550,16 @@ fn query_fontconfig_cjk_candidates() -> Vec<(String, u32)> {
     parse_fc_match_output(&text)
 }
 
+#[cfg(not(target_os = "windows"))]
+fn query_fontconfig_cjk_candidates() -> Vec<(String, u32)> {
+    query_fontconfig_sorted("sans-serif:lang=zh-cn")
+}
+
+#[cfg(not(target_os = "windows"))]
+fn query_fontconfig_symbol_candidates() -> Vec<(String, u32)> {
+    query_fontconfig_sorted(":charset=2192")
+}
+
 fn try_load_cjk_font_bytes(bytes: Vec<u8>, index: u32) -> Option<FontData> {
     use ab_glyph::{Font as _, GlyphId};
     let font = ab_glyph::FontRef::try_from_slice_and_index(&bytes, index).ok()?;
@@ -3390,6 +3578,22 @@ fn try_load_cjk_font_bytes(bytes: Vec<u8>, index: u32) -> Option<FontData> {
 fn try_load_cjk_font(path: &str, index: u32) -> Option<FontData> {
     let bytes = std::fs::read(path).ok()?;
     try_load_cjk_font_bytes(bytes, index)
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn try_load_symbol_font(path: &str, index: u32) -> Option<FontData> {
+    use ab_glyph::{Font as _, GlyphId};
+    let bytes = std::fs::read(path).ok()?;
+    let font = ab_glyph::FontRef::try_from_slice_and_index(&bytes, index).ok()?;
+    for ch in ['\u{2192}', '\u{2190}'] {
+        let gid = font.glyph_id(ch);
+        if gid == GlyphId(0) || font.outline_glyph(gid.with_scale(16.0)).is_none() {
+            return None;
+        }
+    }
+    let mut data = FontData::from_owned(bytes);
+    data.index = index;
+    Some(data)
 }
 
 fn install_fonts(ctx: &egui::Context) {
@@ -3487,6 +3691,29 @@ fn install_fonts(ctx: &egui::Context) {
     }
     if !loaded {
         tracing::warn!("no usable CJK font found; Chinese text may render as tofu");
+    }
+    // egui's bundled fonts lack the arrows (U+2190/U+2192) used by wizard
+    // labels; the CJK font picked above often lacks them too (e.g.
+    // DroidSansFallbackFull). Append a system symbol font as a last resort.
+    #[cfg(not(target_os = "windows"))]
+    if loaded {
+        for (path, index) in query_fontconfig_symbol_candidates() {
+            if let Some(data) = try_load_symbol_font(&path, index) {
+                tracing::info!("loaded symbol font: {path} (index={index})");
+                fonts.font_data.insert("symbols".into(), Arc::new(data));
+                fonts
+                    .families
+                    .entry(FontFamily::Proportional)
+                    .or_default()
+                    .push("symbols".into());
+                fonts
+                    .families
+                    .entry(FontFamily::Monospace)
+                    .or_default()
+                    .push("symbols".into());
+                break;
+            }
+        }
     }
     ctx.set_fonts(fonts);
 }
@@ -3955,7 +4182,8 @@ mod tests {
                     Screen::SendFiles.window_width(),
                     Screen::SendFiles.window_height()
                 ],
-                Some([420.0, 400.0])
+                Some([420.0, 400.0]),
+                false
             ),
             [396.0, 384.0]
         );
@@ -3965,22 +4193,34 @@ mod tests {
     fn clamped_window_size_adapts_across_dpi_work_areas() {
         // Unknown work area keeps desired size unchanged.
         assert_eq!(
-            clamped_window_size_for_work_area([WIN_W, WIN_H_SETTINGS], None),
+            clamped_window_size_for_work_area([WIN_W, WIN_H_SETTINGS], None, false),
             [WIN_W, WIN_H_SETTINGS]
         );
         // 1080p @ 100% (work area ~1920x1040): fits without clamping.
         assert_eq!(
-            clamped_window_size_for_work_area([WIN_W, WIN_H_SETTINGS], Some([1920.0, 1040.0])),
+            clamped_window_size_for_work_area(
+                [WIN_W, WIN_H_SETTINGS],
+                Some([1920.0, 1040.0]),
+                false
+            ),
             [WIN_W, WIN_H_SETTINGS]
         );
-        // 1080p @ 150% (work area ~1280x693): clamps height to work_h - 24.
+        // 1080p @ 150% (work area ~1280x693): clamps height to work_h - 24 (or -64 with native titlebar).
         assert_eq!(
-            clamped_window_size_for_work_area([WIN_W, WIN_H_SETTINGS], Some([1280.0, 693.0])),
+            clamped_window_size_for_work_area(
+                [WIN_W, WIN_H_SETTINGS],
+                Some([1280.0, 693.0]),
+                false
+            ),
             [WIN_W, 669.0]
+        );
+        assert_eq!(
+            clamped_window_size_for_work_area([WIN_W, WIN_H_SETTINGS], Some([1280.0, 693.0]), true),
+            [WIN_W, 629.0]
         );
         // 1080p @ 250% or tiny logical viewport (work area 420x400): clamps both axes.
         assert_eq!(
-            clamped_window_size_for_work_area([WIN_W, WIN_H_LOGIN], Some([420.0, 400.0])),
+            clamped_window_size_for_work_area([WIN_W, WIN_H_LOGIN], Some([420.0, 400.0]), false),
             [396.0, 384.0]
         );
     }
@@ -4029,6 +4269,17 @@ malformed-line
                 (MAX_FONTCONFIG_CJK_CANDIDATES - 1) as u32
             )
         );
+    }
+
+    #[test]
+    fn normalize_fc_index_strips_variable_font_instance_bits() {
+        // Noto Sans CJK SC Regular: namedinstance 4, face 2 -> 262146.
+        assert_eq!(normalize_fc_index(262146), 2);
+        assert_eq!(normalize_fc_index(262144), 0);
+        assert_eq!(normalize_fc_index(131073), 1);
+        // Plain collection indices (no instance bits) pass through unchanged.
+        assert_eq!(normalize_fc_index(2), 2);
+        assert_eq!(normalize_fc_index(0), 0);
     }
 
     #[test]

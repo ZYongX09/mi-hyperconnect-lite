@@ -10,8 +10,8 @@ use std::{
 use anyhow::{Context, bail, ensure};
 use tokio::{
     fs::{self, File, OpenOptions},
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom},
-    net::{TcpListener, TcpStream},
+    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom},
+    net::TcpListener,
     sync::{broadcast, mpsc},
     task::JoinSet,
     time::{Instant, timeout},
@@ -676,8 +676,7 @@ async fn receive_express_task(
                     last_progress = Instant::now();
                 }
             }
-            receiver.file.sync_all().await?;
-            drop(receiver);
+            receiver.finish().await?;
             // Verify manifest SHA-256 before publishing when provided (M-15).
             if !info.hash.trim().is_empty() {
                 let expected = info.hash.trim().to_ascii_lowercase();
@@ -727,16 +726,32 @@ async fn receive_express_task(
         };
         context.emit(TransferEvent::FileComplete(file.clone()));
         files.push(file);
-        control.end_receive(id).await?;
+        check_end_receive(control.end_receive(id).await, files.len(), count)?;
     }
-    check_trailing_lane_chunks(&mut lanes.chunks)?;
-    control.wait_message(TAG_COMPLETE, context).await?;
-    control
+    if let Err(err) = check_trailing_lane_chunks(&mut lanes.chunks) {
+        tracing::warn!(
+            "[mishare receive] all {} file(s) finalized, ignoring trailing lane chunk warning: {err:#}",
+            files.len()
+        );
+    }
+    if let Err(err) = control.wait_message(TAG_COMPLETE, context).await {
+        tracing::warn!(
+            "[mishare receive] all {} file(s) finalized, ignoring trailing TAG_COMPLETE error: {err:#}",
+            files.len()
+        );
+    } else if let Err(err) = control
         .send_bytes(&mishare::complete_response(request_id))
-        .await?;
-    // Give the sender time to receive FileSendCompleteResponse over KCP and
-    // close the channel cleanly before we send LogicalClose.
-    control.wait_peer_close(Duration::from_secs(2)).await;
+        .await
+    {
+        tracing::warn!(
+            "[mishare receive] all {} file(s) finalized, ignoring complete_response send error: {err:#}",
+            files.len()
+        );
+    } else {
+        // Give the sender time to receive FileSendCompleteResponse over KCP and
+        // close the channel cleanly before we send LogicalClose.
+        control.wait_peer_close(Duration::from_secs(2)).await;
+    }
     let ms = stream_start.elapsed().as_millis().max(1);
     let mbps = (transferred as f64 / (1024.0 * 1024.0)) / (ms as f64 / 1000.0);
     tracing::info!(
@@ -748,6 +763,20 @@ async fn receive_express_task(
         files,
         bytes: transferred,
     })
+}
+
+// A failed ACK is harmless only after every manifest entry has passed its
+// size, EOF and optional hash checks and been published to its final path.
+fn check_end_receive(ack: Result<()>, finalized: usize, count: usize) -> Result<()> {
+    if finalized != count || count == 0 {
+        return ack;
+    }
+    if ack.is_err() {
+        tracing::warn!(
+            "[mishare receive] all {count} file(s) finalized, ignoring trailing end_receive error"
+        );
+    }
+    Ok(())
 }
 
 /// Inspects any queued lane chunks after all manifest files have completed.
@@ -785,6 +814,18 @@ struct FileReceiver {
 impl FileReceiver {
     fn complete(&self) -> bool {
         self.eof && self.written == self.size
+    }
+
+    async fn finish(mut self) -> Result<()> {
+        ensure!(self.complete(), "incomplete MiExpress file");
+        // Surface any pending Tokio write error before syncing and publishing.
+        self.file.flush().await?;
+        self.file.sync_all().await?;
+        ensure!(
+            self.file.metadata().await?.len() == self.size,
+            "MiExpress file length changed before finalization"
+        );
+        Ok(())
     }
 
     async fn write_chunk(&mut self, chunk: FileChunk) -> Result<u64> {
@@ -902,7 +943,8 @@ impl ReceiveLanes {
                 let tx = tx.clone();
                 let active_rx = transfer_active.clone();
                 readers.spawn(async move {
-                    if let Err(error) = read_lane(stream, &key, &tx, active_rx).await {
+                    if let Err(error) = read_lane(stream, &key, &tx, active_rx, REPLY_TIMEOUT).await
+                    {
                         let _ = tx.send(Err(error)).await;
                     }
                 });
@@ -937,13 +979,13 @@ async fn wait_channel_closed(events: &mut broadcast::Receiver<ChannelEvent>) -> 
 }
 
 async fn read_lane(
-    mut stream: TcpStream,
+    mut stream: impl AsyncRead + Unpin,
     key: &[u8; 16],
     tx: &mpsc::Sender<Result<FileChunk>>,
     mut transfer_active: tokio::sync::watch::Receiver<bool>,
+    frame_timeout: Duration,
 ) -> Result<()> {
-    // Wait until the user confirms and `TAG_REQUEST` is accepted before starting the 60s
-    // per-read idle timeout so a slow confirmation dialog never kills connected TCP lanes.
+    // Do not read any payload before confirmation and acceptance of `TAG_REQUEST`.
     // The wait must cover the whole pre-transfer window: offer preparation up to 60s
     // plus the user confirmation dialog up to 60s, plus 15s of slack = 135s. A shorter
     // wait (previously 75s) could close the lane before a user who confirms late.
@@ -956,12 +998,32 @@ async fn read_lane(
     let cipher = express::new_cipher(key)?;
     let mut header = [0u8; 10];
     let mut nonce_tag = [0u8; 28];
-    while timeout(REPLY_TIMEOUT, stream.read(&mut header[..1]))
-        .await
-        .context("timed out reading MiExpress TCP lane header")??
-        != 0
-    {
-        timeout(REPLY_TIMEOUT, stream.read_exact(&mut header[1..]))
+    // Do NOT apply `REPLY_TIMEOUT` while waiting for the first byte of the next
+    // frame on an idle lane (DS-M3), and treat a clean/reset close on an idle lane
+    // between frames as a benign lane exit rather than aborting the whole transfer
+    // (G-M3). If all lanes close prematurely, the main loop still fails with EOF;
+    // mid-frame stalls/truncations after byte 0 still propagate errors immediately.
+    loop {
+        match stream.read(&mut header[..1]).await {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                tracing::debug!(
+                    "[mishare receive] idle TCP lane closed between frames ({err}); exiting lane"
+                );
+                break;
+            }
+            Err(err) => return Err(err.into()),
+        }
+        timeout(frame_timeout, stream.read_exact(&mut header[1..]))
             .await
             .context("timed out reading MiExpress TCP lane header")??;
         let length = u32::from_be_bytes(header[6..].try_into()?) as usize;
@@ -969,13 +1031,13 @@ async fn read_lane(
             (30..=MAX_TCP_BODY).contains(&length),
             "invalid MiExpress TCP packet length"
         );
-        timeout(REPLY_TIMEOUT, stream.read_exact(&mut nonce_tag))
+        timeout(frame_timeout, stream.read_exact(&mut nonce_tag))
             .await
             .context("timed out reading MiExpress TCP lane auth tag")??;
         let nonce: [u8; 12] = nonce_tag[..12].try_into()?;
         let tag: [u8; 16] = nonce_tag[12..28].try_into()?;
         let mut body = vec![0u8; length - 28];
-        timeout(REPLY_TIMEOUT, stream.read_exact(&mut body))
+        timeout(frame_timeout, stream.read_exact(&mut body))
             .await
             .context("timed out reading MiExpress TCP lane payload")??;
         let chunk = express::decode_tcp_in_place(&cipher, &nonce, &tag, body)?;
@@ -990,9 +1052,57 @@ async fn read_lane(
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn linux_miexpress_loopback_receives_out_of_order_chunks_and_eof() -> Result<()> {
+    async fn idle_lane_resumes_between_frames_but_times_out_mid_header() -> Result<()> {
+        let key = rand::random::<[u8; 16]>();
+        let (mut sender, stream) = tokio::io::duplex(1024);
+        let (tx, mut rx) = mpsc::channel(2);
+        let (_active, active_rx) = tokio::sync::watch::channel(true);
+        let frame_timeout = Duration::from_millis(20);
+        let reader = read_lane(stream, &key, &tx, active_rx, frame_timeout);
+        tokio::pin!(reader);
+
+        sender
+            .write_all(&express::tcp_packet(&key, 7, 0, b"a")?)
+            .await?;
+        // Keep the same reader alive well past its in-frame deadline, without
+        // enabling Tokio's test clock or waiting a real minute.
+        assert!(timeout(frame_timeout * 3, &mut reader).await.is_err());
+        assert_eq!(rx.try_recv()??.data, b"a");
+        sender
+            .write_all(&express::tcp_packet(&key, 7, 1, b"b")?)
+            .await?;
+        sender.write_all(&[0]).await?;
+        let err = timeout(Duration::from_secs(2), reader).await?.unwrap_err();
+        assert!(err.is::<tokio::time::error::Elapsed>());
+        assert_eq!(rx.try_recv()??.data, b"b");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_between_frame_eof_is_a_clean_lane_close() -> Result<()> {
+        let key = rand::random::<[u8; 16]>();
+        let packet = express::tcp_packet(&key, 7, 0, b"sample")?;
+        let (tx, mut rx) = mpsc::channel(1);
+        let (_active, active_rx) = tokio::sync::watch::channel(true);
+        read_lane(&[][..], &key, &tx, active_rx.clone(), REPLY_TIMEOUT).await?;
+        // Header, authentication tag and payload truncations must all propagate.
+        for len in [1, 9, 10, 37, 38, packet.len() - 1] {
+            let err = read_lane(&packet[..len], &key, &tx, active_rx.clone(), REPLY_TIMEOUT)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+        drop(tx);
+        assert!(rx.recv().await.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn miexpress_loopback_receives_out_of_order_chunks_and_eof() -> Result<()> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let socket = crate::transport::net_bypass::bind_tcp_to_local(Ipv4Addr::LOCALHOST)?;
         let mut sender = socket.connect(listener.local_addr()?).await?;
@@ -1000,7 +1110,10 @@ mod tests {
         let key = rand::random::<[u8; 16]>();
         let (tx, mut rx) = mpsc::channel(3);
         let (_active, active_rx) = tokio::sync::watch::channel(true);
-        let reader = tokio::spawn(async move { read_lane(stream, &key, &tx, active_rx).await });
+        let reader =
+            tokio::spawn(
+                async move { read_lane(stream, &key, &tx, active_rx, REPLY_TIMEOUT).await },
+            );
         let dir = std::env::temp_dir().join(format!("mishare-loopback-{}", Uuid::new_v4()));
         fs::create_dir(&dir).await?;
         let temporary = dir.join("test.partial");
@@ -1018,6 +1131,8 @@ mod tests {
             eof: false,
             ranges: BTreeMap::new(),
         };
+        // A preallocated file already has its final length, even when chunks are missing.
+        receiver.file.set_len(receiver.size).await?;
         let (first, last) = payload.split_at(65_536);
         for (offset, data) in [(first.len(), last), (payload.len(), &[][..]), (0, first)] {
             let packet = express::tcp_packet(&key, 7, offset as i64, data)?;
@@ -1026,12 +1141,13 @@ mod tests {
         sender.shutdown().await?;
         timeout(Duration::from_secs(5), reader).await???;
         while let Some(chunk) = rx.recv().await {
+            assert!(!receiver.complete(), "EOF alone cannot fill a gap");
             receiver.write_chunk(chunk?).await?;
         }
         assert!(receiver.complete());
-        receiver.file.flush().await?;
-        drop(receiver);
+        receiver.finish().await?;
         let output = finalize_received_file(&dir, &temporary, "互传测试.bin").await?;
+        assert!(!temporary.exists());
         assert_eq!(fs::read(&output).await?, payload);
         fs::remove_file(output).await?;
         fs::remove_dir(dir).await?;
@@ -1146,7 +1262,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mhc-preserve-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).await.unwrap();
 
-        // 1. Two-file batch: file 1 finalized, file 2 fails mid-stream -> file 1 stays, file 2 .partial removed.
+        // 1. File 1 stays published when file 2 is truncated before finalization.
         let tmp1 = dir.join(format!(".{}.partial", Uuid::new_v4()));
         std::fs::write(&tmp1, b"file-one-ok").unwrap();
         let published1 = finalize_received_file(&dir, &tmp1, "first.txt")
@@ -1155,11 +1271,30 @@ mod tests {
         assert!(!tmp1.exists());
 
         let tmp2 = dir.join(format!(".{}.partial", Uuid::new_v4()));
-        std::fs::write(&tmp2, b"half-written").unwrap();
-        let second_res: Result<()> = Err(anyhow::anyhow!("second file interrupted"));
-        if second_res.is_err() {
-            let _ = fs::remove_file(&tmp2).await;
-        }
+        let mut receiver = FileReceiver {
+            file: File::create(&tmp2).await.unwrap(),
+            id: 2,
+            size: 4,
+            written: 0,
+            cursor: 0,
+            eof: false,
+            ranges: BTreeMap::new(),
+        };
+        let chunk = |offset, data: &[u8]| FileChunk {
+            id: 2,
+            offset,
+            data: data.to_vec(),
+        };
+        receiver.write_chunk(chunk(0, b"data")).await.unwrap();
+        assert!(!receiver.complete(), "full byte count still requires EOF");
+        assert!(receiver.write_chunk(chunk(3, b"")).await.is_err());
+        receiver.write_chunk(chunk(4, b"")).await.unwrap();
+        assert!(receiver.complete());
+        // A late truncation must fail even when no hash came with the manifest.
+        receiver.file.flush().await.unwrap();
+        receiver.file.set_len(2).await.unwrap();
+        assert!(receiver.finish().await.is_err());
+        fs::remove_file(&tmp2).await.unwrap();
         assert!(published1.exists());
         assert_eq!(std::fs::read(&published1).unwrap(), b"file-one-ok");
         assert!(!tmp2.exists());
@@ -1170,9 +1305,9 @@ mod tests {
         let published2 = finalize_received_file(&dir, &tmp_end, "second.txt")
             .await
             .unwrap();
-        let end_receive_res: Result<()> = Err(anyhow::anyhow!("end_receive failed"));
-        assert!(end_receive_res.is_err());
-        assert!(published2.exists());
+        let failed_ack = || Err(anyhow::anyhow!("end_receive failed"));
+        assert!(check_end_receive(failed_ack(), 1, 2).is_err());
+        assert!(check_end_receive(failed_ack(), 2, 2).is_ok());
         assert_eq!(std::fs::read(&published2).unwrap(), b"end-receive-fail");
         assert!(!tmp_end.exists());
 

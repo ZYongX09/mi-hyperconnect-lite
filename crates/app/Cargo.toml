@@ -43,3 +43,12 @@ futures-lite = "2"
 ksni = { version = "0.4", features = ["blocking"] }
 libc = "0.2"
 zbus.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+] }

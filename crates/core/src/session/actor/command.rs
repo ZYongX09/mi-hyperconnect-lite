@@ -184,9 +184,6 @@ impl PhysicalActor {
         // `keep_inbound_lan` can preserve an active inbound LAN carrier.
         self.fail_upgrade(full, "link upgrade cancelled".into());
         if primary_networking {
-            if let Some(connection) = self.connections.get_mut(&full) {
-                connection.upgrade = UpgradeState::None;
-            }
             return Ok(());
         }
         let keep_inbound_lan = self
@@ -194,9 +191,6 @@ impl PhysicalActor {
             .get(&full)
             .is_some_and(|c| !c.outgoing && c.physical == 0 && self.transport.is_active());
         if keep_inbound_lan {
-            if let Some(connection) = self.connections.get_mut(&full) {
-                connection.upgrade = UpgradeState::None;
-            }
             self.fallback_quick_peer_port_to_lan(full).await;
             return Ok(());
         }
@@ -259,9 +253,26 @@ impl PhysicalActor {
             .get(&full)
             .context("upgrade Logical not found")?;
         ensure!(
-            connection.upgrade.is_client() && connection.phase == 3,
-            "upgrade Logical has not received service response"
+            self.closing.is_none()
+                && !connection.closing
+                && connection.auth.complete()
+                && connection.phase == 3
+                && connection.upgrade.is_client()
+                && !connection.upgrade.is_expired(Instant::now()),
+            "upgrade Logical is no longer pending or has not received service response"
         );
+        #[cfg(target_os = "linux")]
+        if medium == crate::session::MEDIUM_P2P {
+            ensure!(
+                self.transport.is_active()
+                    && self.transport.kind() == crate::session::LinkKind::Lan
+                    && self.session.prefer_p2p_upgrade()
+                    && !connection.outgoing
+                    && connection.physical == 0
+                    && connection.service == crate::protocol::service::PC_MISHARE_TRANSFER,
+                "inbound Linux MiShare upgrade no longer requested"
+            );
+        }
         ensure!(
             self.secondary.is_none(),
             "secondary Physical already exists"

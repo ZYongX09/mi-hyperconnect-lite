@@ -424,7 +424,55 @@ impl MiApp {
         ui.add_space(10.0);
         let mode = group(ui, 52.0);
         dirty |= paint_tray_mode_row(ui, mode, 16.0, &mut self.config.tray_open_mode);
+        #[cfg(windows)]
+        self.firewall_settings(ui);
         dirty
+    }
+
+    #[cfg(windows)]
+    fn firewall_settings(&mut self, ui: &mut Ui) {
+        let colors = palette(ui);
+        let busy = self.firewall_rx.is_some();
+        let enabled = !self.preview_mode && !self.ipc_blocked && !busy;
+        ui.add_space(14.0);
+        heading(ui, "Windows 防火墙入站放行");
+        egui::Frame::new()
+            .fill(colors.card)
+            .corner_radius(12)
+            .inner_margin(Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let hint = if self.preview_mode {
+                    "预览模式不修改防火墙规则。"
+                } else if busy {
+                    "正在等待管理员授权并写入规则…"
+                } else {
+                    "仅允许本地子网通过 TCP/UDP 访问本程序。点击后需管理员授权。"
+                };
+                ui.label(egui::RichText::new(hint).size(12.0).color(colors.secondary));
+                ui.add_space(8.0);
+                let clicked = ui
+                    .add_enabled_ui(enabled, |ui| {
+                        let label = if busy { "配置中…" } else { "一键配置" };
+                        super::soft_button(ui, label, vec2(92.0, 30.0)).clicked()
+                    })
+                    .inner;
+                if enabled && clicked {
+                    self.start_firewall_config(ui.ctx());
+                }
+                if let Some((ok, message)) = &self.firewall_status {
+                    ui.add_space(8.0);
+                    let color = if *ok { colors.success } else { colors.warning };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(message.as_str())
+                                .size(12.0)
+                                .color(color),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
     }
 
     fn about_settings(&mut self, ui: &mut Ui) {

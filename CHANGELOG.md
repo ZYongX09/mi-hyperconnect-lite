@@ -1,5 +1,69 @@
 # Changelog
 
+## 自用分支 · 同步上游 v2.5.1
+
+- Linux 保留 NetworkManager 真实频段声明、单网卡回切保护、手动收件、单播补充发现、已认证手机恢复、原生托盘与主题。合入并行传输、剪贴板、超时与字体修复。
+- Windows 支持蓝牙附近发现与显式选择发送目标、防火墙设置和高 DPI 修正。不会按名称把失败的局域网发送改投另一设备。
+- 不自动上传设备名和蓝牙地址，也不在退出时请求云端解绑。以下为上游发布记录，平台差异以本分支 README 为准。
+
+## v2.5.1 (2026-12-26)
+
+**互传加速与建连优化（定向 SSID 扫描 / ACM 快速回退 / 有线 PC 15s P2P 复用 / 并行 MiExpress 通道与 4 MiB TCP 缓冲）· 纯 Rust Windows 经典蓝牙 RFCOMM 入站通道 · 防火墙/剪贴板/会话/DPI 深度审查闭环修复**
+
+### 传输速度与建连优化
+- **Wi-Fi Direct 建连提速与有线 PC 复用（`crates/core/src/transport/p2p_win.rs`）**：
+  - 改用定向 `WlanScan(Some(ssid))`（150ms 等待）并注册 `WLAN_NOTIFICATION_SOURCE_ACM` 实时回调（按网卡 GUID 与目标 profile 精确过滤），两次 ACM 关联失败即快速回退局域网，已关联 L2 时避免重复 `WlanConnect`。
+  - 有线以太网 + Wi-Fi 双连 PC 新增 `15s` P2P SoftAP 复用保活（纯 Wi-Fi 笔记本仍保持传完即刻恢复原 Wi-Fi），连续发文件免重复切网。
+- **MiExpress TCP 发送端并发建连与缓冲调优（`crates/core/src/features/mishare/express.rs`）**：
+  - 8 通道改为 `JoinSet` 并发建连，并为发送端 socket 启用 `TCP_NODELAY` 与 `4 MiB` 收发缓冲调优。
+- **纯 Rust Windows 经典蓝牙 RFCOMM 服务（`crates/core/src/transport/ble/rfcomm_win.rs`、`ble/mod.rs`）**：
+  - 通过标准 Winsock2 `AF_BTH` / `BTHPROTO_RFCOMM` 注册小米 Lyra SDP UUID（`0000fcc0-36a2-11ea-8467-484d7e99a198`），零专有驱动与 UAC，带流式 `0x55 0xAA` 组帧、非阻塞入队、并发上限 16 与 10s 发送超时保护。
+
+### 深度审查修复与可靠性加固
+- **Windows 防火墙冲突检测与 COM 诊断（`crates/app/src/firewall.rs`、`diagnostics.rs`、`scripts/windows-dist/`）**：
+  - 一键放行后自动审计是否存在更高优先级的 TCP/UDP/ANY 入站 `BLOCK` 规则冲突并直接报错提示；诊断页改用只读 COM 枚举替代 `netsh` 解析，彻底消除中文系统 GBK 乱码与旧路径误判；批处理脚本统一转为标准 Windows `CRLF` 行尾并透传提权退出码。
+- **剪贴板同步与多设备稳定性（`crates/app/src/daemon.rs`、`crates/core/src/features/clipboard/`）**：
+  - 多设备同步仅在全部目标成功后提交去重状态；敏感/空剪贴板清空基线并支持 Windows 同内容重复制；新增 8 MiB 文本 / 64 MiB 图片上限提示与哨兵防刷日志；占用时重试 3 次，入站图片解码前后复核序号，发布前递增 `generation` 并在伴随文件拉取失败时保留已拉取文本/HTML。
+- **会话、MiShare 与 UI 边界修复（`crates/core/src/session/`、`mishare/receive.rs`、`crates/app/src/ui.rs`、`win32_window.rs`）**：
+  - 经由 `fail_upgrade` 与超时/取消切回 LAN 的 P2P 升级失败路径统一授予 10s `idle_timeout` 宽限期；所有文件落盘完成后尾部协议错误降级告警不再假报失败，空闲通道帧间重置静默退出。
+  - 修复双开阻断态（`ipc_blocked`）下禁止覆盖配置文件与重复托盘；补充 Win10 1607 `PMv1` DPI 回退与更新窗同缩放跨屏重钳；脱敏规则补充公网/CGNAT IPv4（仅保留 `169.254.0.0/16` 链路本地）。
+
+---
+
+## v2.5.0 (2026-12-26)
+
+**新增 Windows 原生 BLE 靠近发现与非局域网 PC→手机直连 · 应用内原生 COM 防火墙一键 UAC 放行（零脚本防杀软误报）· 小米云端 `dm/lyra` 设备名同步与退出自动解绑 · 手机→电脑局域网/代理/大文件传输与 Win10 高 DPI 专项修复**
+
+### 新增与优化
+- **Windows 原生 BLE 靠近发现与跨网 PC→手机传输（`crates/core/src/transport/ble/`、`crates/app/src/daemon.rs`）**：
+  - 完整实现 Lyra BLE `0x55 0xAA` 分片/重组与 IEEE CRC-32、`0xFCC0`/`0xFC66` TLV 扫描与广播、无配对 GATT 客户端/服务端及 `Session::connect_ble`/`accept_ble`。
+  - 电脑与手机不在同一局域网时，支持通过蓝牙 BLE 发现附近手机并自动握手拉起 Wi-Fi Direct 直连传输，且将非局域网 LAN 探测回退上限压至 `2.5s`（已有退避记录时直接走 BLE）。注：受 Windows WinRT 标准接口限制，非局域网「手机主动发电脑」暂不支持，开启热点或处于同一局域网时支持完整双向高速互传。
+  - 同步上报本机蓝牙 MAC（`bt_mac`）至小米云端；`BlePeripheral::is_healthy()` 自动监听休眠唤醒与蓝牙开关异常并重建广播。
+- **应用内一键配置 Windows 防火墙（`crates/app/src/firewall.rs`、`crates/app/src/main.rs`、`crates/app/src/ui.rs`）**：
+  - 在「功能与设置」新增「Windows 防火墙入站放行 → 一键配置」按钮，彻底告别 PowerShell/CMD 派生脚本，改为 100% 原生 Windows COM API（`INetFwPolicy2` / `INetFwRule`）+ 自提权（`--configure-firewall`），覆盖 `Domain / Private / Public`（`LocalSubnet`）并清理历史重复规则，兼容卡巴斯基等安全软件不误报。
+  - 提权失败时通过标准用户预建临时文件回传精确 COM 错误码与步骤说明，设置页文本自动裁剪并支持悬停查看完整详情。
+- **小米云端设备生命周期集成（`crates/core/src/identity/account.rs`、`crates/app/src/daemon.rs`）**：
+  - 新增 `dm/lyra/deleteDevice`（退出登录时先尝试云端解绑本机设备，消除手机端残留旧电脑图标）、`dm/lyra/updateDevice`（启动/登录/改名时同步自定义名称与蓝牙 MAC 至小米云端）与 `dm/lyra/pullDeviceInfo`。
+
+### 手机→电脑传输与 Win10 高 DPI 修复
+- **手机→电脑入站连接与代理/多网卡兼容（`crates/core/src/session/actor/logical.rs`、`sdk.rs`、`crates/app/src/daemon.rs`）**：
+  - 仅在开启「高速传输（Wi-Fi 直连）」时对外宣告 `WifiCapabilities::gc_capable()` 与 `p2p_device_address`，切换开关时自动重连生效。
+  - 入站 SDK UDP 绑定 `0.0.0.0:0` 并对齐 MiExpress TCP 逻辑（支持多物理网卡、透明代理/TUN 场景与回退地址，收到非匹配 `sdk_id` 控制帧静默忽略不误拆通道）；缺少手机证书缓存时给出清晰中文指引。
+- **修复 >60s 大文件传输空闲通道误超时（`crates/core/src/features/mishare/receive.rs`）**：移除多通道有序传输模式下空闲 lane 首字节 `60s` 读超时，防止长时间大文件接收被空闲通道提前中断。
+- **Win10 原生标题栏自动迁移与跨屏高 DPI 修复（`crates/core/src/config.rs`、`crates/app/src/ui.rs`）**：
+  - 引入 `config_version = 2` 一次性迁移，为老配置中的 Win10 用户自动开启系统原生标题栏并兼容所有局部保存路径；隐藏原生标题栏模式下的重复内嵌关闭按钮。
+  - 使用 `EnumDisplayMonitors` + `system_dpi_scale()` 重写跨屏位置钳制与窗口坐标记录，混合 DPI 多屏拖拽与重开不再错位或裁切。
+
+### 多轮全量审查修复
+- **恢复 `reqwest` 的 `socks` 与 `rustls-tls-native-roots` 特性（`V250-H01`）**：避免纯 SOCKS5 代理静默回退直连与系统根证书校验失败。
+- **修复开机自启对账编码与转义（`V250-M01`）**：Windows 改用 `RegGetValueW` 原生读取 UTF-16 `REG_SZ`；Linux 统一 XDG 转义。
+- **并发与资源清理闭环（`DS-M1`～`DS-M3`、`DS-L1`～`DS-L2`、`FIN-L1`～`FIN-L2`、`V250-L01`～`V250-L02`）**：单调 `attempt_id` 防止陈旧建连回包覆盖新连接；`StartCleanupGuard` 与 `upgrade_ble_to_p2p` 异常路径确保释放 BLE/P2P 句柄；消除 `ipc-writer` 2ms 空转轮询；加固损坏 `install-id` 备份命名。
+
+### 测试验证
+- `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings -W clippy::undocumented_unsafe_blocks` 零警告通过；`cargo test --workspace` 全量通过。
+
+---
+
 ## v2.4.5 (2026-12-25)
 
 **新增剪贴板定向同步（按设备白名单）· 新增局域网 PC 传 PC（实验性开关，默认关闭）· 新增二级设置页面 · 修复逻辑槽位路由与 `net_bypass` 缓冲区重试（R2-L01）**

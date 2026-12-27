@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -326,6 +326,30 @@ impl LocalData {
         }
     }
 }
+// Advance and notify under the same watch lock. A send completing later must
+// not wake (and cancel) a fetch that started while the send was in flight.
+fn advance_generation(updates: &watch::Sender<u64>) -> u64 {
+    let mut generation = 0;
+    updates.send_modify(|current| {
+        *current = current.wrapping_add(1);
+        generation = *current;
+    });
+    generation
+}
+
+fn deliver_if_current(
+    updates: &watch::Sender<u64>,
+    generation: u64,
+    contents: &broadcast::Sender<ClipboardContent>,
+    content: ClipboardContent,
+) {
+    // Keep the read guard through the synchronous enqueue, not across an await.
+    let current = updates.borrow();
+    if *current == generation {
+        let _ = contents.send(content);
+    }
+}
+
 #[derive(Clone)]
 struct ContextData {
     session: Session,
@@ -333,8 +357,7 @@ struct ContextData {
     local: Arc<Mutex<BTreeMap<u8, LocalData>>>,
     channels: Arc<Mutex<Vec<Channel>>>,
     contents: broadcast::Sender<ClipboardContent>,
-    generation: Arc<AtomicU64>,
-    updates: watch::Sender<()>,
+    updates: watch::Sender<u64>,
     stop: watch::Sender<bool>,
     service_enabled: Arc<AtomicBool>,
     serve_semaphore: Arc<tokio::sync::Semaphore>,
@@ -376,14 +399,13 @@ impl Clipboard {
             .set_clipboard_active(true)
             .await
             .context("failed to activate UniversalClipboard channel")?;
-        let (updates, _) = watch::channel(());
+        let (updates, _) = watch::channel(0);
         let context = ContextData {
             session: session.clone(),
             cache,
             local: Arc::new(Mutex::new(BTreeMap::new())),
             channels: Arc::new(Mutex::new(Vec::new())),
             contents,
-            generation: Arc::new(AtomicU64::new(0)),
             updates,
             stop: stop.clone(),
             service_enabled: Arc::new(AtomicBool::new(true)),
@@ -474,14 +496,14 @@ impl Clipboard {
             history.insert(sequence, local);
             prune_local_history(&mut history, epoch_ms());
         }
+        // Invalidate older fetches before the first send await, even if it fails (C-07).
+        advance_generation(&self.inner.context.updates);
         if let Err(err) = self.inner.context.session.send_networking(1, &frame).await {
             let mut history =
                 crate::common::lock_or_recover(&self.inner.context.local, "clipboard.local");
             history.remove(&sequence);
             return Err(err);
         }
-        self.inner.context.generation.fetch_add(1, Ordering::AcqRel);
-        self.inner.context.updates.send_replace(());
         self.inner.context.session.report_phase(format!(
             "clipboard: published sequence={sequence} items={}; retaining content for phone fetch",
             advertisement.mimes.len()
@@ -526,20 +548,16 @@ async fn run(
                     match TopicAdvertisement::decode(&data) {
                         Ok(items) => for metadata in items {
                             context.session.report_phase(format!("clipboard: phone metadata sequence={} items={} extend={} advanced={}", metadata.sequence, metadata.mimes.len(), metadata.extended.len(), metadata.advanced));
-                            let generation = context.generation.fetch_add(1, Ordering::AcqRel) + 1;
-                            context.updates.send_replace(());
+                            let generation = advance_generation(&context.updates);
                             if let Some(content) = inline_content(&metadata) {
-                                let _ = context.contents.send(content);
+                                deliver_if_current(&context.updates, generation, &context.contents, content);
                                 continue;
                             }
                             let next = context.clone(); let stop = stopped.clone(); let updates = context.updates.subscribe();
                             jobs.spawn(async move {
                                 let content = fetch(&next, &metadata, stop.clone(), generation, updates).await?;
-                                if !*stop.borrow()
-                                    && next.generation.load(Ordering::Acquire) == generation
-                                    && let Some(content) = content
-                                {
-                                    let _ = next.contents.send(content);
+                                if !*stop.borrow() && let Some(content) = content {
+                                    deliver_if_current(&next.updates, generation, &next.contents, content);
                                 }
                                 Ok::<(), anyhow::Error>(())
                             });
@@ -621,7 +639,7 @@ async fn deactivate(context: &ContextData) -> Result<()> {
 async fn with_channel(
     context: &ContextData,
     stopped: &mut watch::Receiver<bool>,
-    updates: &mut watch::Receiver<()>,
+    updates: &mut watch::Receiver<u64>,
 ) -> Result<Option<Channel>> {
     if *stopped.borrow() {
         return Ok(None);
@@ -657,6 +675,28 @@ fn clipboard_capability_enabled(capability: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::clipboard_capability_enabled;
+
+    #[test]
+    fn a_new_publish_invalidates_old_fetches_but_not_the_next_inbound_item() {
+        use super::{ClipboardContent, advance_generation, deliver_if_current};
+        let (updates, _) = tokio::sync::watch::channel(0);
+        let (contents, mut rx) = tokio::sync::broadcast::channel(2);
+        let stale = advance_generation(&updates);
+        let old_fetch = updates.subscribe();
+        advance_generation(&updates); // local publish starts
+        assert!(old_fetch.has_changed().unwrap());
+        let latest = advance_generation(&updates);
+        let new_fetch = updates.subscribe();
+        deliver_if_current(&updates, stale, &contents, ClipboardContent::default());
+        assert!(rx.is_empty());
+        let item = ClipboardContent {
+            text: Some("new".into()),
+            ..Default::default()
+        };
+        deliver_if_current(&updates, latest, &contents, item.clone());
+        assert_eq!(rx.try_recv().unwrap(), item);
+        assert!(!new_fetch.has_changed().unwrap());
+    }
 
     #[test]
     fn capability_accepts_empty_and_set_bit_rejects_cleared_bit() {

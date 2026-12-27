@@ -83,7 +83,7 @@ impl MiShare {
             };
             // Guard closes the channel if `try_join!` short-circuits on a
             // `prepare_outgoing` error or if this future is dropped (M-17).
-            let mut close_guard = ChannelCloseGuard::new(channel.clone());
+            let close_guard = ChannelCloseGuard::new(channel.clone());
             tracing::info!(
                 "[mishare send] session={} MiExpress control channel ready link={} channel={} elapsed_ms={}",
                 self.session.log_id(),
@@ -95,14 +95,18 @@ impl MiShare {
             let data = control
                 .connect_data(channel.local_ip(), channel.peer_ip(), context)
                 .await?;
-            let _ = close_guard.disarm();
-            Ok((channel, control, data))
+            // The handshake can finish before hashing fails. Keep the guard in
+            // try_join!'s completed result until both branches have succeeded.
+            Ok((close_guard, control, data))
         };
         let prepare_fut = prepare_outgoing(paths, &self.device_name, context);
         // Short-circuit immediately on either local prepare error or handshake
         // error so local stat/read failures are never masked by timeouts (M-17).
-        let (outgoing, (channel, mut control, mut data)) =
+        let (outgoing, (mut close_guard, mut control, mut data)) =
             tokio::try_join!(prepare_fut, open_and_handshake)?;
+        let channel = close_guard
+            .disarm()
+            .context("MiExpress control channel missing")?;
         if let Err(error) = context.check_cancel() {
             let _ = channel.close().await;
             return Err(error);
@@ -259,6 +263,32 @@ enum StreamMode {
     Parallel,
 }
 
+// Start all negotiated lanes together. Dropping the set on timeout, cancellation
+// or the first error aborts outstanding connects; never return a partial pool.
+async fn connect_lanes<T, F>(lanes: u8, mut connect: impl FnMut() -> F) -> Result<Vec<T>>
+where
+    T: Send + 'static,
+    F: Future<Output = std::io::Result<T>> + Send + 'static,
+{
+    ensure!(
+        (1..=16).contains(&lanes),
+        "phone negotiated invalid MiExpress TCP lane count: {lanes}"
+    );
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..lanes {
+        set.spawn(connect());
+    }
+    let mut sockets = Vec::with_capacity(lanes.into());
+    while let Some(joined) = set.join_next().await {
+        sockets.push(
+            joined
+                .context("MiExpress TCP connect task failed")?
+                .context("failed to connect MiExpress TCP channel")?,
+        );
+    }
+    Ok(sockets)
+}
+
 impl Control {
     pub(super) fn new(channel: Channel) -> Self {
         Self {
@@ -322,25 +352,22 @@ impl Control {
         else {
             bail!("first MiExpress message from phone was not a TCP handshake");
         };
-        ensure!(
-            (1..=16).contains(&lanes),
-            "phone negotiated invalid MiExpress TCP lane count: {lanes}"
-        );
         tracing::info!(
             "[mishare send] MiExpress TCP handshake received: local={local} peer={peer}:{port} lanes={lanes}"
         );
+        let connect = || async move {
+            let socket = crate::transport::net_bypass::bind_tcp_to_local(local)?;
+            let stream = socket.connect(SocketAddr::from((peer, port))).await?;
+            stream.set_nodelay(true)?;
+            crate::transport::net_bypass::tune_tcp_stream_buffers(&stream, 4 * 1024 * 1024);
+            Ok(stream)
+        };
         let sockets = tokio::select! {
+            biased;
             _ = context.cancelled() => bail!("file transfer task cancelled"),
-            result = tokio::time::timeout(SETUP_TIMEOUT, async {
-                let mut sockets = Vec::with_capacity(lanes.into());
-                for _ in 0..lanes {
-                    let socket = crate::transport::net_bypass::bind_tcp_to_local(local)?;
-                    let stream = socket.connect(SocketAddr::from((peer, port))).await?;
-                    stream.set_nodelay(true)?;
-                    sockets.push(stream);
-                }
-                Ok::<_, std::io::Error>(sockets)
-            }) => result.context("timed out connecting MiExpress TCP channel")?.context("failed to connect MiExpress TCP channel")?,
+            result = tokio::time::timeout(SETUP_TIMEOUT, connect_lanes(lanes, connect)) => {
+                result.context("timed out connecting MiExpress TCP channel")??
+            }
         };
         tracing::info!("[mishare send] MiExpress TCP connected: lanes={lanes}");
         DataSockets::new(key, sockets)
@@ -719,5 +746,60 @@ impl DataSockets {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::{sync::Barrier, time::timeout};
+
+    #[tokio::test]
+    async fn lane_setup_is_concurrent_and_bounded_before_spawning() -> Result<()> {
+        for count in [0, 17, u8::MAX] {
+            let result = connect_lanes(count, || -> std::future::Ready<std::io::Result<()>> {
+                panic!("invalid lane count must not start a connection")
+            })
+            .await;
+            assert!(result.is_err());
+        }
+        for count in [1, 16] {
+            let barrier = Arc::new(Barrier::new(usize::from(count)));
+            let connect = || {
+                let barrier = barrier.clone();
+                async move {
+                    barrier.wait().await;
+                    Ok(())
+                }
+            };
+            let sockets = timeout(Duration::from_secs(2), connect_lanes(count, connect)).await??;
+            assert_eq!(sockets.len(), usize::from(count));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_lane_aborts_pending_siblings_instead_of_returning_partial_pool() -> Result<()> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        let mut index = 0;
+        let connect = || {
+            index += 1;
+            let lane = index;
+            let guard = tx.clone();
+            async move {
+                let _guard = guard;
+                match lane {
+                    1 => Ok(()),
+                    2 => Err(std::io::Error::other("connect failed")),
+                    _ => std::future::pending().await,
+                }
+            }
+        };
+        let result = timeout(Duration::from_secs(2), connect_lanes(3, connect)).await?;
+        assert!(result.is_err());
+        drop(tx);
+        assert!(timeout(Duration::from_secs(2), rx.recv()).await?.is_none());
+        Ok(())
     }
 }

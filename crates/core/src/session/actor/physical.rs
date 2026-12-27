@@ -314,11 +314,21 @@ impl PhysicalActor {
                 full,
                 reason: reason.clone(),
             });
-        if self
-            .upgrade
-            .as_ref()
-            .is_some_and(|upgrade| upgrade.full == full)
+        // Clear any pending `UpgradeState::Client` and grant LAN fallback grace even
+        // when the failure occurred during negotiation (before `self.upgrade` became
+        // `PendingPhysical`, E-02).
+        let had_client = self
+            .connections
+            .get_mut(&full)
+            .is_some_and(|c| std::mem::take(&mut c.upgrade).is_client());
+        let attaching = self.upgrade.as_ref().is_some_and(|u| u.full == full);
+        if (had_client || attaching)
+            && self.transport.is_active()
+            && self.transport.kind() == crate::session::LinkKind::Lan
         {
+            self.grant_fallback_grace();
+        }
+        if attaching {
             let Some(upgrade) = self.upgrade.take() else {
                 return;
             };
@@ -335,9 +345,6 @@ impl PhysicalActor {
                     .transition(crate::session::SessionState::Active {
                         kind: self.transport.kind(),
                     });
-            }
-            if let Some(connection) = self.connections.get_mut(&full) {
-                connection.upgrade = super::UpgradeState::None;
             }
             let primary_networking = full == self.network_full;
             let keep_inbound_lan = self

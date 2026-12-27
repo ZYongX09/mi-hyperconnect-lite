@@ -6,6 +6,9 @@
 mod autostart;
 mod daemon;
 mod diagnostics;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod firewall;
 mod icon;
 mod ipc;
 mod popup_win32;
@@ -45,6 +48,11 @@ struct Cli {
     #[arg(long)]
     status: bool,
 
+    /// Scan nearby Xiaomi Lyra BLE devices for SECS seconds (non-LAN discovery test).
+    #[cfg(windows)]
+    #[arg(long, exclusive = true, value_name = "SECS")]
+    ble_scan: Option<u64>,
+
     /// Send one or more files directly to the first discovered Xiaomi device (headless CLI).
     #[arg(long, num_args = 1..)]
     send: Vec<PathBuf>,
@@ -68,17 +76,35 @@ struct Cli {
     /// Preview with demo data (6 = standalone Send UI, 7 = update, 8 = Linux receive or Windows Star, 9 = Star, 10 = settings hub, 11 = QR, 12 = general, 13 = about, 14 = clipboard, 15 = LAN PC transfer).
     #[arg(long, exclusive = true)]
     preview_step: Option<u8>,
+
+    /// Internal elevated helper: write local-subnet Windows Firewall inbound rules via COM API and exit.
+    #[cfg(windows)]
+    #[arg(long, hide = true, conflicts_with_all = ["daemon", "settings", "send_ui", "status", "send", "update_ui", "update_payload", "version_verbose"])]
+    configure_firewall: bool,
+
+    /// Internal elevated helper: pre-created UTF-8 file path to record COM failure details.
+    #[cfg(windows)]
+    #[arg(long, hide = true, requires = "configure_firewall")]
+    configure_firewall_err: Option<PathBuf>,
 }
 
 #[test]
 fn preview_cannot_dispatch_a_real_operation() {
-    assert!(Cli::try_parse_from(["mi-hyperconnect", "--preview-step", "10"]).is_ok());
+    for step in 1..=15 {
+        assert!(
+            Cli::try_parse_from(["mi-hyperconnect", "--preview-step", &step.to_string()]).is_ok()
+        );
+    }
     for action in [
         "--daemon",
         "--send-ui",
         "--status",
         "--settings",
         "--update-ui",
+        #[cfg(target_os = "linux")]
+        "--confirm-offer",
+        #[cfg(windows)]
+        "--configure-firewall",
     ] {
         assert!(Cli::try_parse_from(["mi-hyperconnect", "--preview-step", "10", action]).is_err());
     }
@@ -94,6 +120,32 @@ fn preview_cannot_dispatch_a_real_operation() {
     );
 }
 
+#[test]
+fn windows_actions_are_platform_specific_and_exclude_preview() {
+    for args in [
+        &["--ble-scan", "2"][..],
+        &[
+            "--configure-firewall",
+            "--configure-firewall-err",
+            "error.txt",
+        ][..],
+    ] {
+        assert_eq!(
+            Cli::try_parse_from(["mi-hyperconnect"].into_iter().chain(args.iter().copied()))
+                .is_ok(),
+            cfg!(windows)
+        );
+        assert!(
+            Cli::try_parse_from(
+                ["mi-hyperconnect", "--preview-step", "12"]
+                    .into_iter()
+                    .chain(args.iter().copied())
+            )
+            .is_err()
+        );
+    }
+}
+
 fn main() -> Result<()> {
     win32_window::enable_dpi_awareness();
     let cli = Cli::parse();
@@ -103,8 +155,23 @@ fn main() -> Result<()> {
     } else if cli.preview_step == Some(8) {
         return ui::receive_confirm::preview();
     }
+    #[cfg(windows)]
+    if cli.configure_firewall {
+        match firewall::apply_firewall_rules_elevated() {
+            Ok(()) => std::process::exit(0),
+            Err(err) => {
+                if let Some(ref path) = cli.configure_firewall_err {
+                    firewall::write_elevated_error_file(path, &err);
+                }
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+    }
     // Attach parent console ONLY for CLI commands in Windows Release builds (fixes AUDIT 3.3).
     let is_cli = cli.status || !cli.send.is_empty() || cli.version_verbose;
+    #[cfg(windows)]
+    let is_cli = is_cli || cli.ble_scan.is_some();
     if is_cli {
         win32_window::attach_parent_console();
     }
@@ -136,6 +203,77 @@ fn main() -> Result<()> {
             ..Default::default()
         }
     };
+
+    #[cfg(windows)]
+    if let Some(secs) = cli.ble_scan {
+        let rt = tokio::runtime::Runtime::new()?;
+        rt.block_on(async move {
+            let store = AccountStore::default_store();
+            let uid = store
+                .active_record()
+                .ok()
+                .flatten()
+                .map(|a| a.user_id)
+                .unwrap_or_default();
+            let dur = Duration::from_secs(secs.clamp(2, 60));
+            println!(
+                "Scanning nearby Xiaomi Lyra BLE devices for {}s (account filter={})...",
+                dur.as_secs(),
+                if uid.is_empty() { "none" } else { "active" }
+            );
+            let (watcher, mut rx) = mi_core::ble::BleWatcher::start(&uid)?;
+            let mut seen = std::collections::BTreeMap::<String, mi_core::ble::BleDevice>::new();
+            let deadline = tokio::time::Instant::now() + dur;
+            let mut diag_tick = tokio::time::interval(Duration::from_secs(2));
+            diag_tick.tick().await;
+            let mut cycled = false;
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    _ = diag_tick.tick() => {
+                        let st = watcher.stats();
+                        println!(
+                            "  [tick] status={:?} ext={} stopped={} raw_ads={} lyra_ads={} restarts={}",
+                            st.status_code, st.allow_extended, st.stopped, st.raw_ads, st.lyra_ads, st.restarts
+                        );
+                        if !cycled && st.raw_ads == 0 {
+                            cycled = true;
+                            println!("  [tick] raw_ads=0, cycling watcher with ext toggle...");
+                            if let Err(err) = watcher.restart(true) {
+                                println!("  [tick] restart error: {err:#}");
+                            }
+                        }
+                    }
+                    ev = rx.recv() => match ev {
+                        Some(mi_core::ble::BleEvent::Upsert(dev)) => {
+                            let is_new = !seen.contains_key(&dev.address);
+                            if is_new {
+                                println!(
+                                    "  + {} ({}) uuid=0x{:04X} type={} rssi={:?} same_account={:?}",
+                                    dev.name,
+                                    dev.address,
+                                    dev.service_uuid,
+                                    dev.advertisement.device_type,
+                                    dev.rssi,
+                                    dev.advertisement.same_account
+                                );
+                            }
+                            seen.insert(dev.address.clone(), dev);
+                        }
+                        Some(mi_core::ble::BleEvent::Removed { .. }) => {}
+                        None => break,
+                    }
+                }
+            }
+            let st = watcher.stats();
+            println!(
+                "BLE summary: status={:?} ext={} raw_ads={} lyra_ads={} restarts={} found={}",
+                st.status_code, st.allow_extended, st.raw_ads, st.lyra_ads, st.restarts, seen.len()
+            );
+            Ok::<(), anyhow::Error>(())
+        })?;
+        return Ok(());
+    }
 
     if cli.status {
         let rt = tokio::runtime::Runtime::new()?;
@@ -336,10 +474,14 @@ fn open_gui(
     } else {
         "小米互联轻量版"
     };
-    let [win_w, win_h] = ui::clamped_window_size([
-        initial_screen.window_width(),
-        initial_screen.window_height(),
-    ]);
+    let native_titlebar = ui::should_use_native_titlebar(&config);
+    let [win_w, win_h] = ui::clamped_window_size(
+        [
+            initial_screen.window_width(),
+            initial_screen.window_height(),
+        ],
+        native_titlebar,
+    );
     let saved_pos = if initial_screen == Screen::SendFiles {
         config.send_window_pos
     } else {
@@ -352,7 +494,6 @@ fn open_gui(
     } else {
         icon::Role::App
     };
-    let native_titlebar = ui::should_use_native_titlebar(&config);
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([win_w, win_h])
         .with_resizable(false)
@@ -403,7 +544,8 @@ fn open_update_gui(
 ) -> Result<()> {
     let title = "发现新版本 · 小米互联轻量版";
     let native_titlebar = ui::should_use_native_titlebar(&config);
-    let [win_w, win_h] = ui::clamped_window_size([ui::UPDATE_WIN_W, ui::UPDATE_WIN_H]);
+    let [win_w, win_h] =
+        ui::clamped_window_size([ui::UPDATE_WIN_W, ui::UPDATE_WIN_H], native_titlebar);
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([win_w, win_h])
         .with_resizable(false)

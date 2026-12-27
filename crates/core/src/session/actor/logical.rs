@@ -611,22 +611,16 @@ impl PhysicalActor {
             return Ok(());
         }
         ensure!(key.len() == 32, "invalid PeerPort key length");
+        // A LAN fallback must bind the original LAN address, never the new Direct route
+        // or a wildcard. Don't install the transport key until the socket is ready.
+        let (local_ip, peer_ip) = self.route_for(c.physical);
+        ensure!(
+            !local_ip.is_unspecified() && !peer_ip.is_unspecified(),
+            "SDK media requires an active IPv4 route"
+        );
+        let socket = crate::transport::net_bypass::bind_udp_to_local(local_ip).await?;
+        let port = socket.local_addr()?.port();
         let prev_key = std::mem::replace(&mut c.trans_key, Zeroizing::new(key.to_vec()));
-        let (local_ip, _) = self.route_for(c.physical);
-        let socket = match crate::transport::net_bypass::bind_udp_to_local(local_ip).await {
-            Ok(sock) => sock,
-            Err(err) => {
-                c.trans_key = prev_key;
-                return Err(err.into());
-            }
-        };
-        let port = match socket.local_addr() {
-            Ok(addr) => addr.port(),
-            Err(err) => {
-                c.trans_key = prev_key;
-                return Err(err.into());
-            }
-        };
         let reply = ChannelControl::peer_port_response(request_id, c.sdk_id, port);
         let wrapped_reply = match c
             .auth

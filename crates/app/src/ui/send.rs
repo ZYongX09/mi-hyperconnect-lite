@@ -153,6 +153,14 @@ fn summary(ui: &Ui, side: Rect, files: &[PathBuf], preview: bool) {
         });
 }
 
+fn target_still_present(devices: &[DeviceEndpoint], selected: &DeviceEndpoint) -> bool {
+    if selected.instance.starts_with("ble:") {
+        devices.iter().any(|ep| ep.instance == selected.instance)
+    } else {
+        devices.contains(selected)
+    }
+}
+
 fn device_grid(
     ui: &mut Ui,
     area: Rect,
@@ -187,7 +195,9 @@ fn device_grid(
                     if !ui.is_rect_visible(cell) {
                         continue;
                     }
-                    let online = connected.contains(&(ep.ip, ep.port));
+                    // BLE candidates share the placeholder LAN endpoint; only the instance identifies them.
+                    let ble = ep.instance.strip_prefix("ble:");
+                    let online = ble.is_none() && connected.contains(&(ep.ip, ep.port));
                     let id = ui.id().with(("send_orb", ep.ip, ep.port, &ep.instance));
                     let resp = ui
                         .interact(cell, id, if busy { Sense::hover() } else { Sense::click() })
@@ -196,7 +206,13 @@ fn device_grid(
                         } else {
                             egui::CursorIcon::PointingHand
                         })
-                        .on_hover_text(format!("{} ({})", ep.name, ep.ip));
+                        .on_hover_text(match ble {
+                            Some(address) => format!(
+                                "{}（蓝牙发现 · {address}）\n点击后尝试建立直连并发送文件",
+                                ep.name
+                            ),
+                            None => format!("{} ({})", ep.name, ep.ip),
+                        });
                     if (resp.hovered() || resp.has_focus()) && !busy {
                         ui.painter().rect_filled(cell, 18.0, colors.hover);
                     }
@@ -238,9 +254,19 @@ fn device_grid(
                         ui,
                         cell.center_top() + vec2(0.0, 123.0),
                         Align2::CENTER_CENTER,
-                        if online { "已连接" } else { "已发现" },
+                        if ble.is_some() {
+                            "蓝牙发现"
+                        } else if online {
+                            "已连接"
+                        } else {
+                            "已发现"
+                        },
                         13.0,
-                        colors.secondary,
+                        if ble.is_some() {
+                            colors.link
+                        } else {
+                            colors.secondary
+                        },
                     );
                     if !busy && resp.clicked() {
                         selected = Some(ep.clone());
@@ -315,7 +341,7 @@ impl MiApp {
             self.drain_events(ctx);
             let appended = !self.send_queue.is_empty();
             self.add_paths(picked);
-            if appended || !self.devices.contains(&ep) {
+            if self.ipc_blocked || appended || !target_still_present(&self.devices, &ep) {
                 return;
             }
         }
@@ -819,6 +845,24 @@ impl MiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ble_target_must_still_match_the_clicked_instance_after_file_picker() {
+        use std::net::Ipv4Addr;
+        let mut selected = DeviceEndpoint::new(Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED, 0);
+        selected.name = "Phone".into();
+        selected.instance = "ble:AA".into();
+        let mut other = selected.clone();
+        other.instance = "ble:BB".into();
+        assert!(!target_still_present(
+            std::slice::from_ref(&other),
+            &selected
+        ));
+        let mut refreshed = selected.clone();
+        refreshed.name = "Phone Pro".into();
+        assert!(target_still_present(&[other, refreshed], &selected));
+    }
+
     #[test]
     fn standalone_file_size_precision() {
         assert_eq!(size_text(0), "");

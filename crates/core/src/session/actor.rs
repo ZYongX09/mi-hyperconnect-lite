@@ -858,9 +858,7 @@ impl PhysicalActor {
                 target: "session",
                 "[session] clearing timed-out UpgradeState::Client on full={full}"
             );
-            if let Some(c) = self.connections.get_mut(&full) {
-                c.upgrade = UpgradeState::None;
-            }
+            // Let fail_upgrade observe the pending client and grant LAN grace exactly once.
             self.fail_upgrade(full, "link upgrade negotiation timed out".into());
             self.fallback_quick_peer_port_to_lan(full).await;
         }
