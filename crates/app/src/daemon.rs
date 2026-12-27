@@ -1973,6 +1973,8 @@ where
                         }
                         broadcast_connected(&devices_by_instance, &sessions);
                         mdns_watcher.refresh();
+                        #[cfg(target_os = "linux")]
+                        mdns_watcher.poll_unicast(true);
                     }
 
                     tokio::select! {
@@ -2212,6 +2214,8 @@ where
                                 lock_unpoisoned(&login_gate).epoch = account_epoch;
                                 cancel_connections(&mut connecting);
                                 recent = RecentPeers::default();
+                                #[cfg(target_os = "linux")]
+                                mdns_watcher.cancel_unicast();
                                 lan_listener = None;
                                 mdns_watcher.set_advertisement(None);
                                 emit(DaemonEvent::LanPcStatus { listening_port: None, advertising: false });
@@ -2601,6 +2605,10 @@ where
                                 broadcast_devices(&devices_by_instance, &sessions);
                             }
                             let changed = mdns_watcher.sync_interfaces(false);
+                            #[cfg(target_os = "linux")]
+                            if service_running && active_account.is_some() {
+                                mdns_watcher.poll_unicast(changed);
+                            }
                             if changed {
                                 last_empty_refresh = now;
                             } else if service_running && devices_by_instance.is_empty() && sessions.is_empty()
@@ -2786,6 +2794,8 @@ where
                                     cb_state.last_img_hash.store(0, Ordering::Release);
                                     cb_state.reset_baseline();
                                     recent = RecentPeers::default();
+                                    #[cfg(target_os = "linux")]
+                                    mdns_watcher.cancel_unicast();
                                     devices_by_instance.retain(|_, ep| !ep.instance.starts_with("lan-in:"));
                                     device_last_seen.retain(|inst, _| devices_by_instance.contains_key(inst));
                                     connect_backoff.clear();
@@ -2888,6 +2898,10 @@ where
                                     // Never block account changes, transfer events or shutdown on a second scan.
                                     if !mdns_watcher.sync_interfaces(false) {
                                         mdns_watcher.refresh();
+                                    }
+                                    #[cfg(target_os = "linux")]
+                                    if service_running && active_account.is_some() {
+                                        mdns_watcher.poll_unicast(true);
                                     }
                                     last_empty_refresh = Instant::now();
                                     broadcast_devices(&devices_by_instance, &sessions);
@@ -3452,6 +3466,10 @@ where
                                         emit(DaemonEvent::Log("独立纯 Rust 协议后台服务已启动（多设备同时在线 + 代理直连绕过）。".into()));
                                         mdns_watcher.sync_interfaces(false);
                                         mdns_watcher.refresh();
+                                        #[cfg(target_os = "linux")]
+                                        if active_account.is_some() {
+                                            mdns_watcher.poll_unicast(true);
+                                        }
                                     }
                                     if let Some((_, acc)) = &active_account {
                                         if lock_unpoisoned(&cfg).lan_pc_transfer_enabled && lan_listener.is_none() {

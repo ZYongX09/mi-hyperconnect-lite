@@ -14,6 +14,9 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_os = "linux")]
+mod unicast;
+
 const SERVICE: &str = "_lyra-mdns._udp.local.";
 const MAX_DISCOVERED_DEVICES: usize = 128;
 const MAX_WATCHER_EVENTS_PER_SEC: u32 = 64;
@@ -813,38 +816,35 @@ pub async fn discover(local_ip: Ipv4Addr, duration: Duration) -> Result<Vec<Devi
         }
     };
 
-    let deadline = tokio::time::sleep(duration);
-    tokio::pin!(deadline);
+    let deadline = tokio::time::Instant::now() + duration;
+    let mut until = deadline;
     let mut found: BTreeMap<String, DeviceEndpoint> = BTreeMap::new();
-    let mut settle_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+    #[cfg(target_os = "linux")]
+    let (_probe, mut replies) = unicast::one_shot(local_ip);
 
-    loop {
-        tokio::select! {
-            _ = &mut deadline => break,
-            _ = async {
-                match &mut settle_deadline {
-                    Some(s) => s.as_mut().await,
-                    None => std::future::pending::<()>().await,
-                }
-            } => break,
-            event = receiver.recv_async() => {
-                match event {
-                    Ok(ServiceEvent::ServiceResolved(info)) => {
-                        if let Some(ep) = resolve_service_info(&info, local_ip)
-                            && (found.contains_key(&ep.instance)
-                                || found.len() < MAX_DISCOVERED_DEVICES)
-                        {
-                            let was_empty = found.is_empty();
-                            found.insert(ep.instance.clone(), ep);
-                            if was_empty {
-                                settle_deadline = Some(Box::pin(tokio::time::sleep(Duration::from_millis(450))));
-                            }
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(_) => break,
-                }
+    while tokio::time::Instant::now() < until {
+        let browse = async {
+            receiver.recv_async().await.map(|event| match event {
+                ServiceEvent::ServiceResolved(info) => resolve_service_info(&info, local_ip),
+                _ => None,
+            })
+        };
+        #[cfg(target_os = "linux")]
+        let browse = async {
+            tokio::select! {
+                event = browse => event,
+                Some(ep) = replies.recv() => Ok(Some(ep)),
             }
+        };
+        let Ok(Ok(candidate)) = tokio::time::timeout_at(until, browse).await else {
+            break;
+        };
+        let Some(ep) = candidate else { continue };
+        if found.is_empty() {
+            until = deadline.min(tokio::time::Instant::now() + Duration::from_millis(450));
+        }
+        if found.contains_key(&ep.instance) || found.len() < MAX_DISCOVERED_DEVICES {
+            found.insert(ep.instance.clone(), ep);
         }
     }
 
@@ -1038,6 +1038,8 @@ pub struct MdnsWatcher {
     net_seq: u64,
     net_relay_task: Option<tokio::task::JoinHandle<()>>,
     limiter: std::sync::Arc<std::sync::Mutex<WatcherLimiter>>,
+    #[cfg(target_os = "linux")]
+    probes: unicast::Probes,
     needs_rebind: bool,
 }
 
@@ -1070,6 +1072,8 @@ impl MdnsWatcher {
             net_seq: 0,
             net_relay_task: Some(net_relay_task),
             limiter: std::sync::Arc::new(std::sync::Mutex::new(WatcherLimiter::new())),
+            #[cfg(target_os = "linux")]
+            probes: unicast::Probes::default(),
             needs_rebind: false,
         };
         watcher.sync_interfaces(true);
@@ -1262,6 +1266,18 @@ impl MdnsWatcher {
         true
     }
 
+    /// Called by the daemon's existing network check, independently of the device count.
+    #[cfg(target_os = "linux")]
+    pub fn poll_unicast(&mut self, refresh: bool) {
+        self.probes
+            .poll(&self.local_ips, &self.tx, &self.limiter, refresh);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn cancel_unicast(&mut self) {
+        self.probes.reset();
+    }
+
     /// Trigger an immediate fresh browse query without waiting for TTL expiry.
     pub fn refresh(&mut self) {
         if self.daemons.is_empty() {
@@ -1364,6 +1380,8 @@ impl MdnsWatcher {
     }
 
     fn stop_all(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.cancel_unicast();
         for task in self.forward_tasks.drain(..) {
             task.abort();
         }
@@ -1443,7 +1461,7 @@ fn parse_app_data(encoded: &[u8]) -> Option<ParsedAppData> {
         }
     }
     let mut name = String::new();
-    let mut port = 0u16;
+    let mut port = None;
     while offset + 2 <= data.len() {
         let kind = data[offset];
         let len = data[offset + 1] as usize;
@@ -1453,16 +1471,20 @@ fn parse_app_data(encoded: &[u8]) -> Option<ParsedAppData> {
             name = String::from_utf8_lossy(value).into_owned();
         }
         if kind == 10 && len >= 3 && value[0] & 1 != 0 {
-            port = u16::from_be_bytes([value[1], value[2]]);
+            let candidate = u16::from_be_bytes([value[1], value[2]]);
+            if candidate == 0 || port.is_some_and(|old| old != candidate) {
+                return None;
+            }
+            port = Some(candidate);
         }
         offset += len;
     }
-    if port == 0 {
+    if offset != data.len() {
         return None;
     }
     Some(ParsedAppData {
         name,
-        port,
+        port: port?,
         device_type: data[2] as u32,
     })
 }
