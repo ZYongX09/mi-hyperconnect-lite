@@ -96,8 +96,10 @@ fn reply(data: &[u8], local: Ipv4Addr, peer: Ipv4Addr) -> Option<DeviceEndpoint>
     if data.len() > MAX_BYTES
         || data
             .get(4..12)?
-            .chunks_exact(2)
-            .map(|v| u16::from_be_bytes([v[0], v[1]]) as usize)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&count| usize::from(u16::from_be_bytes(count)))
             .sum::<usize>()
             > 64
     {
