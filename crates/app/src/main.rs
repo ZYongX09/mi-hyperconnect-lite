@@ -48,6 +48,11 @@ struct Cli {
     #[arg(long)]
     status: bool,
 
+    /// Check desktop capability, or explicitly request one phone's main screen up to WFD OPTIONS and close it.
+    #[cfg(target_os = "linux")]
+    #[arg(long, exclusive = true, value_enum)]
+    desktop_check: Option<ipc::desktop::Check>,
+
     /// Scan nearby Xiaomi Lyra BLE devices for SECS seconds (non-LAN discovery test).
     #[cfg(windows)]
     #[arg(long, exclusive = true, value_name = "SECS")]
@@ -120,6 +125,26 @@ fn preview_cannot_dispatch_a_real_operation() {
     );
 }
 
+#[cfg(all(target_os = "linux", test))]
+#[test]
+fn desktop_checks_are_explicit_and_cannot_run_in_preview() {
+    for action in ["status", "probe"] {
+        assert!(Cli::try_parse_from(["mi-hyperconnect", "--desktop-check", action]).is_ok());
+        for other in [
+            "--status",
+            "--daemon",
+            "--settings",
+            "--preview-step=8",
+            "--send-ui",
+        ] {
+            assert!(
+                Cli::try_parse_from(["mi-hyperconnect", "--desktop-check", action, other]).is_err()
+            );
+        }
+    }
+    assert!(Cli::try_parse_from(["mi-hyperconnect", "--desktop-check"]).is_err());
+}
+
 #[test]
 fn windows_actions_are_platform_specific_and_exclude_preview() {
     for args in [
@@ -154,6 +179,10 @@ fn main() -> Result<()> {
         return ui::receive_confirm::run_dialog();
     } else if cli.preview_step == Some(8) {
         return ui::receive_confirm::preview();
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(check) = cli.desktop_check {
+        return ipc::desktop::run(check);
     }
     #[cfg(windows)]
     if cli.configure_firewall {

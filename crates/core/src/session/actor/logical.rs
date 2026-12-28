@@ -759,6 +759,23 @@ impl PhysicalActor {
                 );
             }
         }
+        let desktop = crate::features::desktop::availability(
+            device,
+            self.peer_type,
+            &self.peer_short,
+            &self.session.account().account_id(),
+        );
+        self.session
+            .inner
+            .cast
+            .availability
+            .send_if_modified(|current| {
+                if *current == desktop {
+                    return false;
+                }
+                *current = desktop;
+                true
+            });
         let region = device.region().to_owned();
         let services_map: std::collections::BTreeMap<String, Vec<u8>> =
             device.services_map().into_iter().collect();

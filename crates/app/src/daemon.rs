@@ -26,6 +26,8 @@ use std::{
 };
 use tokio::sync::mpsc as tmpsc;
 
+#[cfg(target_os = "linux")]
+mod desktop;
 mod nearby;
 mod recovery;
 use recovery::{ConnectReason, RecentPeers};
@@ -131,10 +133,19 @@ pub enum DaemonCommand {
     CancelQrLogin,
     Logout,
     RefreshDevices,
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    DesktopCheck {
+        check: crate::ipc::desktop::Check,
+        reply: tmpsc::Sender<mi_core::features::desktop::Outcome>,
+    },
     ConnectDevice(DeviceEndpoint),
     SendFiles(DeviceEndpoint, Vec<PathBuf>),
     UpdateConfig(AppConfig),
-    UpdateWindowPos { is_send: bool, pos: [f32; 2] },
+    UpdateWindowPos {
+        is_send: bool,
+        pos: [f32; 2],
+    },
     StartService,
     Shutdown,
 }
@@ -1792,6 +1803,8 @@ where
                 }));
                 let login_notify = Arc::new(tokio::sync::Notify::new());
                 let mut sessions: BTreeMap<PeerKey, ConnectedPeer> = BTreeMap::new();
+                #[cfg(target_os = "linux")]
+                let mut desktop_check = desktop::CheckSlot::default();
                 let mut connecting: BTreeMap<PeerKey, PendingConnect> = BTreeMap::new();
                 let mut recent = RecentPeers::default();
                 #[cfg(target_os = "linux")]
@@ -2309,6 +2322,8 @@ where
                                     );
                                     continue;
                                 }
+                                #[cfg(target_os = "linux")]
+                                desktop_check.stop().await;
                                 account_epoch = account_epoch.wrapping_add(1);
                                 account_epoch_shared.store(account_epoch, Ordering::Release);
                                 lock_unpoisoned(&login_gate).epoch = account_epoch;
@@ -2902,6 +2917,8 @@ where
                                     emit(DaemonEvent::QrStatus("已取消扫码登录。".into()));
                                 }
                                 DaemonCommand::Logout => {
+                                    #[cfg(target_os = "linux")]
+                                    desktop_check.stop().await;
                                     {
                                         let mut gate = lock_unpoisoned(&login_gate);
                                         account_epoch = account_epoch.wrapping_add(1);
@@ -3074,6 +3091,10 @@ where
                                             schedule_connect(account_epoch, ep, acc, &cfg, &sessions, &mut connecting, &connect_backoff, ConnectReason::Discovery);
                                         }
                                     }
+                                }
+                                #[cfg(target_os = "linux")]
+                                DaemonCommand::DesktopCheck { check, reply } => {
+                                    desktop_check.start(check, reply, &sessions, active_account.as_ref(), service_running);
                                 }
                                 DaemonCommand::ConnectDevice(ep) => {
                                     let Some((_, acc)) = &active_account else {
@@ -3739,6 +3760,8 @@ where
                                     }
                                 }
                                 DaemonCommand::Shutdown => {
+                                    #[cfg(target_os = "linux")]
+                                    desktop_check.stop().await;
                                     if let Some(h) = qr_abort.take() {
                                         h.abort();
                                     }

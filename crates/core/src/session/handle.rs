@@ -459,10 +459,27 @@ impl Session {
         self.open_channel_with_data(service, trust, platform, "")
             .await
     }
+    pub(crate) fn desktop_availability(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::features::desktop::Availability> {
+        self.inner.cast.availability.subscribe()
+    }
+
+    pub(crate) async fn retire_idle_cast(&self, channel: &Channel) -> Result<()> {
+        let mut current = self.inner.cast.current.lock().await;
+        if let Some(shared) = current.as_ref()
+            && Arc::ptr_eq(&shared.channel.inner, &channel.inner)
+            && shared.users.load(Ordering::Acquire) == 0
+        {
+            current.take();
+            channel.close_transport().await?;
+        }
+        Ok(())
+    }
+
     /// One CAST SDK connection per session, with an independent lease for each
     /// screen owner. Near-field upgrades retain it until the session closes.
     /// Cloning a Channel preserves its existing lease.
-    #[allow(dead_code)]
     pub(crate) async fn open_cast(&self) -> Result<Channel> {
         let pool = self.inner.cast.clone();
         let mut current = pool.current.lock().await;

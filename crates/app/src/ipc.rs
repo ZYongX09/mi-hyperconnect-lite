@@ -21,6 +21,9 @@ use tokio::{
     sync::{broadcast, mpsc as tmpsc, watch},
 };
 
+#[cfg(target_os = "linux")]
+pub(crate) mod desktop;
+
 const MAX_IPC_LINE_BYTES: usize = 512 * 1024;
 const MAX_IPC_CONNECTIONS: usize = 16;
 const IPC_AUTH_TIMEOUT: Duration = Duration::from_secs(3);
@@ -167,6 +170,9 @@ struct HelloAuth {
     is_send_client: bool,
     #[serde(default)]
     append_files: Vec<PathBuf>,
+    #[cfg(target_os = "linux")]
+    #[serde(default)]
+    desktop_client: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -402,6 +408,18 @@ async fn run_server_on_listener(
                 return;
             }
             let ack_json = br#"{"ok":true}"#;
+            #[cfg(target_os = "linux")]
+            if hello.desktop_client {
+                if !hello.show_only
+                    && !hello.open_send
+                    && !hello.is_send_client
+                    && hello.append_files.is_empty()
+                    && write_line_timeout(&mut write_half, ack_json).await
+                {
+                    desktop::serve(&mut reader, &mut write_half, &cmd_tx).await;
+                }
+                return;
+            }
             if hello.show_only {
                 on_show();
                 let _ = write_line_timeout(&mut write_half, ack_json).await;
@@ -554,6 +572,28 @@ fn perform_client_handshake(
     is_send_client: bool,
     append_files: &[PathBuf],
 ) -> Result<BufReader<TcpStream>> {
+    authenticate_client(
+        stream,
+        token,
+        show_only,
+        open_send,
+        is_send_client,
+        append_files,
+        false,
+    )
+}
+
+fn authenticate_client(
+    stream: &mut TcpStream,
+    token: &str,
+    show_only: bool,
+    open_send: bool,
+    is_send_client: bool,
+    append_files: &[PathBuf],
+    desktop_client: bool,
+) -> Result<BufReader<TcpStream>> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = desktop_client;
     let client_nonce = uuid::Uuid::new_v4().simple().to_string();
     let init = HelloInit {
         op: "hello_init".into(),
@@ -585,6 +625,8 @@ fn perform_client_handshake(
         open_send,
         is_send_client,
         append_files: append_files.to_vec(),
+        #[cfg(target_os = "linux")]
+        desktop_client,
     };
     writeln!(stream, "{}", serde_json::to_string(&auth)?)?;
     stream.flush()?;

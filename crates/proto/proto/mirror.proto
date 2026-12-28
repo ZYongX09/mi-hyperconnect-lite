@@ -20,6 +20,31 @@ message ScreenUpdate {
   optional uint32 real_height = 24;
 }
 
+// Minimal projections: unrelated device identifiers, app data and credentials
+// must not become part of the desktop status reported to clients.
+message DesktopHandshake {
+  optional uint32 app_version = 6;
+}
+
+message ScreenPermission {
+  optional uint32 state = 3;
+}
+
+message DesktopValue {
+  optional uint32 kind = 1;
+  optional uint32 screen_id = 2;
+  optional bool enabled = 6;
+}
+
+message DesktopConfiguration {
+  optional uint32 screen_id = 2;
+  optional uint32 configuration = 3;
+  optional bool acknowledged = 4;
+  optional uint32 port = 5;
+  optional uint32 width = 6;
+  optional uint32 height = 7;
+}
+
 message ScreenCommandMsg {
   optional uint64 session_id = 1;
   optional uint32 screen_id = 2;

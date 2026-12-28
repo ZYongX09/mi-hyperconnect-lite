@@ -1,0 +1,152 @@
+use super::*;
+use crate::protocol::messages::{device::device_service, mirror::frame};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+fn phone(state: u8, features: u8) -> NetworkDevice {
+    NetworkDevice {
+        device_type: Some(1),
+        full_id: Some(vec![b'A'; 64]),
+        account_id: Some(b"account".to_vec()),
+        services: vec![device_service(
+            "com.xiaomi.mirror",
+            "cast",
+            vec![1, state, 0, features],
+        )],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn only_matching_current_phone_with_complete_capabilities_is_eligible() {
+    let ready = phone(0x4c, 0x80);
+    let check = |dev: &NetworkDevice| availability(dev, 1, "AAAAAAAA", "account");
+    assert_eq!(check(&ready), Availability::Ready);
+    assert_eq!(check(&phone(0x0c, 0x80)), Availability::SwitchOff);
+    for state in [0x40, 0x44, 0x48] {
+        assert_eq!(check(&phone(state, 0x80)), Availability::Unsupported);
+    }
+    assert_eq!(check(&phone(0x4c, 0)), Availability::Unsupported);
+    assert_eq!(
+        availability(&ready, 2, "AAAAAAAA", "account"),
+        Availability::Unavailable
+    );
+    assert_eq!(
+        availability(&ready, 1, "AAAAAAAA", "other"),
+        Availability::Unavailable
+    );
+    assert_eq!(
+        availability(&ready, 1, "BBBBBBBB", "account"),
+        Availability::Unavailable
+    );
+    let mut dev = ready.clone();
+    dev.services[0].data = Some(vec![1, 0x4c, 0]);
+    assert_eq!(check(&dev), Availability::Unsupported);
+    dev.services.push(ready.services[0].clone());
+    assert_eq!(check(&dev), Availability::Unavailable);
+    dev.services.clear();
+    assert_eq!(check(&dev), Availability::Unavailable);
+    let mut inactive = ready;
+    inactive.services[0].status = Some(0);
+    assert_eq!(check(&inactive), Availability::Unavailable);
+}
+
+#[test]
+fn permission_is_never_inferred_from_a_status_or_handshake() {
+    for state in [0, 1, 2, 3, 4, 5, 1000, u32::MAX] {
+        let mut control = Control::default();
+        assert_eq!(control.apply(Event::Handshake), Step::Wait);
+        assert_eq!(control.apply(Event::SizeChanged), Step::Wait);
+        let result = control.apply(Event::Permission(state));
+        if matches!(state, 4 | 5) {
+            assert_eq!(result, Step::End(Outcome::PermissionDenied));
+        }
+        assert!(!matches!(result, Step::CheckPort(..)));
+        assert!(!control.created);
+    }
+}
+
+#[test]
+fn screen_is_bound_once_and_privacy_stops_it() {
+    for (event, result) in [
+        (Event::Locked, Outcome::Locked),
+        (Event::Private, Outcome::Private),
+        (Event::Hidden, Outcome::Hidden),
+        (Event::Permission(4), Outcome::PermissionDenied),
+        (Event::Disconnected, Outcome::ChannelClosed),
+    ] {
+        let mut control = Control::default();
+        let screen = Event::Created {
+            port: 11011,
+            width: 1440,
+            height: 3200,
+            media_parameters: true,
+        };
+        assert_eq!(control.apply(screen), Step::CheckPort(11011, true));
+        assert_eq!(control.apply(Event::SizeChanged), Step::SizeReceipt);
+        assert_eq!(control.apply(event), Step::End(result));
+    }
+}
+
+#[tokio::test]
+async fn same_packet_revocation_wins_before_opening_any_socket() {
+    let create = frame(5, &[40, 0xc4, 0x38, 48, 1, 56, 2]);
+    for (ending, expected) in [
+        (frame(56, &[24, 4]), Outcome::PermissionDenied),
+        (frame(15, &[8, 4, 48, 1]), Outcome::Private),
+        (frame(5, &[24, 3]), Outcome::Hidden),
+        (create.clone(), Outcome::InvalidResponse),
+        (vec![0; 256 * 5], Outcome::InvalidResponse),
+    ] {
+        let (tx, mut rx) = broadcast::channel(8);
+        let attempted = AtomicBool::new(false);
+        tx.send(ChannelEvent::Data([create.clone(), ending].concat()))
+            .unwrap();
+        let result = negotiate(
+            &mut rx,
+            |_, _| async {
+                attempted.store(true, Ordering::Release);
+                Outcome::NotWfd
+            },
+            || async { Ok(()) },
+            &mut Control::default(),
+        )
+        .await;
+        assert_eq!(result, expected);
+        assert!(!attempted.load(Ordering::Acquire));
+    }
+}
+
+#[tokio::test]
+async fn fragmented_create_uses_the_returned_port_and_not_a_default() {
+    let (tx, mut rx) = broadcast::channel(8);
+    let mut bytes = frame(1, &[48, 1]);
+    bytes.extend(frame(5, &[16, 1, 40, 80]));
+    bytes.extend(frame(5, &[40, 0x81, 0x40, 48, 1, 56, 2]));
+    bytes.extend(frame(5, &[24, 1]));
+    for chunk in bytes.chunks(6) {
+        tx.send(ChannelEvent::Data(chunk.to_vec())).unwrap();
+    }
+    let ack = AtomicBool::new(false);
+    let result = negotiate(
+        &mut rx,
+        |port, params| async move {
+            assert_eq!(port, 8193);
+            Outcome::WfdOptions {
+                media_parameters: params,
+            }
+        },
+        || async {
+            ack.store(true, Ordering::Release);
+            Ok(())
+        },
+        &mut Control::default(),
+    )
+    .await;
+    assert!(ack.load(Ordering::Acquire));
+    assert_eq!(
+        result,
+        Outcome::WfdOptions {
+            media_parameters: false
+        }
+    );
+}

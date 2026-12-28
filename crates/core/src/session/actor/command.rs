@@ -339,14 +339,15 @@ impl PhysicalActor {
             )));
             return;
         }
-        if service == crate::session::CAST_SERVICE
-            && let Some(queue) = self.accepted.get_mut(&service)
-        {
-            while let Some(channel) = queue.pop_front() {
-                if !channel.is_closed() {
-                    let _ = reply.send(Ok(channel));
-                    return;
-                }
+        if service == crate::session::CAST_SERVICE {
+            // Never claim an unsolicited screen or consume a queued phone request as
+            // the response to a locally initiated desktop check.
+            if self.connections.values().any(|c| c.service == service) {
+                let _ = reply.send(Err(anyhow::anyhow!("CAST is already in use")));
+                return;
+            }
+            if reply.is_closed() {
+                return;
             }
         }
         if let Err(error) = self.start_logical(

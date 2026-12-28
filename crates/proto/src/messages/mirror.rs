@@ -10,6 +10,8 @@ use anyhow::ensure;
 use bytes::{Buf, BytesMut};
 use prost::Message as _;
 
+pub mod desktop;
+
 pub const TYPE_MOUSE: u8 = 3;
 pub const TYPE_INPUT: u8 = 4;
 pub const TYPE_SCREEN: u8 = 5;
@@ -50,14 +52,24 @@ pub struct FrameDecoder {
 
 impl FrameDecoder {
     pub fn feed(&mut self, data: &[u8]) -> Result<Vec<Frame>> {
+        self.feed_bounded(data, 16 * 1024 * 1024, usize::MAX)
+    }
+
+    pub fn feed_bounded(
+        &mut self,
+        data: &[u8],
+        max_payload: usize,
+        max_frames: usize,
+    ) -> Result<Vec<Frame>> {
         self.buffer.extend_from_slice(data);
         let mut out = Vec::new();
         while self.buffer.len() >= 5 {
             let size = u32::from_le_bytes(self.buffer[1..5].try_into()?) as usize;
             ensure!(
-                size <= 16 * 1024 * 1024,
+                size <= max_payload.min(16 * 1024 * 1024),
                 "Mirror payload exceeds protocol limit"
             );
+            ensure!(out.len() < max_frames, "too many Mirror frames");
             if self.buffer.len() < 5 + size {
                 break;
             }
@@ -110,13 +122,7 @@ pub fn open_mirror_from_send_app() -> Vec<u8> {
 impl ScreenCommand {
     pub fn encode(&self) -> Vec<u8> {
         match self {
-            Self::Desktop => frame_msg(
-                TYPE_SCREEN_COMMAND,
-                &pb::ScreenCommandMsg {
-                    command: Some(4),
-                    ..Default::default()
-                },
-            ),
+            Self::Desktop => desktop::open(crate::epoch_ms()),
             Self::App {
                 package,
                 width,

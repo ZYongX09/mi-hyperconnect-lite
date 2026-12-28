@@ -149,7 +149,6 @@ struct SessionInner {
     peer_lan_port: Mutex<Option<u16>>,
     peer_services: Mutex<BTreeMap<String, Vec<u8>>>,
     region: Mutex<String>,
-    #[allow(dead_code)]
     cast: Arc<CastPool>,
     #[allow(dead_code)]
     extensions: Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
@@ -162,8 +161,8 @@ pub struct Channel {
 }
 #[derive(Default)]
 struct CastPool {
-    #[allow(dead_code)]
     current: tokio::sync::Mutex<Option<Arc<CastShared>>>,
+    availability: tokio::sync::watch::Sender<crate::features::desktop::Availability>,
 }
 struct CastShared {
     channel: Channel,

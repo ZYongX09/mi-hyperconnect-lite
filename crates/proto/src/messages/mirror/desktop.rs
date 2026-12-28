@@ -1,0 +1,194 @@
+//! Main-screen control on the authenticated CAST channel, not the MiPlay stream.
+use super::{TYPE_SCREEN, TYPE_SCREEN_COMMAND, frame_msg, pb};
+use crate::Result;
+use anyhow::ensure;
+use prost::Message;
+
+const HANDSHAKE: u8 = 1;
+const VALUE_CHANGED: u8 = 15;
+const PERMISSION: u8 = 56;
+
+/// Field 1 is the sender's clock in milliseconds, not a persistent screen handle.
+pub fn open(now_ms: u64) -> Vec<u8> {
+    frame_msg(
+        TYPE_SCREEN_COMMAND,
+        &pb::ScreenCommandMsg {
+            session_id: Some(now_ms),
+            command: Some(4),
+            ..Default::default()
+        },
+    )
+}
+
+pub fn close(now_ms: u64) -> Vec<u8> {
+    // Main screen and CLOSE_SCREEN are both zero; the native writer omits them.
+    super::ScreenCommand::Close {
+        session_id: now_ms,
+        screen_id: 0,
+    }
+    .encode()
+}
+
+pub fn size_receipt() -> Vec<u8> {
+    frame_msg(
+        TYPE_SCREEN,
+        &pb::DesktopConfiguration {
+            configuration: Some(1),
+            acknowledged: Some(true),
+            ..Default::default()
+        },
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    Handshake,
+    Created {
+        port: u16,
+        width: u32,
+        height: u32,
+        media_parameters: bool,
+    },
+    SizeChanged,
+    Hidden,
+    Permission(u32),
+    Locked,
+    Private,
+    Disconnected,
+    Other,
+}
+
+// Only record the presence of the optional media parameters. Do not deserialize
+// their contents into a loggable protobuf or pass them across IPC.
+fn has_media_parameters(mut bytes: &[u8]) -> Result<bool> {
+    use prost::encoding::{DecodeContext, WireType, decode_key, skip_field};
+    while !bytes.is_empty() {
+        let (tag, wire) = decode_key(&mut bytes)?;
+        if tag == 26 {
+            ensure!(
+                wire == WireType::LengthDelimited,
+                "invalid media parameter type"
+            );
+            return Ok(true);
+        }
+        skip_field(wire, tag, &mut bytes, DecodeContext::default())?;
+    }
+    Ok(false)
+}
+
+pub fn decode(kind: u8, payload: &[u8]) -> Result<Event> {
+    Ok(match kind {
+        HANDSHAKE => {
+            pb::DesktopHandshake::decode(payload)?;
+            Event::Handshake
+        }
+        TYPE_SCREEN => {
+            let msg = pb::DesktopConfiguration::decode(payload)?;
+            if msg.screen_id() != 0 || msg.acknowledged() {
+                return Ok(Event::Other);
+            }
+            match msg.configuration() {
+                0 => {
+                    let port = u16::try_from(msg.port())?;
+                    ensure!(port >= 1024, "missing or reserved media port");
+                    let (width, height) = (msg.width(), msg.height());
+                    ensure!(
+                        (1..=16384).contains(&width) && (1..=16384).contains(&height),
+                        "invalid screen dimensions"
+                    );
+                    Event::Created {
+                        port,
+                        width,
+                        height,
+                        media_parameters: has_media_parameters(payload)?,
+                    }
+                }
+                1 => Event::SizeChanged,
+                3 => Event::Hidden,
+                _ => Event::Other,
+            }
+        }
+        PERMISSION => Event::Permission(pb::ScreenPermission::decode(payload)?.state()),
+        VALUE_CHANGED => {
+            let msg = pb::DesktopValue::decode(payload)?;
+            match msg.kind() {
+                2 | 6 if msg.enabled != Some(false) => Event::Locked,
+                4 if msg.enabled != Some(false) => Event::Private,
+                5 => Event::Disconnected,
+                _ => Event::Other,
+            }
+        }
+        _ => Event::Other,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::mirror::FrameDecoder;
+
+    #[test]
+    fn main_screen_action_and_size_receipt_are_distinct() {
+        assert_eq!(open(300), [12, 5, 0, 0, 0, 8, 0xac, 2, 24, 4]);
+        assert_eq!(close(301), [12, 3, 0, 0, 0, 8, 0xad, 2]);
+        assert_eq!(size_receipt(), [5, 4, 0, 0, 0, 24, 1, 32, 1]);
+        assert_eq!(decode(5, &size_receipt()[5..]).unwrap(), Event::Other);
+    }
+
+    #[test]
+    fn fragmented_create_uses_default_zero_discriminators() {
+        let mut decoder = FrameDecoder::default();
+        let mut bytes = vec![
+            5, 13, 0, 0, 0, 40, 0xc4, 0x38, 48, 0xb8, 8, 56, 0xe0, 0x12, 0xd2, 1, 1, 42,
+        ];
+        bytes.extend_from_slice(&[56, 2, 0, 0, 0, 24, 5]);
+        let mut out = Vec::new();
+        for chunk in bytes.chunks(3) {
+            for frame in decoder.feed(chunk).unwrap() {
+                out.push(decode(frame.message_type, &frame.payload).unwrap());
+            }
+        }
+        assert_eq!(
+            out,
+            [
+                Event::Created {
+                    port: 7236,
+                    width: 1080,
+                    height: 2400,
+                    media_parameters: true
+                },
+                Event::Permission(5)
+            ]
+        );
+    }
+
+    #[test]
+    fn subwindows_and_resize_are_never_main_screen_creation() {
+        assert_eq!(decode(5, &[16, 1, 24, 0]).unwrap(), Event::Other);
+        assert_eq!(decode(5, &[24, 1]).unwrap(), Event::SizeChanged);
+        assert_eq!(decode(5, &[24, 3]).unwrap(), Event::Hidden);
+        assert!(decode(5, &[]).is_err());
+        assert!(decode(5, &[40, 0x80, 0x80, 4, 48, 1, 56, 2]).is_err());
+        assert!(decode(5, &[40, 80, 48, 1, 56, 2]).is_err());
+        assert!(decode(5, &[40, 0xc4, 0x38, 48, 1, 56, 2, 0xd2, 1, 5]).is_err());
+    }
+
+    #[test]
+    fn lock_privacy_and_permission_are_not_success_signals() {
+        assert_eq!(decode(1, &[48, 7]).unwrap(), Event::Handshake);
+        for state in [0, 1, 2, 3, 4, 5, 1000] {
+            let msg = pb::ScreenPermission { state: Some(state) };
+            assert_eq!(
+                decode(56, &msg.encode_to_vec()).unwrap(),
+                Event::Permission(state)
+            );
+        }
+        for kind in [2, 6] {
+            assert_eq!(decode(15, &[8, kind, 48, 1]).unwrap(), Event::Locked);
+        }
+        assert_eq!(decode(15, &[8, 4, 48, 1]).unwrap(), Event::Private);
+        assert_eq!(decode(15, &[8, 4, 48, 0]).unwrap(), Event::Other);
+        assert_eq!(decode(15, &[8, 5]).unwrap(), Event::Disconnected);
+        assert!(decode(56, &[24, 0x80]).is_err());
+    }
+}

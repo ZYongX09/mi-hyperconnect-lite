@@ -805,6 +805,12 @@ impl PhysicalActor {
                 if is_stale_closing {
                     return Some(full);
                 }
+                if c.service == crate::session::CAST_SERVICE
+                    && c.outgoing
+                    && c.reply.as_ref().is_some_and(|reply| reply.is_closed())
+                {
+                    return Some(full);
+                }
                 // Evict BOTH expired inbound AND outgoing unauthenticated logicals
                 // so unresponsive peers can never exhaust the 1..127 slot table (M-01, M-02).
                 let is_unauth = !c.auth.complete();
