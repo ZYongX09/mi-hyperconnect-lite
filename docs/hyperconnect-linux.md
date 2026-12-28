@@ -38,7 +38,7 @@
 | 接收、进度和状态通知 | `AdaptiveNotificationCard` 包含 Windows / macOS 分支，支持操作、进度、关闭；主包有按任务更新通知的逻辑 | **交互模型可直接沿用。** Linux 已还原手动收件；传输中和剪贴板提示未新增独立桌面卡片。进度更新应合并，不能堵塞确认队列。可用同应用卡片或桌面通知做非交互提示，但通知丢失不能等同于用户同意。 |
 | 添加设备二维码与登录 | `requestAddDeviceQr`、`addDeviceQrStatusChanged` 和 `syncAccount` 分别存在；`accountLogin` 为独立面板 | **不是同一个二维码。** 当前仅复用原有账号扫码登录。设备绑定另需官方允许的设备授权流程、到期与撤销处理。不能把扫码登录成功视为绑定成功。 |
 | BLE 邻近发现 | `micont_rtm.dll` 导入蓝牙设备枚举，另有 BLE 广播扫描与发布对象名 | **可用 BlueZ 做相同类型的发现，不能证明报文兼容。** 必须验证手机广播类型、设备与账号匹配规则、硬件支持；不应把任意附近设备列成已连接设备。 |
-| 妙享桌面、手机投屏与音频 | `openSharedDesktop`、`sharedDesktopStatus`；`MiScreenShare.exe` 导入 `libmirror`、FFmpeg、SDL2、D3D11；`libmirror.dll` 含 `H264`、`H265`、`rtsp://`、`RTP/AVP` | **媒体层可行，整条链路未证实。** FFmpeg 解码、SDL2 渲染可用相同技术，硬件加速换 VA-API 或软件解码。轻量版有 CAST 服务和通道池，没有完整接收、解码显示、音画同步及输入回传。不能由几个字符串推断公开 RTSP 地址或无需手机确认；ADB/scrcpy 属于另一方案。 |
+| 妙享桌面、手机投屏与音频 | `openSharedDesktop` 走 Lyra CAST 主屏控制；`MiScreenShare.exe` 使用手机在主屏创建消息中返回的端口和 `libmirror` 的 WFD 接收端，FFmpeg 解码、SDL2 显示 | **已实现并隔离验证一条视频路径，尚未真机验收。** [Linux 主屏实验](shared-desktop.md)仅支持明确匹配的单连接 TCP 交织视频；实际手机的传输选择、授权流程和媒体保护要求未知。不含音频、键鼠或应用副屏。 |
 | 最近应用、独立应用窗口、跨屏拖放 | 两侧 `getRecentApps`、`openRecentApp`，原生还有 `duo.screen.ProtoRecentApps`、`GetMirrorFileDropBusiness`、`RegisterDragDrop` | **部分可复用。** 先验证手机授权后的应用清单，再验证按应用创建显示会话、焦点、手势和拖放。桌面侧可用普通 Wayland 窗口；没有证据支持仅靠本地启动应用包名即可实现。 |
 | 一键上网、手机热点、响铃 | 主包非模拟代码存在 `requestHotspot`、`enableHotspotAutoConnect`、`ringDevice`；原生有网络协同与设备响铃业务导出，但本次未找到这些同名 RPC | **需额外验证。** 临时文件热点设置为非默认路由，不能直接复用为共享上网；还需手机同意、流量和漫游保护、恢复原路由。响铃要区分本地设备命令和云端查找。 |
 | 手机通知同步 | 有手机来源识别、转发去重、路由及 `CreateRelayMessageBusiness`；未证实所有消息均走局域网 | **显示端可做，来源未定。** 可用桌面通知服务；先确认手机的授权、订阅与撤销，默认隐藏验证码、私密正文及锁屏内容。不等同于轻量版自己的传输提示。 |
@@ -62,4 +62,4 @@
 - `dist_clipboard.dll`（`f9a27fa4288e`）：`universalClipboard` `0x1dd950`，`text/universal` `0x1dd988`，`FileGroupDescriptorW` `0x1e6ef8`，`FileContents` `0x1e6fe7`。`MiScreenShare.exe`（`68078d046567`）可见 `avcodec_send_packet`、`avcodec_receive_frame`、`SDL_CreateRenderer`、`GetMirrorClientEx` 实际导入；`libmirror.dll`（`f6b209de1250`）的 `rtsp://` 为 `0xe1680`，`RTP/AVP` 为 `0xe3896`，只支持媒体协议候选判断。
 - 轻量版：[服务名](../crates/proto/src/lib.rs)、[设备发现](../crates/core/src/transport/discovery.rs)、[临时网络](../crates/core/src/transport/p2p_linux.rs)、[恢复](../crates/app/src/daemon/recovery.rs)、[收件](../crates/core/src/features/mishare/receive.rs)、[发送](../crates/core/src/features/mishare/express.rs)、[剪贴板](../crates/core/src/features/clipboard/mod.rs)、[系统读写](../crates/app/src/daemon.rs)、[CAST 通道](../crates/core/src/session/handle.rs)。
 
-本次评估不改变任何上述通信协议。界面复现说明见 [桌面外观与本地素材](desktop-ui.md)。
+上表的初步评估与后续主屏实验应区分：单靠导入和字符串不能确认协议，后续已结合调用点、消息处理器和隔离环回验证了[部分主屏链路](shared-desktop.md)。界面复现说明见 [桌面外观与本地素材](desktop-ui.md)。

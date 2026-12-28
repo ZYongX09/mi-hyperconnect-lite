@@ -38,6 +38,12 @@ fn only_matching_current_phone_with_complete_capabilities_is_eligible() {
         availability(&ready, 1, "BBBBBBBB", "account"),
         Availability::Unavailable
     );
+    let mut anonymous = ready.clone();
+    anonymous.account_id = None;
+    assert_eq!(
+        availability(&anonymous, 1, "AAAAAAAA", ""),
+        Availability::Unavailable
+    );
     let mut dev = ready.clone();
     dev.services[0].data = Some(vec![1, 0x4c, 0]);
     assert_eq!(check(&dev), Availability::Unsupported);
@@ -92,6 +98,9 @@ async fn same_packet_revocation_wins_before_opening_any_socket() {
     let create = frame(5, &[40, 0xc4, 0x38, 48, 1, 56, 2]);
     for (ending, expected) in [
         (frame(56, &[24, 4]), Outcome::PermissionDenied),
+        (frame(56, &[24, 1]), Outcome::WaitingPermission),
+        (frame(5, &[24, 1, 0xd2, 1, 0]), Outcome::MediaParameters),
+        (frame(15, &[8, 6, 48, 1]), Outcome::Locked),
         (frame(15, &[8, 4, 48, 1]), Outcome::Private),
         (frame(5, &[24, 3]), Outcome::Hidden),
         (create.clone(), Outcome::InvalidResponse),
@@ -107,12 +116,95 @@ async fn same_packet_revocation_wins_before_opening_any_socket() {
                 attempted.store(true, Ordering::Release);
                 Outcome::NotWfd
             },
-            || async { Ok(()) },
+            || Ok(()),
             &mut Control::default(),
         )
         .await;
         assert_eq!(result, expected);
         assert!(!attempted.load(Ordering::Acquire));
+    }
+}
+
+#[tokio::test]
+async fn revocation_drops_a_live_media_future_before_returning() {
+    for (message, outcome) in [
+        (frame(15, &[8, 2, 48, 1]), Outcome::Locked),
+        (frame(15, &[8, 4, 48, 1]), Outcome::Private),
+        (frame(56, &[24, 5]), Outcome::PermissionDenied),
+        (frame(5, &[24, 1, 0xd2, 1, 0]), Outcome::MediaParameters),
+    ] {
+        let (tx, mut rx) = broadcast::channel(8);
+        tx.send(ChannelEvent::Data(frame(
+            5,
+            &[40, 0xc4, 0x38, 48, 1, 56, 2],
+        )))
+        .unwrap();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (open, closed) = tokio::sync::oneshot::channel::<()>();
+        let mut control = Control::default();
+        let view = negotiate(
+            &mut rx,
+            |_, _| async move {
+                let _lease = open;
+                started.send(()).unwrap();
+                std::future::pending().await
+            },
+            || Ok(()),
+            &mut control,
+        );
+        let revoke = async {
+            ready.await.unwrap();
+            tx.send(ChannelEvent::Data(message)).unwrap();
+            assert!(closed.await.is_err());
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(view, revoke) })
+                .await
+                .unwrap();
+        assert_eq!(result, outcome);
+    }
+}
+
+#[tokio::test]
+async fn a_split_privacy_notice_blocks_media_until_decoded() {
+    let (tx, mut rx) = broadcast::channel(8);
+    let mut create = frame(5, &[40, 0xc4, 0x38, 48, 1, 56, 2]);
+    let private = frame(15, &[8, 4, 48, 1]);
+    create.extend_from_slice(&private[..6]);
+    tx.send(ChannelEvent::Data(create)).unwrap();
+    let mut control = Control::default();
+    let pending = negotiate(
+        &mut rx,
+        |_, _| async { panic!("partial privacy notice must pause media") },
+        || Ok(()),
+        &mut control,
+    );
+    tokio::pin!(pending);
+    tokio::select! {
+        biased;
+        _ = &mut pending => panic!("did not wait for the rest of the frame"),
+        _ = tokio::task::yield_now() => {}
+    }
+    tx.send(ChannelEvent::Data(private[6..].to_vec())).unwrap();
+    assert_eq!(pending.await, Outcome::Private);
+}
+
+#[tokio::test]
+async fn pending_permission_cannot_be_overridden_by_a_create_or_status() {
+    for state in [vec![24, 1], vec![24, 0xe8, 7]] {
+        let (tx, mut rx) = broadcast::channel(8);
+        let mut bytes = frame(56, &state);
+        bytes.extend(frame(56, &[24, 3]));
+        bytes.extend(frame(5, &[40, 0xc4, 0x38, 48, 1, 56, 2]));
+        tx.send(ChannelEvent::Data(bytes)).unwrap();
+        let result = negotiate(
+            &mut rx,
+            |_, _| async { panic!("must not connect while permission is pending") },
+            || Ok(()),
+            &mut Control::default(),
+        )
+        .await;
+        assert_eq!(result, Outcome::WaitingPermission);
     }
 }
 
@@ -135,7 +227,7 @@ async fn fragmented_create_uses_the_returned_port_and_not_a_default() {
                 media_parameters: params,
             }
         },
-        || async {
+        || {
             ack.store(true, Ordering::Release);
             Ok(())
         },

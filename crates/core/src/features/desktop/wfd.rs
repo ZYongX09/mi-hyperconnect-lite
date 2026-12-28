@@ -1,69 +1,14 @@
 //! The source initiates Wi-Fi Display M1 even though the sink opens TCP.
+use super::rtsp::{self, Item};
 use anyhow::{Result, ensure};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 
-const MAX_HEADER: usize = 8192;
-
-pub(super) async fn source_options(mut input: impl AsyncRead + Unpin) -> Result<()> {
-    let mut buf = [0; MAX_HEADER];
-    let mut filled = 0;
-    loop {
-        let n = input.read(&mut buf[filled..]).await?;
-        ensure!(n != 0, "incomplete WFD greeting");
-        let start = filled.saturating_sub(3);
-        filled += n;
-        if let Some(end) = buf[start..filled].windows(4).position(|w| w == b"\r\n\r\n") {
-            return validate(&buf[..start + end]);
-        }
-        ensure!(filled < MAX_HEADER, "WFD greeting too long");
-    }
-}
-
-fn validate(header: &[u8]) -> Result<()> {
-    let mut lines = std::str::from_utf8(header)?.split("\r\n");
+pub(super) async fn source_options(input: impl AsyncRead + Unpin) -> Result<()> {
+    let mut buf = BufReader::new(input.take(8192));
     ensure!(
-        lines.next() == Some("OPTIONS * RTSP/1.0"),
-        "not WFD OPTIONS"
+        matches!(rtsp::read(&mut buf).await, Ok(Item::Control(msg)) if msg.is_options()),
+        "not a WFD source greeting"
     );
-    let mut seq = false;
-    let mut required = false;
-    let mut length = false;
-    for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
-            anyhow::bail!("invalid header");
-        };
-        ensure!(
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
-            "invalid header name"
-        );
-        ensure!(
-            value
-                .bytes()
-                .all(|b| b.is_ascii_graphic() || matches!(b, b' ' | b'\t')),
-            "invalid header value"
-        );
-        let value = value.trim();
-        if name.eq_ignore_ascii_case("CSeq") {
-            ensure!(
-                !seq && value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u32>().is_ok(),
-                "invalid CSeq"
-            );
-            seq = true;
-        } else if name.eq_ignore_ascii_case("Require") {
-            ensure!(
-                !required && value.split(',').any(|v| v.trim() == "org.wfa.wfd1.0"),
-                "unexpected WFD feature"
-            );
-            required = true;
-        } else if name.eq_ignore_ascii_case("Content-Length") {
-            ensure!(!length && value == "0", "unexpected WFD body");
-            length = true;
-        }
-    }
-    ensure!(seq && required, "incomplete WFD headers");
     Ok(())
 }
 
@@ -96,6 +41,6 @@ mod tests {
         ] {
             assert!(source_options(bad.as_bytes()).await.is_err());
         }
-        assert!(source_options(&[b'x'; MAX_HEADER][..]).await.is_err());
+        assert!(source_options(&[b'x'; 8192][..]).await.is_err());
     }
 }

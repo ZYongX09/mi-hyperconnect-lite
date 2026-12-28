@@ -105,7 +105,7 @@ mi-hyperconnect --preview-step 8   # Linux 手动收件（模拟请求）
 - **彻底打通真双向互传（实测最快 `50–60 MB/s` · 原生 Windows `wlanapi.dll`）**：默认优先走稳定的局域网通道；在设置页开启 **「高速传输（Wi-Fi 直连）」** 后会自动声明 `WifiCapabilities (0x00601840)` 并通过原生 `wlanapi.dll`（主路径经 `WlanSetProfile` 无子进程拉起，WPA2 口令仅驻留内存不落盘；仅当 `wlanapi.dll` 打开或设置失败回退隐藏 `netsh wlan` 时，才会用受当前用户 + SYSTEM 保护 DACL 写入 `%TEMP%\mi-p2p-<uuid>.xml` 并在命令返回后立即删除，主守护进程启动时会清理超过 5 分钟的残留 `mi-p2p-*.xml` 与孤立 `MiHC-P2P-*` 配置）临时接入手机 5 GHz SoftAP（`DIRECT-...`），搭配 `AES-128-GCM` `opt-level=3`、原地加解密、4 MB TCP 缓冲与 8 通道并发建连异步写入管线，实测传输峰值速度可达 **`50–60 MB/s`**，传完自动恢复原 Wi-Fi，**全程不断有线网**；无无线网卡的台式机保持纯 LAN 模式。
 - **统一 `MiSans` 字体 + `ab_glyph` 自适应超清悬浮窗**：主界面与悬浮窗优先加载系统 `MiSans`，悬浮窗采用纯 Rust `ab_glyph` 光栅化（`12 px` 利落圆角、笔画均匀无模糊），依据设备名长度动态加宽卡片避免机型截断，并支持多行文本预览、`58×58` 圆角图片缩略图与多端剪贴板无回声中继。
 - **「关于与帮助」内置「日志诊断与反馈」**：手动扫描本地 `daemon.log`（若存在亦涵盖 `ui.log` / `cli.log`），一键识别 `36018`、TCP 超时、mDNS 异常、证书错误、防火墙缺失与右键菜单状态，并生成自动脱敏的 Markdown 报告（尽力而为，公开分享前建议复核）方便反馈。
-- **零侵入与跨平台**：全部 OpenSSL 调用已替换为 RustCrypto（`p256` / `ecdsa` / `x509-cert` / `aes-gcm`），零官方二进制 / OpenSSL / FFmpeg / .NET 运行库依赖（仅内置 `skywind3000/kcp` 单文件 C 实现 `ikcp.c`），原生面向 **Windows & Linux**。
+- **零侵入与跨平台**：主程序使用 RustCrypto（`p256` / `ecdsa` / `x509-cert` / `aes-gcm`）和内置的 `skywind3000/kcp`，不依赖官方二进制、OpenSSL、FFmpeg 或 .NET。仅 Linux 实验性妙享桌面的可选独立播放器使用系统 FFmpeg 和 SDL2，不增加常驻服务。
 
 ---
 
@@ -138,6 +138,7 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 | 局域网双向互传 / 跨设备剪贴板 | ✅ | ✅ |
 | 剪贴板定向同步 | 所有设备 / 仅指定设备 | 所有设备 / 仅指定设备 |
 | 局域网电脑互传 | 实验性，默认关闭 | 实验性，默认关闭 |
+| [妙享桌面主屏](docs/shared-desktop.md) | — | 实验性命令行入口，仅单连接 TCP 视频，需另编译播放器 |
 | 尝试将局域网套接字绑定到网卡 | `IP_UNICAST_IF` | `SO_BINDTODEVICE`（失败时保留源地址绑定） |
 | 接入手机临时 SoftAP 接收文件 | `wlanapi.dll` | NetworkManager（D-Bus，需兼容的无线网卡和频段） |
 | 蓝牙 BLE 靠近发现与非局域网 PC→手机直连 | ✅（WinRT） | — |
@@ -195,7 +196,7 @@ Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-rende
 - `mi-hyperconnect --settings`：直接唤起设置中心（关闭即释放全部 GUI 内存）
 - `mi-hyperconnect --send-ui [文件或文件夹...]`：打开「发送文件」窗口（支持拖拽、多选合并与多设备选择）
 - `mi-hyperconnect --status`：`LAN devices` 是本次最多 3 秒的 mDNS 发现结果，`Daemon peers` 是同一账号后台的已认证连接数。若前者为 0、后者为 1，表示本次没搜到新应答，但已有连接仍可用。后台未运行、账号不匹配或无法读取时显示 `unavailable`，不会启动或重启后台。发送窗口会合并仍在线的已认证会话与附近设备；打开窗口自动刷新，连续点击合并为一次查询，不阻塞收件或退出。
-- `mi-hyperconnect --desktop-check status`（Linux 实验性）：只查询同一程序后台中唯一已认证手机的妙享桌面能力，不发起投屏。`--desktop-check probe` 会真实申请主屏，可能在手机上弹出授权请求；验证到 MiPlay 的 WFD 首包即关闭，不播放、不保存画面。详见[妙享桌面验证](docs/shared-desktop.md)。
+- `mi-hyperconnect --desktop-check status`（Linux 实验性）：只读查询唯一已认证手机的妙享桌面能力。`probe` 和 `view` 都会真实申请主屏；前者检查 WFD 首包后关闭，后者使用可选播放器接收单连接 TCP 交织视频。**仅通过合成视频环回，尚未真机验收。** 构建方法和限制见[妙享桌面](docs/shared-desktop.md)。
 - `mi-hyperconnect --ble-scan <秒数>`：扫描附近小米 Lyra 蓝牙（BLE）广播设备（Windows）
 - `mi-hyperconnect --send <文件...>`：直发文件到局域网首个小米设备（无界面 CLI）
 - `mi-hyperconnect --preview-step 1|2|3|4|5|6|7`：用示例数据预览登录、设置、启动、诊断、发送队列、独立发送或更新窗口。`9` 预览 Star 提示（Windows 也可用 `8`）；`10`、`11`、`12`、`13` 分别预览设置主页、扫码、通用、关于与帮助。`14` 和 `15` 预览[剪贴板同步范围与电脑互传](docs/desktop-ui.md)。

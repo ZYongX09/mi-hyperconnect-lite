@@ -48,7 +48,7 @@ struct Cli {
     #[arg(long)]
     status: bool,
 
-    /// Check desktop capability, or explicitly request one phone's main screen up to WFD OPTIONS and close it.
+    /// Experimental Xiaomi main screen: read status, probe once, or open the native viewer.
     #[cfg(target_os = "linux")]
     #[arg(long, exclusive = true, value_enum)]
     desktop_check: Option<ipc::desktop::Check>,
@@ -128,7 +128,7 @@ fn preview_cannot_dispatch_a_real_operation() {
 #[cfg(all(target_os = "linux", test))]
 #[test]
 fn desktop_checks_are_explicit_and_cannot_run_in_preview() {
-    for action in ["status", "probe"] {
+    for action in ["status", "probe", "view"] {
         assert!(Cli::try_parse_from(["mi-hyperconnect", "--desktop-check", action]).is_ok());
         for other in [
             "--status",

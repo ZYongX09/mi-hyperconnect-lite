@@ -1,4 +1,4 @@
-//! Explicit, bounded main-screen negotiation. No automatic start or media capture.
+//! Opt-in main screen. No automatic connection, input injection or recording.
 use crate::{
     LinkKind, Session,
     common::epoch_ms,
@@ -19,6 +19,13 @@ use serde::{Deserialize, Serialize};
 use std::{net::Ipv4Addr, time::Duration};
 use tokio::{sync::broadcast, time::timeout};
 
+#[cfg(target_os = "linux")]
+mod player;
+#[cfg(any(target_os = "linux", test))]
+mod rtp;
+mod rtsp;
+#[cfg(any(target_os = "linux", test))]
+mod sink;
 #[cfg(test)]
 mod tests;
 mod wfd;
@@ -40,6 +47,7 @@ pub(crate) fn availability(
 ) -> Availability {
     let id = device.full_id();
     if peer_type != 1
+        || account_id.is_empty()
         || device.device_type() != 1
         || short.len() != 8
         || id.len() != 64
@@ -93,6 +101,14 @@ pub enum Outcome {
     MediaUnreachable,
     NotWfd,
     WfdOptions { media_parameters: bool },
+    MediaParameters,
+    UnsupportedQuery,
+    UnsupportedSelection,
+    UnsupportedTransport,
+    UnsupportedProfile,
+    PlayerMissing,
+    PlayerFailed,
+    Displayed,
     CleanupUnconfirmed,
 }
 
@@ -143,6 +159,8 @@ impl Control {
             Event::Private => Step::End(Outcome::Private),
             Event::Disconnected => Step::End(Outcome::ChannelClosed),
             Event::Hidden => Step::End(Outcome::Hidden),
+            Event::MediaParametersChanged => Step::End(Outcome::MediaParameters),
+            Event::Created { .. } if self.waiting => Step::End(Outcome::WaitingPermission),
             Event::SizeChanged if self.created => Step::SizeReceipt,
             Event::SizeChanged => Step::Wait,
             Event::Created {
@@ -173,14 +191,31 @@ fn same_lan(local: Ipv4Addr, peer: Ipv4Addr) -> bool {
             .is_ok_and(|interfaces| !interfaces.iter().any(|i| i.ip() == peer))
 }
 
-async fn check_port(local: Ipv4Addr, peer: Ipv4Addr, port: u16, media_parameters: bool) -> Outcome {
+enum Mode {
+    Probe,
+    #[cfg(target_os = "linux")]
+    View(player::Player),
+}
+
+async fn media(
+    local: Ipv4Addr,
+    peer: Ipv4Addr,
+    port: u16,
+    media_parameters: bool,
+    mode: Mode,
+) -> Outcome {
+    if !matches!(mode, Mode::Probe) && media_parameters {
+        return Outcome::MediaParameters;
+    }
     if !same_lan(local, peer) || p2p_win::is_p2p_busy() {
         return Outcome::MediaUnreachable;
     }
     let Ok(socket) = net_bypass::bind_tcp_to_local(local) else {
         return Outcome::MediaUnreachable;
     };
-    let Ok(mut stream) = socket.connect((peer, port).into()).await else {
+    let Ok(Ok(mut stream)) =
+        timeout(Duration::from_secs(4), socket.connect((peer, port).into())).await
+    else {
         return Outcome::MediaUnreachable;
     };
     if !matches!(stream.local_addr(), Ok(addr) if addr.ip() == local)
@@ -188,50 +223,76 @@ async fn check_port(local: Ipv4Addr, peer: Ipv4Addr, port: u16, media_parameters
     {
         return Outcome::MediaUnreachable;
     }
-    // The source speaks first. No negotiation response or media data is sent by this probe.
-    match wfd::source_options(&mut stream).await {
-        Ok(()) => Outcome::WfdOptions { media_parameters },
-        Err(_) => Outcome::NotWfd,
+    #[cfg(target_os = "linux")]
+    if let Mode::View(player) = mode {
+        return player.show(stream, peer).await;
+    }
+    match timeout(Duration::from_secs(5), wfd::source_options(&mut stream)).await {
+        Ok(Ok(())) => Outcome::WfdOptions { media_parameters },
+        Ok(Err(_)) => Outcome::NotWfd,
+        Err(_) => Outcome::MediaUnreachable,
     }
 }
 
-async fn negotiate<F, Fut, A, Ack>(
+async fn negotiate<F, Fut>(
     incoming: &mut broadcast::Receiver<ChannelEvent>,
     check: F,
-    acknowledge_size: A,
+    acknowledge_size: impl Fn() -> crate::Result<()>,
     control: &mut Control,
 ) -> Outcome
 where
-    F: Fn(u16, bool) -> Fut,
+    F: FnOnce(u16, bool) -> Fut,
     Fut: Future<Output = Outcome>,
-    A: Fn() -> Ack,
-    Ack: Future<Output = crate::Result<()>>,
 {
+    use tokio::time::{Instant, sleep};
+    const BYTES: usize = 1024 * 1024;
+    const FRAMES: usize = 256;
     let mut decoder = FrameDecoder::default();
     let mut checking = None;
-    let mut remaining = 1024 * 1024usize;
-    let mut frames_left = 256;
+    let mut start = Some(check);
+    let deadline = sleep(Duration::from_secs(25));
+    let partial = sleep(Duration::ZERO);
+    tokio::pin!(deadline, partial);
+    let mut window = Instant::now();
+    let mut remaining = BYTES;
+    let mut frames_left = FRAMES;
     loop {
+        // A fragmented message following ON_CREATE may already revoke access.
+        let incomplete = decoder.has_partial_frame();
         let packet = tokio::select! {
             biased;
+            _ = &mut deadline, if !control.created => {
+                return if control.waiting { Outcome::WaitingPermission } else { Outcome::NoResponse };
+            }
+            _ = &mut partial, if incomplete => return Outcome::InvalidResponse,
             packet = incoming.recv() => packet,
             result = async {
                 match &mut checking {
                     Some(task) => task.await,
                     None => std::future::pending().await,
                 }
-            } => return result,
+            }, if !incomplete => return result,
         };
         let Ok(ChannelEvent::Data(bytes)) = packet else {
             return Outcome::ChannelClosed;
         };
-        let Some(left) = remaining.checked_sub(bytes.len()) else {
+        if control.created && window.elapsed() >= Duration::from_secs(5) {
+            window = Instant::now();
+            remaining = BYTES;
+            frames_left = FRAMES;
+        }
+        if bytes.is_empty() || bytes.len() > remaining {
             return Outcome::InvalidResponse;
-        };
-        remaining = left;
+        }
+        remaining -= bytes.len();
         let Ok(frames) = decoder.feed_bounded(&bytes, 256 * 1024, frames_left) else {
             return Outcome::InvalidResponse;
         };
+        if decoder.has_partial_frame() && (!incomplete || !frames.is_empty()) {
+            partial
+                .as_mut()
+                .reset(Instant::now() + Duration::from_secs(2));
+        }
         frames_left -= frames.len();
         for frame in frames {
             let Ok(event) = desktop::decode(frame.message_type, &frame.payload) else {
@@ -241,17 +302,16 @@ where
                 Step::Wait => {}
                 Step::End(result) => return result,
                 Step::SizeReceipt => {
-                    if acknowledge_size().await.is_err() {
+                    // A full send queue must not block a queued lock or revocation.
+                    if acknowledge_size().is_err() {
                         return Outcome::ChannelClosed;
                     }
                 }
                 Step::CheckPort(port, parameters) => {
-                    let greeting = check(port, parameters);
-                    checking = Some(Box::pin(async move {
-                        timeout(Duration::from_secs(5), greeting)
-                            .await
-                            .unwrap_or(Outcome::MediaUnreachable)
-                    }));
+                    let Some(begin) = start.take() else {
+                        return Outcome::InvalidResponse;
+                    };
+                    checking = Some(Box::pin(begin(port, parameters)));
                 }
             }
         }
@@ -261,8 +321,56 @@ where
 /// Runs only on an existing authenticated phone session. The caller owns the
 /// cancellation signal; changing account or losing the IPC client ends the probe.
 pub async fn probe(session: &Session, cancelled: impl Future<Output = ()>) -> Outcome {
-    let gate = session.extension::<tokio::sync::Mutex<()>>();
-    let Ok(_owner) = gate.try_lock() else {
+    run(
+        session,
+        async {
+            cancelled.await;
+            Outcome::ChannelClosed
+        },
+        Mode::Probe,
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+pub async fn view(session: &Session, cancelled: impl Future<Output = ()>) -> Outcome {
+    let available = status(session);
+    if available != Availability::Ready {
+        return Outcome::Capability(available);
+    }
+    tokio::pin!(cancelled);
+    let (mut child, player) = tokio::select! {
+        biased;
+        _ = &mut cancelled => return Outcome::ChannelClosed,
+        ready = player::Player::prepare() => match ready {
+            Ok(prepared) => prepared,
+            Err(e) => return e,
+        },
+    };
+    let displayed = player.displayed();
+    let stop = async move {
+        tokio::select! {
+            biased;
+            _ = &mut cancelled => Outcome::ChannelClosed,
+            result = child.wait() => {
+                if result.is_ok_and(|s| s.success()) && displayed.load(std::sync::atomic::Ordering::Acquire) {
+                    Outcome::Displayed
+                } else {
+                    Outcome::PlayerFailed
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(1800)) => Outcome::ChannelClosed,
+        }
+    };
+    run(session, stop, Mode::View(player)).await
+}
+
+#[derive(Default)]
+struct DesktopGate(tokio::sync::Mutex<()>);
+
+async fn run(session: &Session, cancelled: impl Future<Output = Outcome>, mode: Mode) -> Outcome {
+    let gate = session.extension::<DesktopGate>();
+    let Ok(_owner) = gate.0.try_lock() else {
         return Outcome::Busy;
     };
     let available = status(session);
@@ -279,24 +387,34 @@ pub async fn probe(session: &Session, cancelled: impl Future<Output = ()>) -> Ou
         return Outcome::ChannelClosed;
     }
     let mut events = session.events();
-    let stop = async {
+    let mut stop = Box::pin(async move {
         tokio::select! {
-            _ = cancelled => {},
-            _ = updates.changed() => {},
+            biased;
+            result = cancelled => result,
+            _ = updates.changed() => Outcome::ChannelClosed,
             _ = async {
+                let mut tick = tokio::time::interval(Duration::from_secs(1));
                 loop {
-                    match events.recv().await {
-                        Ok(SessionEvent::Disconnected(_) | SessionEvent::State(_)) | Err(_) => break,
-                        _ => {}
+                    tokio::select! {
+                        _ = tick.tick() => {
+                            if status(session) != Availability::Ready
+                                || session.local_ip() != local || session.peer_ip() != peer
+                                || !same_lan(local, peer) {
+                                break;
+                            }
+                        }
+                        event = events.recv() => match event {
+                            Ok(SessionEvent::Disconnected(_) | SessionEvent::State(_) | SessionEvent::LinkUpgrade { .. }) | Err(_) => break,
+                            _ => {}
+                        },
                     }
                 }
-            } => {},
+            } => Outcome::ChannelClosed,
         }
-    };
-    tokio::pin!(stop);
+    });
     let channel = tokio::select! {
         biased;
-        _ = &mut stop => return Outcome::ChannelClosed,
+        result = &mut stop => return result,
         result = timeout(Duration::from_secs(12), session.open_cast()) => match result {
             Ok(Ok(c)) => c,
             _ => return Outcome::ChannelFailed,
@@ -316,36 +434,40 @@ pub async fn probe(session: &Session, cancelled: impl Future<Output = ()>) -> Ou
     } else {
         tokio::select! {
             biased;
-            _ = &mut stop => Outcome::ChannelClosed,
-            result = timeout(Duration::from_secs(25), async {
+            result = &mut stop => result,
+            result = async {
                 requested = true;
-                if channel.send(&desktop::open(epoch_ms())).await.is_err() { return Outcome::ChannelFailed; }
+                if !matches!(timeout(Duration::from_secs(2), channel.send(&desktop::open(epoch_ms()))).await, Ok(Ok(()))) {
+                    return Outcome::ChannelFailed;
+                }
                 negotiate(
                     &mut incoming,
-                    |p, params| check_port(local, peer, p, params),
-                    || async { channel.send(&desktop::size_receipt()).await },
+                    |p, params| media(local, peer, p, params, mode),
+                    || channel.try_send(&desktop::size_receipt()),
                     &mut control,
                 ).await
-            }) => match result {
-                Ok(result) => result,
-                Err(_) if control.waiting => Outcome::WaitingPermission,
-                Err(_) => Outcome::NoResponse,
-            }
+            } => result,
         }
     };
+    // The stop future owns the child. End rendering before any network cleanup.
+    drop(stop);
     drop(incoming);
     let cleanup = async {
-        if requested && !channel.is_closed() {
-            let _ = timeout(
-                Duration::from_secs(1),
-                channel.send(&desktop::close(epoch_ms())),
-            )
-            .await;
-        }
+        let sent = !requested
+            || (!channel.is_closed()
+                && matches!(
+                    timeout(
+                        Duration::from_secs(1),
+                        channel.send(&desktop::close(epoch_ms()))
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ));
         channel.close().await?;
-        session.retire_idle_cast(&channel).await
+        session.retire_idle_cast(&channel).await?;
+        Ok::<_, crate::Error>(sent)
     };
-    if !matches!(timeout(Duration::from_secs(4), cleanup).await, Ok(Ok(()))) {
+    if !matches!(timeout(Duration::from_secs(4), cleanup).await, Ok(Ok(true))) {
         return Outcome::CleanupUnconfirmed;
     }
     result

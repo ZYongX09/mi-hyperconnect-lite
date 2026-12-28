@@ -43,6 +43,7 @@ x509-cert.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+tokio = { workspace = true, features = ["process"] }
 simple-dns = "0.13.1"
 zbus.workspace = true
 socket2 = { version = "0.6", features = ["all"] }

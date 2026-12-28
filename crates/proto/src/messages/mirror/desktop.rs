@@ -50,6 +50,7 @@ pub enum Event {
         media_parameters: bool,
     },
     SizeChanged,
+    MediaParametersChanged,
     Hidden,
     Permission(u32),
     Locked,
@@ -84,10 +85,16 @@ pub fn decode(kind: u8, payload: &[u8]) -> Result<Event> {
         }
         TYPE_SCREEN => {
             let msg = pb::DesktopConfiguration::decode(payload)?;
-            if msg.screen_id() != 0 || msg.acknowledged() {
+            if msg.screen_id() != 0 {
                 return Ok(Event::Other);
             }
+            let media_parameters = has_media_parameters(payload)?;
             match msg.configuration() {
+                3 => Event::Hidden,
+                _ if media_parameters && (msg.acknowledged() || msg.configuration() != 0) => {
+                    Event::MediaParametersChanged
+                }
+                _ if msg.acknowledged() => Event::Other,
                 0 => {
                     let port = u16::try_from(msg.port())?;
                     ensure!(port >= 1024, "missing or reserved media port");
@@ -100,11 +107,10 @@ pub fn decode(kind: u8, payload: &[u8]) -> Result<Event> {
                         port,
                         width,
                         height,
-                        media_parameters: has_media_parameters(payload)?,
+                        media_parameters,
                     }
                 }
                 1 => Event::SizeChanged,
-                3 => Event::Hidden,
                 _ => Event::Other,
             }
         }
@@ -171,6 +177,24 @@ mod tests {
         assert!(decode(5, &[40, 0x80, 0x80, 4, 48, 1, 56, 2]).is_err());
         assert!(decode(5, &[40, 80, 48, 1, 56, 2]).is_err());
         assert!(decode(5, &[40, 0xc4, 0x38, 48, 1, 56, 2, 0xd2, 1, 5]).is_err());
+    }
+
+    #[test]
+    fn media_parameter_updates_are_not_ordinary_resizes_or_receipts() {
+        for config in [1, 4, 12, 99] {
+            for ack in [0, 1] {
+                assert_eq!(
+                    decode(5, &[24, config, 32, ack, 0xd2, 1, 0]).unwrap(),
+                    Event::MediaParametersChanged
+                );
+            }
+        }
+        assert_eq!(decode(5, &[24, 3, 32, 1]).unwrap(), Event::Hidden);
+        assert_eq!(
+            decode(5, &[16, 1, 24, 1, 0xd2, 1, 0]).unwrap(),
+            Event::Other
+        );
+        assert!(decode(5, &[24, 1, 0xd0, 1, 0]).is_err());
     }
 
     #[test]

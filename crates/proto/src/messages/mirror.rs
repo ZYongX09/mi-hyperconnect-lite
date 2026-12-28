@@ -51,6 +51,10 @@ pub struct FrameDecoder {
 }
 
 impl FrameDecoder {
+    pub fn has_partial_frame(&self) -> bool {
+        !self.buffer.is_empty()
+    }
+
     pub fn feed(&mut self, data: &[u8]) -> Result<Vec<Frame>> {
         self.feed_bounded(data, 16 * 1024 * 1024, usize::MAX)
     }

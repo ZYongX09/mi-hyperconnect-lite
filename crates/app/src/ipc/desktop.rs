@@ -10,6 +10,8 @@ pub(crate) enum Check {
     Status,
     /// Ask the phone to create the main screen, validate WFD OPTIONS, then close.
     Probe,
+    /// View only an explicitly supported WFD/TCP stream. Requires the native player.
+    View,
 }
 
 pub(super) async fn serve(
@@ -34,11 +36,12 @@ pub(super) async fn serve(
         return;
     }
     let mut extra = [0u8];
+    let budget = if check == Check::View { 1890 } else { 55 };
     let response = tokio::select! {
         biased;
         _ = reader.read(&mut extra) => return,
         value = result.recv() => value,
-        _ = tokio::time::sleep(Duration::from_secs(45)) => None,
+        _ = tokio::time::sleep(Duration::from_secs(budget)) => None,
     };
     if let Some(value) = response
         && let Ok(bytes) = serde_json::to_vec(&value)
@@ -53,9 +56,12 @@ fn request(ep: &IpcEndpoint, action: Check) -> Result<Outcome> {
     stream.set_read_timeout(Some(IPC_AUTH_TIMEOUT))?;
     stream.set_write_timeout(Some(IPC_AUTH_TIMEOUT))?;
     let mut reader = authenticate_client(&mut stream, &ep.token, false, false, false, &[], true)?;
-    if action == Check::Probe {
-        stream.set_read_timeout(Some(Duration::from_secs(48)))?;
-    }
+    let seconds = match action {
+        Check::Status => 3,
+        Check::Probe => 60,
+        Check::View => 1900,
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(seconds)))?;
     writeln!(stream, "{}", serde_json::to_string(&action)?)?;
     stream.flush()?;
     let line = read_line_sync_limited(&mut reader, 256)?.context("后台未返回妙享桌面检查结果")?;
@@ -76,6 +82,11 @@ pub(crate) fn run(action: Check) -> Result<()> {
             "仅向唯一已认证手机申请一次主屏，请在手机上确认。检测到 MiPlay 首包或超时后自动关闭，不显示或保存画面。"
         );
     }
+    if action == Check::View {
+        println!(
+            "将申请一次手机主屏，请在手机上确认。仅支持原生 TCP 交织视频；按 Esc 或关闭窗口结束，不录制或回传键鼠。"
+        );
+    }
     let result = request(&ep, action)?;
     match result {
         Outcome::Capability(Availability::Ready) if action == Check::Status => {
@@ -86,6 +97,9 @@ pub(crate) fn run(action: Check) -> Result<()> {
                 "已收到主屏配置和 MiPlay WFD OPTIONS；含附加媒体参数：{}。未开始播放。",
                 if media_parameters { "是" } else { "否" }
             );
+        }
+        Outcome::Displayed if action == Check::View => {
+            println!("妙享桌面会话已结束，播放器已确认显示画面。")
         }
         other => anyhow::bail!(
             "{}",
@@ -109,8 +123,20 @@ pub(crate) fn run(action: Check) -> Result<()> {
                 Outcome::Hidden => "手机已隐藏主屏，已停止检查。",
                 Outcome::InvalidResponse => "主屏控制消息不完整或版本不兼容。",
                 Outcome::MediaUnreachable => "无法确认原局域网路由，或 MiPlay 连接超时。",
-                Outcome::NotWfd => "收到主屏配置，但未识别到匹配的 WFD 首包。",
-                Outcome::CleanupUnconfirmed => "未能确认 CAST 通道关闭，请检查手机上的投屏状态。",
+                Outcome::NotWfd => "主屏已创建，但 WFD 消息不完整或与当前会话不匹配。",
+                Outcome::MediaParameters =>
+                    "手机提供了附加媒体参数，当前版本无法确认兼容性，已停止播放流程。",
+                Outcome::UnsupportedQuery =>
+                    "手机查询了尚未支持的 WFD 能力，未发送格式声明或播放请求。",
+                Outcome::UnsupportedSelection => "手机选择的媒体参数与已声明能力不符，未开始播放。",
+                Outcome::UnsupportedTransport => "手机未确认单连接 TCP 交织传输，未开始播放。",
+                Outcome::UnsupportedProfile =>
+                    "当前会话需要尚未支持的媒体保护、格式或传输方式，已停止，未切换到其他投屏方案。",
+                Outcome::PlayerMissing =>
+                    "缺少可信的同目录 mi-hyperconnect-player，请按 docs/shared-desktop.md 安装。",
+                Outcome::PlayerFailed => "原生播放器未确认出图或已异常结束。",
+                Outcome::CleanupUnconfirmed =>
+                    "未能确认主屏关闭请求或 CAST 通道清理，请检查手机上的投屏状态。",
                 _ => "后台返回了不匹配的检查结果。",
             }
         ),
@@ -160,7 +186,7 @@ mod tests {
                 .is_err()
         );
         assert!(rx.try_recv().is_err());
-        for mode in [Check::Status, Check::Probe] {
+        for mode in [Check::Status, Check::Probe, Check::View] {
             let client = ep.clone();
             let result = tokio::task::spawn_blocking(move || request(&client, mode));
             let Some(DaemonCommand::DesktopCheck { check, reply }) =
@@ -175,6 +201,31 @@ mod tests {
             reply.send(Outcome::NoPhone).await.unwrap();
             assert_eq!(result.await.unwrap().unwrap(), Outcome::NoPhone);
         }
+        let detached = tokio::task::spawn_blocking(move || {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, ep.port)).unwrap();
+            stream.set_read_timeout(Some(IPC_AUTH_TIMEOUT)).unwrap();
+            let reader =
+                authenticate_client(&mut stream, &ep.token, false, false, false, &[], true)
+                    .unwrap();
+            writeln!(stream, "\"view\"").unwrap();
+            (stream, reader)
+        })
+        .await
+        .unwrap();
+        let Some(DaemonCommand::DesktopCheck {
+            check: Check::View,
+            reply,
+        }) = tokio::time::timeout(IPC_AUTH_TIMEOUT, rx.recv())
+            .await
+            .unwrap()
+        else {
+            panic!("viewer did not reach daemon");
+        };
+        assert!(!reply.is_closed());
+        drop(detached);
+        tokio::time::timeout(IPC_AUTH_TIMEOUT, reply.closed())
+            .await
+            .unwrap();
         assert_eq!(snapshot.lock().unwrap().pending_send_files.len(), 1);
         stop.send(true).unwrap();
         srv.await.unwrap().unwrap();

@@ -67,6 +67,10 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Optional Linux desktop player
+
+`scripts/desktop-player.c` can be built separately against system-provided [FFmpeg](https://ffmpeg.org/legal.html) (libavformat, libavcodec, libavutil and libswscale; license depends on the distribution's build options) and [SDL2](https://www.libsdl.org/license.php) (zlib license, including compatible SDL2 implementations). Neither the player nor these libraries are included in the standard Rust binary. Check the applicable licenses of your installed libraries before redistributing a build.
+
 ## Optional HyperConnect artwork
 
 This fork includes 31 optional PNGs in [artwork/hc644](artwork/hc644/), extracted or rendered from Xiaomi HyperConnect for Windows 2.0.6.644. Xiaomi artwork and trademarks belong to their respective rights holders and are not licensed under this project's MIT license. This project grants no rights to those assets. No Xiaomi executables, DLLs, drivers or SDKs are included.
