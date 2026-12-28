@@ -196,7 +196,7 @@ Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-rende
 - `mi-hyperconnect --settings`：直接唤起设置中心（关闭即释放全部 GUI 内存）
 - `mi-hyperconnect --send-ui [文件或文件夹...]`：打开「发送文件」窗口（支持拖拽、多选合并与多设备选择）
 - `mi-hyperconnect --status`：`LAN devices` 是本次最多 3 秒的 mDNS 发现结果，`Daemon peers` 是同一账号后台的已认证连接数。若前者为 0、后者为 1，表示本次没搜到新应答，但已有连接仍可用。后台未运行、账号不匹配或无法读取时显示 `unavailable`，不会启动或重启后台。发送窗口会合并仍在线的已认证会话与附近设备；打开窗口自动刷新，连续点击合并为一次查询，不阻塞收件或退出。
-- `mi-hyperconnect --desktop-check status`（Linux 实验性）：只读查询唯一已认证手机的妙享桌面能力。`probe` 和 `view` 都会真实申请主屏；前者检查 WFD 首包后关闭，后者使用可选播放器接收单连接 TCP 交织视频。**仅通过合成视频环回，尚未真机验收。** 构建方法和限制见[妙享桌面](docs/shared-desktop.md)。
+- `mi-hyperconnect --desktop-check status`（Linux 实验性）：只读查询唯一已认证手机的妙享桌面能力。`probe`、`inspect` 和 `view` 都会真实申请主屏；分别用于检查 WFD 首包、查看匿名能力查询、使用可选播放器接收单连接 TCP 交织视频。**仅通过合成视频环回，尚未真机验收。** 构建方法和限制见[妙享桌面](docs/shared-desktop.md)。
 - `mi-hyperconnect --ble-scan <秒数>`：扫描附近小米 Lyra 蓝牙（BLE）广播设备（Windows）
 - `mi-hyperconnect --send <文件...>`：直发文件到局域网首个小米设备（无界面 CLI）
 - `mi-hyperconnect --preview-step 1|2|3|4|5|6|7`：用示例数据预览登录、设置、启动、诊断、发送队列、独立发送或更新窗口。`9` 预览 Star 提示（Windows 也可用 `8`）；`10`、`11`、`12`、`13` 分别预览设置主页、扫码、通用、关于与帮助。`14` 和 `15` 预览[剪贴板同步范围与电脑互传](docs/desktop-ui.md)。

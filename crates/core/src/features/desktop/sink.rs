@@ -1,7 +1,7 @@
 //! Wi-Fi Display sink for the single TCP interleaved profile. Never follow a
 //! supplied URI: every request and stream stays on the selected CAST peer.
 use super::{
-    Outcome,
+    Offer, Outcome,
     rtp::TransportStream,
     rtsp::{self, Item, Result, TCP, control, send},
 };
@@ -16,44 +16,75 @@ const PORTS: &str = "RTP/AVP/TCP;interleaved mode=play";
 // Constrained baseline AVC, level 3.2, CEA 640x480p60 / 1280x720p30.
 const AVC: &str = "28 00 01 02 00000021 00000000 00000000 00 0000 0000 00 none none";
 
-fn capabilities(query: &str) -> Result<String> {
+fn questions(query: &str) -> Result<Offer> {
     let mut names = BTreeSet::new();
-    let mut answer = String::new();
+    let mut offer = Offer::default();
     for name in query.lines() {
-        if !names.insert(name) {
+        if name.is_empty()
+            || name.len() > 96
+            || names.len() >= 64
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || !names.insert(name)
+        {
             return Err(Outcome::NotWfd);
         }
-        let value = match name {
-            "wfd_tcp_enable" | "wfd_dynamic_video_enable" => continue,
-            "wfd_video_formats" => AVC,
-            "wfd_video_enctype" => "0 0",
-            "wfd_video_gamuttype" => "1 1",
-            "wfd_client_rtp_ports" => PORTS,
-            "wfd_video_bitrate" => "4000000",
-            "wfd_audio_codecs"
-            | "wfd_audio_codecs_v2"
-            | "wfd_3d_video_formats"
-            | "wfd_uibc_capability"
-            | "wfd_display_edid"
-            | "wfd_standby_resume_capability"
-            | "wfd_slice_codec"
-            | "wfd_current_video_info" => "none",
-            "wfd_connector_type" => "07",
-            // MPT, multi-session, content protection and unknown vendor extensions
-            // require a different implementation. Do not offer a fallback.
-            _ => return Err(Outcome::UnsupportedProfile),
-        };
-        answer.push_str(&format!("{name}: {value}\r\n"));
+        match name {
+            "wfd_mpt_enable" => offer.mpt = true,
+            "wfd_tcp_multi_session_enable" => offer.multi = true,
+            "wfd_content_SP_protection" | "wfd_content_protection" => offer.protection = true,
+            "wfd_support_secure_win" => offer.secure_window = true,
+            "wfd_mirror_control_enable" => offer.control = true,
+            _ if answer_for(name).is_err() => offer.other = true,
+            _ => {}
+        }
     }
-    if ![
+    if names.is_empty() {
+        return Err(Outcome::NotWfd);
+    }
+    offer.tcp_video = [
         "wfd_video_formats",
         "wfd_tcp_enable",
         "wfd_client_rtp_ports",
     ]
     .iter()
-    .all(|name| names.contains(name))
-    {
+    .all(|name| names.contains(name));
+    Ok(offer)
+}
+
+fn answer_for(name: &str) -> Result<Option<&'static str>> {
+    Ok(Some(match name {
+        "wfd_tcp_enable" | "wfd_dynamic_video_enable" => return Ok(None),
+        "wfd_video_formats" => AVC,
+        "wfd_video_enctype" => "0 0",
+        "wfd_video_gamuttype" => "1 1",
+        "wfd_client_rtp_ports" => PORTS,
+        "wfd_video_bitrate" => "4000000",
+        "wfd_audio_codecs"
+        | "wfd_audio_codecs_v2"
+        | "wfd_3d_video_formats"
+        | "wfd_uibc_capability"
+        | "wfd_display_edid"
+        | "wfd_standby_resume_capability"
+        | "wfd_slice_codec"
+        | "wfd_current_video_info" => "none",
+        "wfd_connector_type" => "07",
+        // MPT, multi-session, content protection and unknown vendor extensions
+        // require a different implementation. Do not offer a fallback.
+        _ => return Err(Outcome::UnsupportedProfile),
+    }))
+}
+
+fn capabilities(query: &str) -> Result<String> {
+    if !questions(query)?.tcp_video {
         return Err(Outcome::UnsupportedProfile);
+    }
+    let mut answer = String::new();
+    for name in query.lines() {
+        if let Some(value) = answer_for(name)? {
+            answer.push_str(&format!("{name}: {value}\r\n"));
+        }
     }
     Ok(answer)
 }
@@ -111,11 +142,10 @@ pub(super) struct Playback {
     last_request: u32,
 }
 
-pub(super) async fn setup(
+async fn read_query(
     input: &mut (impl AsyncBufRead + Unpin),
     output: &mut (impl AsyncWrite + Unpin),
-    peer: Ipv4Addr,
-) -> Result<Playback> {
+) -> Result<rtsp::Message> {
     let options = control(input).await?;
     if !options.is_options() {
         return Err(Outcome::NotWfd);
@@ -149,6 +179,23 @@ pub(super) async fn setup(
     if query.start != GET || query.seq <= options.seq {
         return Err(Outcome::NotWfd);
     }
+    Ok(query)
+}
+
+pub(super) async fn inspect(
+    input: &mut (impl AsyncBufRead + Unpin),
+    output: &mut (impl AsyncWrite + Unpin),
+) -> Result<Offer> {
+    let query = read_query(input, output).await?;
+    questions(&query.body)
+}
+
+pub(super) async fn setup(
+    input: &mut (impl AsyncBufRead + Unpin),
+    output: &mut (impl AsyncWrite + Unpin),
+    peer: Ipv4Addr,
+) -> Result<Playback> {
+    let query = read_query(input, output).await?;
     let answer = capabilities(&query.body).map_err(|e| match e {
         Outcome::UnsupportedProfile => Outcome::UnsupportedQuery,
         other => other,
@@ -372,6 +419,59 @@ mod tests {
             .await
             .unwrap();
         wire
+    }
+
+    #[tokio::test]
+    async fn inspect_stops_before_capability_reply_even_with_pipelined_selection() {
+        let query = format!(
+            "{QUERY}wfd_video_enctype\r\nwfd_video_gamuttype\r\nwfd_video_bitrate\r\nwfd_dynamic_video_enable\r\nwfd_audio_codecs_v2\r\nwfd_current_video_info\r\nwfd_standby_resume_capability\r\nwfd_tcp_multi_session_enable\r\nwfd_content_SP_protection\r\nwfd_support_secure_win\r\nwfd_mirror_control_enable\r\n"
+        );
+        let wire = dialogue_with(TCP, &query, "").await;
+        let mut input = wire.as_slice();
+        let mut out = Vec::new();
+        let offer = inspect(&mut input, &mut out).await.unwrap();
+        assert_eq!(
+            offer,
+            Offer {
+                tcp_video: true,
+                multi: true,
+                protection: true,
+                secure_window: true,
+                control: true,
+                ..Offer::default()
+            }
+        );
+        assert!(input.starts_with(SET.as_bytes()));
+        let mut output = out.as_slice();
+        control(&mut output).await.unwrap().expect_ok(7).unwrap();
+        assert!(control(&mut output).await.unwrap().is_options());
+        assert!(output.is_empty());
+        assert!(capabilities(&query).is_err());
+    }
+
+    #[test]
+    fn classify_only_bounded_parameter_names_not_values() {
+        assert_eq!(
+            questions(QUERY).unwrap(),
+            Offer {
+                tcp_video: true,
+                ..Offer::default()
+            }
+        );
+        let offer = questions("wfd_mpt_enable\r\nx-new-feature\r\n").unwrap();
+        assert!(offer.mpt && offer.other && !offer.tcp_video);
+        for invalid in [
+            "",
+            "\r\n",
+            "wfd_video_formats: none\r\n",
+            "wfd_video_formats\nwfd_video_formats",
+            "not a name",
+        ] {
+            assert_eq!(questions(invalid), Err(Outcome::NotWfd));
+        }
+        assert!(questions(&"a".repeat(97)).is_err());
+        let many = (0..65).map(|i| format!("field{i}\r\n")).collect::<String>();
+        assert!(questions(&many).is_err());
     }
 
     #[tokio::test]

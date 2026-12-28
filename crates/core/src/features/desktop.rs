@@ -81,6 +81,18 @@ pub(crate) fn availability(
     }
 }
 
+/// Categories in the source's M3 question, not the transport it will select.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Offer {
+    pub tcp_video: bool,
+    pub multi: bool,
+    pub mpt: bool,
+    pub protection: bool,
+    pub secure_window: bool,
+    pub control: bool,
+    pub other: bool,
+}
+
 /// Only these coarse results may leave the daemon. No identifiers, ports, raw
 /// phone messages, protection parameters or screen contents are serialized.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +113,7 @@ pub enum Outcome {
     MediaUnreachable,
     NotWfd,
     WfdOptions { media_parameters: bool },
+    WfdQuery(Offer),
     MediaParameters,
     UnsupportedQuery,
     UnsupportedSelection,
@@ -194,6 +207,8 @@ fn same_lan(local: Ipv4Addr, peer: Ipv4Addr) -> bool {
 enum Mode {
     Probe,
     #[cfg(target_os = "linux")]
+    Inspect,
+    #[cfg(target_os = "linux")]
     View(player::Player),
 }
 
@@ -224,8 +239,23 @@ async fn media(
         return Outcome::MediaUnreachable;
     }
     #[cfg(target_os = "linux")]
-    if let Mode::View(player) = mode {
-        return player.show(stream, peer).await;
+    match mode {
+        Mode::Probe => {}
+        Mode::Inspect => {
+            let (read, mut write) = stream.split();
+            let mut read = tokio::io::BufReader::new(read);
+            return match timeout(
+                Duration::from_secs(12),
+                sink::inspect(&mut read, &mut write),
+            )
+            .await
+            {
+                Ok(Ok(offer)) => Outcome::WfdQuery(offer),
+                Ok(Err(e)) => e,
+                Err(_) => Outcome::MediaUnreachable,
+            };
+        }
+        Mode::View(player) => return player.show(stream, peer).await,
     }
     match timeout(Duration::from_secs(5), wfd::source_options(&mut stream)).await {
         Ok(Ok(())) => Outcome::WfdOptions { media_parameters },
@@ -328,6 +358,20 @@ pub async fn probe(session: &Session, cancelled: impl Future<Output = ()>) -> Ou
             Outcome::ChannelClosed
         },
         Mode::Probe,
+    )
+    .await
+}
+
+/// Stop at the source's first capability query. No capability reply or player.
+#[cfg(target_os = "linux")]
+pub async fn inspect(session: &Session, cancelled: impl Future<Output = ()>) -> Outcome {
+    run(
+        session,
+        async {
+            cancelled.await;
+            Outcome::ChannelClosed
+        },
+        Mode::Inspect,
     )
     .await
 }

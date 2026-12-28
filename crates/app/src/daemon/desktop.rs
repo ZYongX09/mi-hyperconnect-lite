@@ -69,6 +69,7 @@ impl CheckSlot {
             let result = match check {
                 Check::View => desktop::view(&session, stop).await,
                 Check::Probe => desktop::probe(&session, stop).await,
+                Check::Inspect => desktop::inspect(&session, stop).await,
                 Check::Status => unreachable!(),
             };
             let _ = reply.try_send(result);
@@ -110,7 +111,7 @@ mod tests {
     #[tokio::test]
     async fn offline_check_does_not_spawn_a_session() {
         let mut slot = CheckSlot::default();
-        for mode in [Check::Status, Check::Probe, Check::View] {
+        for mode in [Check::Status, Check::Probe, Check::Inspect, Check::View] {
             let (tx, mut rx) = tmpsc::channel(1);
             slot.start(mode, tx, &BTreeMap::new(), None, false);
             assert_eq!(rx.recv().await, Some(Outcome::NoPhone));

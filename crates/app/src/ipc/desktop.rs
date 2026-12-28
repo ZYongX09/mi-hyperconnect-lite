@@ -10,6 +10,8 @@ pub(crate) enum Check {
     Status,
     /// Ask the phone to create the main screen, validate WFD OPTIONS, then close.
     Probe,
+    /// Request the main screen once and stop at the WFD capability query, before answering it.
+    Inspect,
     /// View only an explicitly supported WFD/TCP stream. Requires the native player.
     View,
 }
@@ -36,7 +38,11 @@ pub(super) async fn serve(
         return;
     }
     let mut extra = [0u8];
-    let budget = if check == Check::View { 1890 } else { 55 };
+    let budget = match check {
+        Check::View => 1890,
+        Check::Inspect => 65,
+        Check::Status | Check::Probe => 55,
+    };
     let response = tokio::select! {
         biased;
         _ = reader.read(&mut extra) => return,
@@ -59,6 +65,7 @@ fn request(ep: &IpcEndpoint, action: Check) -> Result<Outcome> {
     let seconds = match action {
         Check::Status => 3,
         Check::Probe => 60,
+        Check::Inspect => 70,
         Check::View => 1900,
     };
     stream.set_read_timeout(Some(Duration::from_secs(seconds)))?;
@@ -82,6 +89,11 @@ pub(crate) fn run(action: Check) -> Result<()> {
             "仅向唯一已认证手机申请一次主屏，请在手机上确认。检测到 MiPlay 首包或超时后自动关闭，不显示或保存画面。"
         );
     }
+    if action == Check::Inspect {
+        println!(
+            "仅向唯一已认证手机申请一次主屏，请在手机上确认。读到 WFD 能力查询即关闭，不声明格式、不播放或保存画面。"
+        );
+    }
     if action == Check::View {
         println!(
             "将申请一次手机主屏，请在手机上确认。仅支持原生 TCP 交织视频；按 Esc 或关闭窗口结束，不录制或回传键鼠。"
@@ -96,6 +108,19 @@ pub(crate) fn run(action: Check) -> Result<()> {
             println!(
                 "已收到主屏配置和 MiPlay WFD OPTIONS；含附加媒体参数：{}。未开始播放。",
                 if media_parameters { "是" } else { "否" }
+            );
+        }
+        Outcome::WfdQuery(offer) if action == Check::Inspect => {
+            let yes = |present| if present { "是" } else { "否" };
+            println!(
+                "已收到 WFD 能力查询，未回答或播放。查询不等于最终选用。\n基础 TCP 视频三项齐全：{}；多路 TCP：{}；MPT：{}；内容保护：{}；安全窗口：{}；镜像控制：{}；其他未知能力：{}。",
+                yes(offer.tcp_video),
+                yes(offer.multi),
+                yes(offer.mpt),
+                yes(offer.protection),
+                yes(offer.secure_window),
+                yes(offer.control),
+                yes(offer.other)
             );
         }
         Outcome::Displayed if action == Check::View => {
@@ -186,7 +211,7 @@ mod tests {
                 .is_err()
         );
         assert!(rx.try_recv().is_err());
-        for mode in [Check::Status, Check::Probe, Check::View] {
+        for mode in [Check::Status, Check::Probe, Check::Inspect, Check::View] {
             let client = ep.clone();
             let result = tokio::task::spawn_blocking(move || request(&client, mode));
             let Some(DaemonCommand::DesktopCheck { check, reply }) =
@@ -198,8 +223,17 @@ mod tests {
             };
             assert_eq!(check, mode);
             assert_eq!(broadcast.receiver_count(), 0);
-            reply.send(Outcome::NoPhone).await.unwrap();
-            assert_eq!(result.await.unwrap().unwrap(), Outcome::NoPhone);
+            let response = if mode == Check::Inspect {
+                Outcome::WfdQuery(mi_core::features::desktop::Offer {
+                    tcp_video: true,
+                    protection: true,
+                    ..Default::default()
+                })
+            } else {
+                Outcome::NoPhone
+            };
+            reply.send(response).await.unwrap();
+            assert_eq!(result.await.unwrap().unwrap(), response);
         }
         let detached = tokio::task::spawn_blocking(move || {
             let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, ep.port)).unwrap();

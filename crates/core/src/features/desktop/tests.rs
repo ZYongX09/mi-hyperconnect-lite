@@ -56,6 +56,22 @@ fn only_matching_current_phone_with_complete_capabilities_is_eligible() {
     assert_eq!(check(&inactive), Availability::Unavailable);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn inspect_never_connects_if_media_parameters_are_present() {
+    assert_eq!(
+        media(
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            0,
+            true,
+            Mode::Inspect
+        )
+        .await,
+        Outcome::MediaParameters
+    );
+}
+
 #[test]
 fn permission_is_never_inferred_from_a_status_or_handshake() {
     for state in [0, 1, 2, 3, 4, 5, 1000, u32::MAX] {
