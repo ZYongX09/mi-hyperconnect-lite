@@ -763,7 +763,7 @@ fn current_autostart_registration() -> std::io::Result<Option<bool>> {
 /// Startup reconciliation for the persisted `auto_start` preference (F1):
 /// the default is `true`, but registration previously only happened when a
 /// settings save changed the value, so a fresh install never registered.
-/// Runs only from the primary daemon (`run_startup_cleanup == true`) and
+/// Runs only from the normal primary daemon and
 /// writes only when unregistered / the exe path changed / a residual entry
 /// must be removed for `auto_start == false`.
 fn reconcile_autostart(enabled: bool) {
@@ -1520,9 +1520,23 @@ fn merge_disk_config_fields(
     next
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Startup {
+    Primary,
+    Embedded,
+    #[cfg(target_os = "linux")]
+    DesktopTrial,
+}
+
+impl Startup {
+    pub fn permits_config(self, current_auto_start: bool, next: &AppConfig) -> bool {
+        next.auto_start == current_auto_start || matches!(self, Self::Primary | Self::Embedded)
+    }
+}
+
 pub fn spawn_daemon_with_sink<F>(
     initial_config: AppConfig,
-    run_startup_cleanup: bool,
+    startup: Startup,
     on_event: F,
     repaint: Option<(egui::Context, Arc<AtomicBool>)>,
     confirm_offer: Option<PeerConfirmOfferFn>,
@@ -1567,7 +1581,7 @@ where
 
                 // Destructive startup cleanup (including shared cache pruning) MUST only run from
                 // the primary daemon instance (after `single_instance::acquire_daemon()` succeeded).
-                if run_startup_cleanup {
+                if startup == Startup::Primary {
                     // Reconcile autostart registration with the persisted
                     // preference once at primary-daemon startup (F1), not
                     // only when a settings save changes `auto_start`.
@@ -1897,7 +1911,7 @@ where
                             }
                         });
                         #[cfg(target_os = "linux")]
-                        if run_startup_cleanup {
+                        if startup != Startup::Embedded {
                             history = Some(recovery::PeerHistory::load(&acc, &mut recent).await);
                         }
                         active_account = Some((rec, acc));
@@ -2375,7 +2389,7 @@ where
                                     acc.short_id()
                                 )));
                                 #[cfg(target_os = "linux")]
-                                if run_startup_cleanup {
+                                if startup != Startup::Embedded {
                                     if let Some(previous) = history.take() {
                                         previous.finish(true).await;
                                     }
@@ -6071,6 +6085,21 @@ mod tests {
         assert_eq!(merged.update_source, UpdateSource::Mirror);
         assert_eq!(merged.send_success_count, 4);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_trial_cannot_change_autostart_in_either_direction() {
+        for enabled in [false, true] {
+            let config = AppConfig {
+                auto_start: enabled,
+                ..Default::default()
+            };
+            assert!(Startup::DesktopTrial.permits_config(enabled, &config));
+            assert!(!Startup::DesktopTrial.permits_config(!enabled, &config));
+            assert!(Startup::Primary.permits_config(!enabled, &config));
+            assert!(Startup::Embedded.permits_config(!enabled, &config));
+        }
     }
 
     #[test]

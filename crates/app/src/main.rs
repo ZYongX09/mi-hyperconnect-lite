@@ -48,6 +48,11 @@ struct Cli {
     #[arg(long)]
     status: bool,
 
+    /// Run a temporary Linux daemon without takeover, autostart registration or a screen request.
+    #[cfg(target_os = "linux")]
+    #[arg(long, exclusive = true)]
+    desktop_trial: bool,
+
     /// Experimental Xiaomi main screen. Only status avoids a real screen request.
     #[cfg(target_os = "linux")]
     #[arg(long, exclusive = true, value_enum)]
@@ -146,6 +151,28 @@ fn desktop_checks_are_explicit_and_cannot_run_in_preview() {
 }
 
 #[test]
+fn desktop_trial_is_linux_only_and_cannot_request_a_screen() {
+    let trial = ["mi-hyperconnect", "--desktop-trial"];
+    assert_eq!(
+        Cli::try_parse_from(trial).is_ok(),
+        cfg!(target_os = "linux")
+    );
+    for other in [
+        "--daemon",
+        "--settings",
+        "--send-ui",
+        "--status",
+        "--preview-step=8",
+        "--desktop-check=status",
+        "--desktop-check=probe",
+        "--desktop-check=inspect",
+        "--desktop-check=view",
+    ] {
+        assert!(Cli::try_parse_from(trial.into_iter().chain([other])).is_err());
+    }
+}
+
+#[test]
 fn windows_actions_are_platform_specific_and_exclude_preview() {
     for args in [
         &["--ble-scan", "2"][..],
@@ -183,6 +210,16 @@ fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     if let Some(check) = cli.desktop_check {
         return ipc::desktop::run(check);
+    } else if cli.desktop_trial {
+        paths::ensure_trusted_app_dirs()?;
+        let guard = single_instance::acquire_daemon().ok_or_else(|| {
+            anyhow::anyhow!("无法取得后台锁。请先结束传输并从托盘退出原后台；未接管或修改自启动。")
+        })?;
+        mi_core::common::logging::init_logging_for("daemon", "info");
+        println!(
+            "临时互联后台已取得单实例锁，不修改自启动，不自动申请主屏。请在另一终端运行同目录的 --desktop-check status；结束传输后按 Ctrl+C 退出。"
+        );
+        return run_daemon_host(AppConfig::load(), daemon::Startup::DesktopTrial, guard);
     }
     #[cfg(windows)]
     if cli.configure_firewall {
@@ -382,7 +419,13 @@ fn main() -> Result<()> {
     }
 
     if cli.daemon {
-        run_daemon_host(config);
+        let _ = ipc::takeover_older_daemon_if_needed();
+        if let Some(guard) = single_instance::acquire_daemon() {
+            shell_menu::ensure_registered(config.show_shell_menu);
+            run_daemon_host(config, daemon::Startup::Primary, guard)?;
+        } else {
+            tracing::info!("daemon already running; exiting duplicate instance");
+        }
         return Ok(());
     }
 
@@ -607,16 +650,12 @@ fn open_update_gui(
 
 /// True lightweight background host (~22 MB RAM):
 /// single-instance mutex + multi-device Tokio daemon + IPC server + Win32 tray + crisp rounded popups.
-fn run_daemon_host(config: AppConfig) {
-    let _ = ipc::takeover_older_daemon_if_needed();
-    let Some(_daemon_guard) = single_instance::acquire_daemon() else {
-        tracing::info!("daemon already running; exiting duplicate instance");
-        return;
-    };
-    // Only the winning primary daemon instance updates shell menu entries (M-24);
-    // `reconcile_autostart` already runs inside `spawn_daemon_with_sink`.
-    shell_menu::ensure_registered(config.show_shell_menu);
-
+fn run_daemon_host(
+    config: AppConfig,
+    startup: daemon::Startup,
+    _daemon_guard: single_instance::InstanceGuard,
+) -> Result<()> {
+    let initial_auto_start = config.auto_start;
     let initial_show_tray = config.show_tray_icon;
     let initial_tray_mode = config.tray_open_mode;
     let popup_tx = popup_win32::spawn_popup_thread(config.appearance);
@@ -637,10 +676,9 @@ fn run_daemon_host(config: AppConfig) {
 
     let confirm_fn = popup_win32::make_confirm_offer_fn(popup_confirm);
 
-    // `run_startup_cleanup = true` is safe only because `acquire_daemon()` succeeded above.
     let handle = daemon::spawn_daemon_with_sink(
         config.clone(),
-        true,
+        startup,
         move |ev: &DaemonEvent| {
             {
                 let mut g = snap_ev.lock().unwrap_or_else(|e| e.into_inner());
@@ -695,10 +733,30 @@ fn run_daemon_host(config: AppConfig) {
                 .expect("ipc runtime");
             rt.block_on(async move {
                 let (ipc_stop_tx, ipc_stop_rx) = tokio::sync::watch::channel(false);
+                #[cfg(target_os = "linux")]
+                if startup == daemon::Startup::DesktopTrial {
+                    let tx = ipc_server_tx.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = tokio::signal::ctrl_c().await {
+                            tracing::warn!("临时后台无法监听 Ctrl+C，将退出：{err}");
+                        }
+                        let _ = tx.send(DaemonCommand::Shutdown).await;
+                    });
+                }
+                let events = ipc_bcast_srv.clone();
+                #[cfg(target_os = "linux")]
+                let stopping = shutdown_flag_ipc.clone();
                 let fwd = tokio::spawn(async move {
                     while let Some(cmd) = proxy_cmd_rx.recv().await {
                         let is_shutdown = matches!(cmd, DaemonCommand::Shutdown);
                         if let DaemonCommand::UpdateConfig(ref c) = cmd {
+                            if !startup.permits_config(initial_auto_start, c) {
+                                let _ = events.send(DaemonEvent::Log(
+                                    "临时后台不修改开机自启，本次设置未保存。请在日常后台中更改。"
+                                        .into(),
+                                ));
+                                continue;
+                            }
                             let _ = tray_state_ev.send((c.show_tray_icon, c.tray_open_mode));
                             tray::wake_daemon_tray_loop();
                         }
@@ -711,29 +769,30 @@ fn run_daemon_host(config: AppConfig) {
                         }
                     }
                 });
-                mi_core::warn_on_err!(
-                    ipc::run_server(
-                        ipc_server_tx,
-                        ipc_bcast_srv,
-                        snap_srv,
-                        ipc_stop_rx,
-                        || {
-                            ipc::spawn_settings_window();
-                        },
-                        |files| {
-                            ipc::focus_or_spawn_send_window(files);
-                        },
-                    )
-                    .await,
-                    "daemon IPC server stopped with error"
-                );
+                let server = ipc::run_server(
+                    ipc_server_tx,
+                    ipc_bcast_srv,
+                    snap_srv,
+                    ipc_stop_rx,
+                    ipc::spawn_settings_window,
+                    ipc::focus_or_spawn_send_window,
+                )
+                .await;
+                if let Err(err) = &server {
+                    tracing::warn!("daemon IPC server stopped with error: {err}");
+                    #[cfg(target_os = "linux")]
+                    if startup == daemon::Startup::DesktopTrial {
+                        stopping.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
                 fwd.abort();
                 if let Err(err) = fwd.await
                     && !err.is_cancelled()
                 {
                     tracing::error!("IPC config forwarder exited abnormally: {err}");
                 }
-            });
+                server
+            })
         })
         .expect("spawn ipc host");
 
@@ -760,10 +819,15 @@ fn run_daemon_host(config: AppConfig) {
     // Ensure shutdown is signaled if tray loop exited directly, then clean up IPC and popup threads.
     shutdown_flag.store(true, std::sync::atomic::Ordering::Release);
     let _ = proxy_cmd_tx.try_send(DaemonCommand::Shutdown);
-    ipc::remove_endpoint();
     drop(popup_tx);
-    let _ = ipc_host.join();
-    ipc::remove_endpoint();
+    let ipc_ok = matches!(ipc_host.join(), Ok(Ok(())));
+    if ipc_ok {
+        ipc::remove_endpoint();
+    }
+    #[cfg(target_os = "linux")]
+    if !ipc_ok && startup == daemon::Startup::DesktopTrial {
+        handle.send_shutdown_and_flush(Duration::from_millis(500));
+    }
     let wait_deadline = std::time::Instant::now() + Duration::from_secs(4);
     while std::time::Instant::now() < wait_deadline {
         match handle.rx.recv_timeout(Duration::from_millis(80)) {
@@ -772,4 +836,12 @@ fn run_daemon_host(config: AppConfig) {
         }
     }
     drop(handle.rx);
+    #[cfg(target_os = "linux")]
+    if startup == daemon::Startup::DesktopTrial {
+        anyhow::ensure!(
+            ipc_ok,
+            "临时后台 IPC 启动失败。请检查应用数据目录和本机回环网络。"
+        );
+    }
+    Ok(())
 }

@@ -356,7 +356,7 @@ impl MiApp {
                         // but still forward transfer & clipboard popups like `main.rs` (M-26).
                         let h = crate::daemon::spawn_daemon_with_sink(
                             config.clone(),
-                            false,
+                            crate::daemon::Startup::Embedded,
                             move |ev: &DaemonEvent| match ev {
                                 DaemonEvent::AppearanceChanged(mode) => {
                                     popup_sink.set_appearance(*mode)
