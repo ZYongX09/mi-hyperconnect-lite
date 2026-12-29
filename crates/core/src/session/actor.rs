@@ -160,6 +160,8 @@ struct LogicalConnection {
     upgrade: UpgradeState,
     quick_request: Option<Vec<u8>>,
     quick_peer_port: Option<Vec<u8>>,
+    #[cfg(target_os = "linux")]
+    file_lease: Option<std::fs::File>,
     service_request_sent: bool,
     service_responded: bool,
     sdk_port: Option<u16>,
@@ -208,6 +210,8 @@ impl LogicalConnection {
             upgrade: UpgradeState::None,
             quick_request: init.quick_request,
             quick_peer_port: None,
+            #[cfg(target_os = "linux")]
+            file_lease: None,
             service_request_sent: false,
             service_responded: false,
             sdk_port: None,

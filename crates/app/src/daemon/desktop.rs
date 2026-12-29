@@ -1,4 +1,4 @@
-use super::{Account, AccountRecord, BTreeMap, ConnectedPeer, Duration, PeerKey, tmpsc};
+use super::{Account, AccountRecord, BTreeMap, ConnectedPeer, PeerKey, tmpsc};
 use crate::ipc::desktop::Check;
 use mi_core::features::desktop::{self, Outcome};
 use tokio::{sync::oneshot, task::JoinHandle};
@@ -6,6 +6,7 @@ use tokio::{sync::oneshot, task::JoinHandle};
 #[derive(Default)]
 pub(super) struct CheckSlot {
     task: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
+    direct: bool,
 }
 
 fn unique_phone<T>(mut phones: impl Iterator<Item = T>) -> Result<T, Outcome> {
@@ -17,6 +18,23 @@ fn unique_phone<T>(mut phones: impl Iterator<Item = T>) -> Result<T, Outcome> {
 }
 
 impl CheckSlot {
+    pub(super) fn direct_active(&self) -> bool {
+        self.direct
+            && self
+                .task
+                .as_ref()
+                .is_some_and(|(_, task)| !task.is_finished())
+    }
+
+    pub(super) fn take_finished_direct(&mut self) -> bool {
+        if self.direct && !self.direct_active() {
+            self.direct = false;
+            self.task.take();
+            return true;
+        }
+        false
+    }
+
     pub(super) fn start(
         &mut self,
         check: Check,
@@ -57,6 +75,7 @@ impl CheckSlot {
             let _ = reply.try_send(Outcome::Busy);
             return;
         }
+        self.direct = check.allows_direct();
         let session = phone.session.clone();
         let (cancel, cancelled) = oneshot::channel();
         let task = tokio::spawn(async move {
@@ -73,6 +92,9 @@ impl CheckSlot {
                 Check::Listen | Check::Receive => {
                     desktop::receive(&session, stop, check == Check::Receive).await
                 }
+                Check::ListenDirect | Check::ReceiveDirect => {
+                    desktop::receive_direct(&session, stop, check == Check::ReceiveDirect).await
+                }
                 Check::Status => unreachable!(),
             };
             let _ = reply.try_send(result);
@@ -81,14 +103,12 @@ impl CheckSlot {
     }
 
     pub(super) async fn stop(&mut self) {
-        if let Some((cancel, mut task)) = self.task.take() {
+        self.direct = false;
+        if let Some((cancel, task)) = self.task.take() {
             let _ = cancel.send(());
-            if tokio::time::timeout(Duration::from_secs(5), &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
-                let _ = task.await;
+            // A receiver may still be restoring the previous Wi-Fi after cancellation.
+            if task.await.is_err() {
+                tracing::warn!("[desktop] receiver cleanup interrupted");
             }
         }
     }
@@ -112,6 +132,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_waits_for_receiver_cleanup() {
+        let (cancel, cancelled) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        let (cleaned, restored) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            cancelled.await.unwrap();
+            wait.await.unwrap();
+            cleaned.send(()).unwrap();
+        });
+        let mut slot = CheckSlot {
+            task: Some((cancel, task)),
+            direct: true,
+        };
+        assert!(slot.direct_active());
+        assert!(!slot.take_finished_direct());
+        let stop = tokio::spawn(async move { slot.stop().await });
+        tokio::task::yield_now().await;
+        assert!(!stop.is_finished());
+        release.send(()).unwrap();
+        stop.await.unwrap();
+        restored.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn offline_check_does_not_spawn_a_session() {
         let mut slot = CheckSlot::default();
         for mode in [
@@ -121,6 +165,8 @@ mod tests {
             Check::View,
             Check::Listen,
             Check::Receive,
+            Check::ListenDirect,
+            Check::ReceiveDirect,
         ] {
             let (tx, mut rx) = tmpsc::channel(1);
             slot.start(mode, tx, &BTreeMap::new(), None, false);

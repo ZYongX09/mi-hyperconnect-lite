@@ -2525,6 +2525,8 @@ mod imp {
 
 #[cfg(not(target_os = "linux"))]
 pub use imp::detect_windows_wlan;
+#[cfg(target_os = "linux")]
+pub(crate) use imp::{CastLink, CastRoute, valid_mac};
 pub use imp::{cleanup_stale_p2p_state, spawn_inbound_p2p_handler};
 #[cfg(target_os = "linux")]
 pub use imp::{detect_wlan, lan_profile};

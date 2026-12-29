@@ -167,6 +167,54 @@ pub fn query_medium(data: &[u8]) -> Option<u64> {
     (medium != 0).then_some(medium)
 }
 
+fn phone_go_roles(roles: &pb::P2pRolePairs) -> bool {
+    matches!(roles.entries.as_slice(), [pair]
+        if roles.medium.is_none_or(|m| m == UpgradeMedium::P2p.value())
+            && roles.role_pair_types.is_none_or(|mask| mask == 1)
+            && pair.role_pair_type == Some(1)
+            && pair.can_be_server.is_none_or(|v| v == 1)
+            && pair.can_be_client() == 0)
+}
+
+/// The desktop receiver only joins a phone-hosted group, never a reverse or mixed offer.
+pub fn phone_go_query(data: &[u8]) -> bool {
+    let Ok(frame) = pb::LinkUpgradeFrame::decode(data) else {
+        return false;
+    };
+    frame.upgrade_type() == UpgradeFrameKind::ServerQuery as u64
+        && frame.server_available.is_none()
+        && frame.client_introduction.is_none()
+        && frame.client_introduction_ack.is_none()
+        && frame.server_query.is_some_and(|q| {
+            q.can_be_server() == 1
+                && q.can_be_client() == 0
+                && q.config
+                    .is_some_and(|c| c.medium() == UpgradeMedium::P2p.value())
+                && q.roles.as_ref().is_some_and(phone_go_roles)
+        })
+}
+
+pub fn phone_go_offer(data: &[u8]) -> Result<UpgradeOffer> {
+    let frame = pb::LinkUpgradeFrame::decode(data)?;
+    ensure!(
+        frame.upgrade_type() == UpgradeFrameKind::ServerAvailable as u64
+            && frame.server_query.is_none()
+            && frame.client_introduction.is_none()
+            && frame.client_introduction_ack.is_none()
+            && frame.server_available.is_some_and(|a| {
+                !a.server_id().is_empty()
+                    && a.roles.as_ref().is_none_or(phone_go_roles)
+                    && a.config.is_some_and(|c| {
+                        c.medium() == UpgradeMedium::P2p.value()
+                            && c.lan_kcp.is_none()
+                            && c.wifi.is_some()
+                    })
+            }),
+        "incompatible phone Direct offer"
+    );
+    UpgradeOffer::decode(data)?.context("missing phone Direct offer")
+}
+
 fn client_config(address: &str, medium: UpgradeMedium) -> pb::ClientConfig {
     pb::ClientConfig {
         medium: Some(medium.value()),
@@ -242,5 +290,84 @@ impl UpgradeFrame {
 
     pub fn kind_enum(&self) -> Option<UpgradeFrameKind> {
         UpgradeFrameKind::from_u64(self.kind)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn phone_query() -> pb::LinkUpgradeFrame {
+        let mut frame =
+            pb::LinkUpgradeFrame::decode(query("", UpgradeMedium::P2p).as_slice()).unwrap();
+        let q = frame.server_query.as_mut().unwrap();
+        q.can_be_server = Some(1);
+        q.can_be_client = Some(0);
+        let role = &mut q.roles.as_mut().unwrap().entries[0];
+        role.can_be_server = Some(1);
+        role.can_be_client = Some(0);
+        frame
+    }
+
+    #[test]
+    fn desktop_query_requires_a_single_phone_server_role() {
+        assert!(phone_go_query(&phone_query().encode_to_vec()));
+        assert!(!phone_go_query(&query("", UpgradeMedium::P2p)));
+        assert!(!phone_go_query(&[0xff]));
+        for case in 0..8 {
+            let mut frame = phone_query();
+            let q = frame.server_query.as_mut().unwrap();
+            let roles = q.roles.as_mut().unwrap();
+            match case {
+                0 => frame.upgrade_type = Some(1),
+                1 => q.can_be_client = Some(1),
+                2 => q.can_be_server = None,
+                3 => q.config.as_mut().unwrap().medium = Some(128),
+                4 => roles.entries.clear(),
+                5 => roles.entries.push(roles.entries[0].clone()),
+                6 => roles.entries[0].role_pair_type = Some(0x100000001),
+                _ => frame.server_available = Some(Default::default()),
+            }
+            assert!(!phone_go_query(&frame.encode_to_vec()));
+        }
+    }
+
+    #[test]
+    fn desktop_offer_does_not_accept_lan_or_conflicting_roles() {
+        let mut frame = pb::LinkUpgradeFrame {
+            upgrade_type: Some(1),
+            server_available: Some(pb::ServerAvailable {
+                roles: phone_query().server_query.unwrap().roles,
+                server_id: Some(vec![1]),
+                config: Some(pb::MediumConfig {
+                    medium: Some(32),
+                    wifi: Some(pb::WifiGroupConfig {
+                        ssid: Some("DIRECT-test".into()),
+                        password: Some("test-only".into()),
+                        server_mac: Some("02:00:00:00:00:01".into()),
+                        kcp: Some(pb::KcpEndpoint {
+                            ip: Some("192.168.49.1".into()),
+                            port: Some(12345),
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            }),
+            ..Default::default()
+        };
+        assert!(phone_go_offer(&frame.encode_to_vec()).is_ok());
+        frame.server_available.as_mut().unwrap().roles = Some(gc_only_role_frame());
+        assert!(phone_go_offer(&frame.encode_to_vec()).is_err());
+        frame.server_available.as_mut().unwrap().roles = None;
+        frame
+            .server_available
+            .as_mut()
+            .unwrap()
+            .config
+            .as_mut()
+            .unwrap()
+            .lan_kcp = Some(Default::default());
+        assert!(phone_go_offer(&frame.encode_to_vec()).is_err());
     }
 }

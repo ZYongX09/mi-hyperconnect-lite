@@ -826,6 +826,8 @@ fn connect_client_at(
         rx: evt_rx,
         is_remote_ipc: true,
         shutdown_flushed: Some(writer_flushed),
+        #[cfg(target_os = "linux")]
+        runtime_thread: None,
         ipc_out_tx: Some(out_tx),
     })
 }

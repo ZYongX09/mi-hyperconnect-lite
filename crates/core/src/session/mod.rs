@@ -218,6 +218,8 @@ pub(crate) struct UpgradePhysicalParams {
     pub(crate) timeout: Duration,
     #[cfg(target_os = "linux")]
     pub(crate) displaced_lan: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) cast: Option<incoming_cast::Direct>,
 }
 
 enum Command {
@@ -230,6 +232,11 @@ enum Command {
     StopReceivingCast {
         ticket: incoming_cast::Ticket,
         reply: oneshot::Sender<()>,
+    },
+    #[cfg(target_os = "linux")]
+    CheckCastUpgrade {
+        direct: incoming_cast::Direct,
+        reply: oneshot::Sender<bool>,
     },
     #[cfg(target_os = "linux")]
     CheckInboundMiShareUpgrade {

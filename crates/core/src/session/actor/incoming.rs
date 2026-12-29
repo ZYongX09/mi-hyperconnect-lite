@@ -6,7 +6,7 @@ use crate::{
     protocol::messages::{lyra::ServiceRequest, upgrade},
     session::{
         CAST_SERVICE, MEDIUM_LAN, MEDIUM_LAN1, MEDIUM_P2P, TRUST_PAIR,
-        incoming_cast::{Notice, Request, Ticket},
+        incoming_cast::{Direct, Notice, Request, Ticket},
     },
 };
 use anyhow::ensure;
@@ -14,6 +14,23 @@ use anyhow::ensure;
 pub(super) struct IncomingCast {
     request: Request,
     full: Option<u32>,
+    accepted: Option<LinkKind>,
+    offered: bool,
+}
+
+impl IncomingCast {
+    fn owns_direct(&self, full: u32) -> bool {
+        self.request.allow_direct
+            && self.full == Some(full)
+            && self.accepted == Some(LinkKind::Direct)
+    }
+}
+
+fn expected_route(link: Option<LinkKind>, physical: u8) -> bool {
+    matches!(
+        (link, physical),
+        (Some(LinkKind::Lan), 0) | (Some(LinkKind::Direct), 1)
+    )
 }
 
 fn eligible_sync(physical: u8, trust: u32, full: u32, bound: Option<u32>) -> bool {
@@ -54,6 +71,8 @@ impl PhysicalActor {
         self.incoming_cast = Some(IncomingCast {
             request,
             full: None,
+            accepted: None,
+            offered: false,
         });
         true
     }
@@ -81,13 +100,24 @@ impl PhysicalActor {
         Ok(())
     }
 
-    pub(super) fn admit_cast_request(
-        &self,
-        c: &LogicalConnection,
+    pub(super) fn admit_linux_request(
+        &mut self,
+        c: &mut LogicalConnection,
         request: &ServiceRequest,
         query: Option<&[u8]>,
     ) -> bool {
-        let Some(slot) = &self.incoming_cast else {
+        use crate::protocol::service::{MISHARE_TRANSFER, PC_MISHARE_TRANSFER};
+        match c.service.as_str() {
+            PC_MISHARE_TRANSFER | MISHARE_TRANSFER => {
+                if c.file_lease.is_none() {
+                    c.file_lease = crate::session::incoming_cast::file_lease().ok();
+                }
+                return c.file_lease.is_some();
+            }
+            CAST_SERVICE => {}
+            _ => return true,
+        }
+        let Some(slot) = &mut self.incoming_cast else {
             return false;
         };
         if slot.full != Some(c.full)
@@ -100,25 +130,152 @@ impl PhysicalActor {
         {
             return false;
         }
+        let decision = requested_link(request, query);
         if c.service_responded {
-            return requested_link(request, query) == Ok(LinkKind::Lan);
+            return decision.is_ok_and(|kind| slot.accepted == Some(kind))
+                && (slot.accepted != Some(LinkKind::Direct)
+                    || (c.upgrade.is_client() && query.is_some_and(upgrade::phone_go_query)));
         }
-        let decision = if desktop::status(&self.session) != Availability::Ready || c.physical != 0 {
-            Err(Outcome::ChannelClosed)
-        } else {
-            requested_link(request, query)
-        };
+        let decision = decision.and_then(|kind| {
+            if slot.accepted.is_some()
+                || desktop::status(&self.session) != Availability::Ready
+                || c.physical != 0
+                || self.secondary.is_some()
+                || self.upgrade.is_some()
+                || self
+                    .connections
+                    .values()
+                    .any(|other| other.upgrade.is_client())
+            {
+                return Err(Outcome::ChannelClosed);
+            }
+            if kind == LinkKind::Direct {
+                if !slot.request.allow_direct {
+                    return Err(Outcome::DirectRequired);
+                }
+                if !query.is_some_and(upgrade::phone_go_query) {
+                    return Err(Outcome::UnsupportedTransport);
+                }
+                let opts = &self.session.inner.options;
+                if !opts
+                    .wifi_capabilities
+                    .is_some_and(crate::WifiCapabilities::supports_gc)
+                    || !opts
+                        .p2p_device_address
+                        .as_deref()
+                        .is_some_and(crate::transport::p2p_win::valid_mac)
+                    || crate::discovery::is_peer_default_gateway(
+                        self.primary_route.0,
+                        self.primary_route.1,
+                    )
+                {
+                    return Err(Outcome::DirectUnavailable);
+                }
+            }
+            Ok(kind)
+        });
         match decision {
-            Ok(LinkKind::Lan) => slot.request.notify(Notice::Accepted),
-            Ok(_) => {
-                slot.request.notify(Notice::Failed(Outcome::DirectRequired));
-                false
+            Ok(kind) => {
+                slot.accepted = Some(kind);
+                slot.request.notify(Notice::Accepted(kind))
             }
             Err(e) => {
                 slot.request.notify(Notice::Failed(e));
                 false
             }
         }
+    }
+
+    pub(super) fn cast_owns_upgrade(&self) -> bool {
+        self.incoming_cast
+            .as_ref()
+            .is_some_and(|slot| slot.accepted == Some(LinkKind::Direct))
+    }
+
+    pub(super) fn cast_sdk_allowed(&self, c: &LogicalConnection) -> bool {
+        self.incoming_cast.as_ref().is_some_and(|slot| {
+            slot.request.live()
+                && slot.full == Some(c.full)
+                && expected_route(slot.accepted, c.physical)
+                && (c.physical == 0 || (slot.offered && self.secondary_ready))
+        })
+    }
+
+    pub(super) fn cast_introduction_allowed(&self, c: &LogicalConnection) -> bool {
+        self.incoming_cast
+            .as_ref()
+            .is_some_and(|slot| slot.owns_direct(c.full) && slot.offered && slot.request.live())
+            && c.service == CAST_SERVICE
+            && !c.outgoing
+            && !c.closing
+            && c.physical == 0
+            && c.auth.complete()
+            && c.trust == TRUST_PAIR
+            && c.service_responded
+            && c.phase == 3
+            && c.upgrade.is_client()
+            && !c.upgrade.is_expired(std::time::Instant::now())
+            && self.closing.is_none()
+            && *self.session.desktop_availability().borrow() == Availability::Ready
+    }
+
+    pub(super) fn pending_cast_upgrade(&self, direct: &Direct) -> bool {
+        self.secondary.is_none()
+            && self.upgrade.is_none()
+            && self
+                .incoming_cast
+                .as_ref()
+                .is_some_and(|slot| slot.request.ticket.same(&direct.ticket))
+            && self.connections.get(&direct.full).is_some_and(|c| {
+                c.local == direct.local
+                    && c.remote == direct.remote
+                    && self.cast_introduction_allowed(c)
+            })
+    }
+
+    pub(super) fn fail_cast_upgrade(&self, full: u32) {
+        if let Some(slot) = self
+            .incoming_cast
+            .as_ref()
+            .filter(|slot| slot.owns_direct(full))
+        {
+            slot.request.notify(Notice::Failed(Outcome::DirectFailed));
+        }
+    }
+
+    pub(super) fn offer_cast_upgrade(&mut self, c: &LogicalConnection, frame: &[u8]) {
+        let Some(slot) = self
+            .incoming_cast
+            .as_mut()
+            .filter(|slot| slot.owns_direct(c.full))
+        else {
+            return;
+        };
+        if slot.offered
+            || !slot.request.live()
+            || !c.upgrade.is_client()
+            || c.physical != 0
+            || !c.service_responded
+            || c.closing
+            || c.outgoing
+            || !c.auth.complete()
+        {
+            return;
+        }
+        slot.offered = true;
+        let notice = match upgrade::phone_go_offer(frame) {
+            Ok(offer) => Notice::Offer(
+                Direct {
+                    ticket: slot.request.ticket.clone(),
+                    full: c.full,
+                    local: c.local,
+                    remote: c.remote,
+                },
+                Box::new(offer),
+            ),
+            Err(_) => Notice::Failed(Outcome::UnsupportedTransport),
+        };
+        slot.request.notify(notice);
     }
 
     pub(super) fn report_cast_association_failure(&self, full: u32) {
@@ -152,8 +309,12 @@ impl PhysicalActor {
                 && c.channel
                     .as_ref()
                     .is_some_and(|ch| std::sync::Arc::ptr_eq(&ch.inner, &channel.inner))
-                && channel.link_kind() == LinkKind::Lan
-                && c.physical == 0
+                && expected_route(slot.accepted, c.physical)
+                && slot.accepted == Some(channel.link_kind())
+                && (c.physical == 0
+                    || (self.secondary_ready
+                        && slot.offered
+                        && self.secondary_route == Some((channel.local_ip(), channel.peer_ip()))))
                 && slot.request.notify(Notice::Ready(channel.clone()))
         });
         if delivered {
@@ -186,9 +347,13 @@ impl PhysicalActor {
         {
             return;
         }
+        let owned_direct = self.cast_owns_upgrade();
         let Some(full) = self.incoming_cast.take().and_then(|slot| slot.full) else {
             return;
         };
+        if owned_direct && self.upgrade.as_ref().is_some_and(|u| u.full == full) {
+            self.fail_upgrade(full, "CAST receiver stopped".into());
+        }
         if self
             .connections
             .get(&full)
@@ -201,6 +366,17 @@ impl PhysicalActor {
             if self.physical_active(c.physical) && !c.closing {
                 let _ = self.queue_on(c.physical, &close_frame(&c));
             }
+        }
+        if owned_direct
+            && self.secondary_ready
+            && self.upgrade.is_none()
+            && self
+                .secondary
+                .as_ref()
+                .is_some_and(|link| link.kind() == LinkKind::Direct)
+            && !self.connections.values().any(|c| c.physical == 1)
+        {
+            let _ = self.retire_secondary("CAST receiver finished").await;
         }
     }
 }
@@ -221,6 +397,19 @@ mod tests {
             (0, TRUST_PAIR, 2, Some(1)),
         ] {
             assert!(!eligible_sync(physical, trust, id, existing));
+        }
+    }
+
+    #[test]
+    fn sdk_is_bound_to_the_accepted_physical_even_after_upgrade_failure() {
+        for physical in [0, 1, 2] {
+            assert_eq!(expected_route(Some(LinkKind::Lan), physical), physical == 0);
+            assert_eq!(
+                expected_route(Some(LinkKind::Direct), physical),
+                physical == 1
+            );
+            assert!(!expected_route(None, physical));
+            assert!(!expected_route(Some(LinkKind::Ble), physical));
         }
     }
 

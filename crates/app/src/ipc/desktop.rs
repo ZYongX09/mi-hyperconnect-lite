@@ -29,6 +29,16 @@ pub(crate) enum Check {
     Listen,
     /// Receive one new phone-initiated main screen on the current LAN.
     Receive,
+    /// Allow one phone-initiated Wi-Fi Direct handoff for inspection; may disconnect Wi-Fi.
+    ListenDirect,
+    /// Allow one phone-initiated Wi-Fi Direct handoff and display; may disconnect Wi-Fi.
+    ReceiveDirect,
+}
+
+impl Check {
+    pub(crate) fn allows_direct(self) -> bool {
+        matches!(self, Self::ListenDirect | Self::ReceiveDirect)
+    }
 }
 
 pub(super) async fn serve(
@@ -54,7 +64,8 @@ pub(super) async fn serve(
     }
     let mut extra = [0u8];
     let budget = match check {
-        Check::View | Check::Receive => 1920,
+        Check::View | Check::Receive | Check::ReceiveDirect => 1920,
+        Check::ListenDirect => 180,
         Check::Listen => 140,
         Check::Inspect => 65,
         Check::Status | Check::Probe => 55,
@@ -82,7 +93,8 @@ fn request(ep: &IpcEndpoint, action: Check) -> Result<Outcome> {
         Check::Status => 3,
         Check::Probe => 60,
         Check::Inspect => 70,
-        Check::View | Check::Receive => 1930,
+        Check::View | Check::Receive | Check::ReceiveDirect => 1930,
+        Check::ListenDirect => 190,
         Check::Listen => 150,
     };
     stream.set_read_timeout(Some(Duration::from_secs(seconds)))?;
@@ -126,6 +138,16 @@ pub(crate) fn run(action: Check) -> Result<()> {
             }
         );
     }
+    if action.allows_direct() {
+        println!(
+            "本次允许手机发起 Wi-Fi Direct，可能暂时断网。{}请在手机上发起一次妙享桌面。结束后请等原 Wi-Fi 恢复，不要强行停止后台。",
+            if action == Check::ListenDirect {
+                "只检查，不播放。"
+            } else {
+                "等播放器准备窗口出现后再操作，按 Esc 退出。"
+            }
+        );
+    }
     let result = request(&ep, action)?;
     match result {
         Outcome::Capability(Availability::Ready) if action == Check::Status => {
@@ -140,7 +162,7 @@ pub(crate) fn run(action: Check) -> Result<()> {
         Outcome::WfdQuery {
             media_parameters,
             offer,
-        } if matches!(action, Check::Inspect | Check::Listen) => {
+        } if matches!(action, Check::Inspect | Check::Listen | Check::ListenDirect) => {
             println!(
                 "主屏创建时附加媒体参数：{}。",
                 parameter_label(media_parameters)
@@ -157,7 +179,9 @@ pub(crate) fn run(action: Check) -> Result<()> {
                 yes(offer.other)
             );
         }
-        Outcome::Displayed if matches!(action, Check::View | Check::Receive) => {
+        Outcome::Displayed
+            if matches!(action, Check::View | Check::Receive | Check::ReceiveDirect) =>
+        {
             println!("妙享桌面会话已结束，播放器已确认显示画面。")
         }
         other => anyhow::bail!(
@@ -165,7 +189,7 @@ pub(crate) fn run(action: Check) -> Result<()> {
             match other {
                 Outcome::NoPhone => "没有已认证的在线手机。请先在互联客户端连接手机。",
                 Outcome::MultiplePhones => "有多台在线手机，未自动选择目标。",
-                Outcome::Busy => "已有检查任务或 CAST 通道忙，请稍后再试。",
+                Outcome::Busy => "已有检查、文件传输或通道正在使用，请稍后再试。",
                 Outcome::Capability(Availability::Unavailable) =>
                     "未能核实当前局域网手机的身份或 CAST 服务。",
                 Outcome::Capability(Availability::SwitchOff) =>
@@ -177,7 +201,19 @@ pub(crate) fn run(action: Check) -> Result<()> {
                 Outcome::NoIncoming =>
                     "60 秒内没有收到新的手机妙享桌面请求。请先等待，再在手机上发起。",
                 Outcome::AssociationFailed => "手机已请求 CAST，但 SDK 关联没有完成，未开始播放。",
-                Outcome::DirectRequired => "手机请求了 Wi-Fi Direct。当前命令不允许切网，已结束。",
+                Outcome::DirectRequired =>
+                    "手机请求了 Wi-Fi Direct。当前命令不允许切网，已结束。若可暂时断网，请改用 listen-direct 后在手机上重新发起。",
+                Outcome::DirectUnavailable =>
+                    "未确认有可用的无线网卡，或手机是当前热点网关。未切网。",
+                Outcome::DirectOfferMissing =>
+                    "已回复仅作为 Wi-Fi Direct 客户端，未收到手机建组通知。未切网。",
+                Outcome::DirectFailed =>
+                    "未完成手机建组、临时网络加入或 Direct 通道认证。未回退到局域网播放。",
+                Outcome::RestoreUnconfirmed =>
+                    "未确认原 Wi-Fi 已恢复。请检查 NetworkManager 的当前连接和手机投屏状态。",
+                Outcome::UnsupportedTransport
+                    if matches!(action, Check::Listen | Check::ListenDirect) =>
+                    "手机请求的链路、角色或建组信息与当前接收模式不兼容，未播放。",
                 Outcome::OtherScreen => "收到应用、任务或副屏请求，不当作手机主屏处理。",
                 Outcome::PrepareOnly => "仅收到准备通知，未收到手机主屏创建消息。",
                 Outcome::NoResponse => "未在时限内收到有效主屏配置。",
@@ -188,7 +224,7 @@ pub(crate) fn run(action: Check) -> Result<()> {
                 Outcome::Private => "手机正在保护敏感窗口，已停止检查。",
                 Outcome::Hidden => "手机已隐藏主屏，已停止检查。",
                 Outcome::InvalidResponse => "主屏控制消息不完整或版本不兼容。",
-                Outcome::MediaUnreachable => "无法确认原局域网路由，或 MiPlay 连接超时。",
+                Outcome::MediaUnreachable => "无法确认当前手机的媒体路由，或 MiPlay 连接超时。",
                 Outcome::NotWfd => "主屏已创建，但 WFD 消息不完整或与当前会话不匹配。",
                 Outcome::NonEmptyParameters =>
                     "主屏创建成功，但附加媒体参数非空。未连接媒体端口，未请求播放。",
@@ -217,6 +253,27 @@ pub(crate) fn run(action: Check) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_direct_commands_can_authorize_a_wifi_change() {
+        for mode in [
+            Check::Status,
+            Check::Probe,
+            Check::Inspect,
+            Check::View,
+            Check::Listen,
+            Check::Receive,
+        ] {
+            assert!(!mode.allows_direct());
+        }
+        for (mode, name) in [
+            (Check::ListenDirect, "listen-direct"),
+            (Check::ReceiveDirect, "receive-direct"),
+        ] {
+            assert!(mode.allows_direct());
+            assert_eq!(serde_json::to_value(mode).unwrap(), name);
+        }
+    }
 
     #[tokio::test]
     async fn dedicated_check_is_authenticated_private_and_single_use() {
@@ -263,6 +320,8 @@ mod tests {
             Check::View,
             Check::Listen,
             Check::Receive,
+            Check::ListenDirect,
+            Check::ReceiveDirect,
         ] {
             let client = ep.clone();
             let result = tokio::task::spawn_blocking(move || request(&client, mode));
@@ -275,7 +334,7 @@ mod tests {
             };
             assert_eq!(check, mode);
             assert_eq!(broadcast.receiver_count(), 0);
-            let response = if matches!(mode, Check::Inspect | Check::Listen) {
+            let response = if matches!(mode, Check::Inspect | Check::Listen | Check::ListenDirect) {
                 Outcome::WfdQuery {
                     media_parameters: MediaParameters::Empty,
                     offer: mi_core::features::desktop::Offer {

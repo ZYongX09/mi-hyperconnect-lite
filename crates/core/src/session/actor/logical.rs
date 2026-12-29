@@ -190,6 +190,11 @@ impl PhysicalActor {
             (!self.peer_short.is_empty()).then(|| self.peer_short.clone()),
         )?;
         let timeout_ms = timeout.as_millis() as u64;
+        #[cfg(target_os = "linux")]
+        ensure!(
+            !self.cast_owns_upgrade(),
+            "secondary link reserved for CAST"
+        );
         let physical = if self.secondary_ready { 1 } else { 0 };
         let envelope = LogicalEnvelope {
             local,
@@ -280,9 +285,7 @@ impl PhysicalActor {
             "logical service name changed"
         );
         #[cfg(target_os = "linux")]
-        if c.service == crate::session::CAST_SERVICE
-            && !self.admit_cast_request(c, &request, upgrade_query.as_deref())
-        {
+        if !self.admit_linux_request(c, &request, upgrade_query.as_deref()) {
             self.send_inner(
                 c,
                 &LogicalBody::ServiceResponse {
@@ -318,7 +321,9 @@ impl PhysicalActor {
             request.flag,
             req_user_data.len(),
         );
-        if let Some(query) = &upgrade_query {
+        if let Some(query) = &upgrade_query
+            && !(cfg!(target_os = "linux") && c.service == crate::session::CAST_SERVICE)
+        {
             self.upgrade_event(c.full, c.local, c.remote, c.outgoing, query);
         }
         if c.service != NETWORKING
@@ -361,6 +366,13 @@ impl PhysicalActor {
             prefer_p2p,
             peer_is_hotspot_gw,
         );
+        #[cfg(target_os = "linux")]
+        let p2p_decision = if c.service == crate::session::CAST_SERVICE && self.cast_owns_upgrade()
+        {
+            InboundP2pDecision::Upgrade
+        } else {
+            p2p_decision
+        };
         let response = make_service_response(0, c.user_data.clone(), Some(1));
         if p2p_decision == InboundP2pDecision::Upgrade {
             if self
@@ -481,6 +493,12 @@ impl PhysicalActor {
         let Some(mut c) = self.connections.remove(&full) else {
             return;
         };
+        #[cfg(target_os = "linux")]
+        if c.service == crate::session::CAST_SERVICE && !c.outgoing {
+            c.quick_peer_port = None;
+            self.connections.insert(full, c);
+            return;
+        }
         let was_client_upgrade = c.upgrade.is_client();
         let should_fallback = !c.outgoing
             && c.physical == 0
@@ -563,6 +581,10 @@ impl PhysicalActor {
         key: &[u8],
         from_encrypted_frame: bool,
     ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if c.service == crate::session::CAST_SERVICE && !c.outgoing {
+            ensure!(self.cast_sdk_allowed(c), "CAST transport not committed");
+        }
         if let Some(existing_port) = c.sdk_port {
             let plan = plan_duplicate_peer_port_key(
                 c.trans_key.as_slice(),

@@ -128,6 +128,8 @@ impl MiShare {
     pub fn send_files(&self, paths: Vec<PathBuf>) -> TransferTask {
         let this = self.clone();
         Self::spawn(move |context| async move {
+            #[cfg(target_os = "linux")]
+            let _network = crate::session::incoming_cast::file_lease()?;
             ensure!(
                 matches!(
                     this.session.link_kind(),

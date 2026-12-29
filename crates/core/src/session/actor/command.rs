@@ -25,6 +25,10 @@ impl PhysicalActor {
                 let _ = reply.send(());
             }
             #[cfg(target_os = "linux")]
+            Command::CheckCastUpgrade { direct, reply } => {
+                let _ = reply.send(self.pending_cast_upgrade(&direct));
+            }
+            #[cfg(target_os = "linux")]
             Command::CheckInboundMiShareUpgrade {
                 full,
                 local,
@@ -134,6 +138,8 @@ impl PhysicalActor {
     }
 
     pub(super) fn begin_link_upgrade(&mut self, query: Vec<u8>, timeout: Duration) -> Result<u32> {
+        #[cfg(target_os = "linux")]
+        ensure!(self.incoming_cast.is_none(), "CAST receiver is active");
         ensure!(
             self.transport.is_active() && !self.secondary_ready,
             "link upgrade requires an authenticated active session without an attached secondary link"
@@ -258,6 +264,8 @@ impl PhysicalActor {
             timeout,
             #[cfg(target_os = "linux")]
             displaced_lan,
+            #[cfg(target_os = "linux")]
+            cast,
         } = params;
         let connection = self
             .connections
@@ -273,15 +281,25 @@ impl PhysicalActor {
             "upgrade Logical is no longer pending or has not received service response"
         );
         #[cfg(target_os = "linux")]
-        if medium == crate::session::MEDIUM_P2P {
+        if medium != crate::session::MEDIUM_P2P {
+            ensure!(
+                cast.is_none() && !self.cast_owns_upgrade(),
+                "CAST requires Direct"
+            );
+        } else {
             ensure!(
                 self.transport.is_active()
                     && self.transport.kind() == crate::session::LinkKind::Lan
-                    && self.session.prefer_p2p_upgrade()
                     && !connection.outgoing
                     && connection.physical == 0
-                    && connection.service == crate::protocol::service::PC_MISHARE_TRANSFER,
-                "inbound Linux MiShare upgrade no longer requested"
+                    && match &cast {
+                        Some(direct) => direct.full == full && self.pending_cast_upgrade(direct),
+                        None =>
+                            self.session.prefer_p2p_upgrade()
+                                && connection.service
+                                    == crate::protocol::service::PC_MISHARE_TRANSFER,
+                    },
+                "inbound Linux upgrade no longer requested"
             );
         }
         ensure!(

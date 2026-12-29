@@ -215,6 +215,8 @@ pub struct DaemonHandle {
     pub rx: mpsc::Receiver<DaemonEvent>,
     pub is_remote_ipc: bool,
     pub shutdown_flushed: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
+    #[cfg(target_os = "linux")]
+    pub runtime_thread: Option<std::thread::JoinHandle<()>>,
     pub ipc_out_tx: Option<tmpsc::Sender<IpcOutMsg>>,
 }
 
@@ -1551,7 +1553,7 @@ where
     let cmd_tx_self = cmd_tx.clone();
     let (evt_tx, evt_rx) = mpsc::sync_channel::<DaemonEvent>(256);
 
-    std::thread::Builder::new()
+    let _runtime_thread = std::thread::Builder::new()
         .name("mi-hyperconnect-runtime".into())
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1962,6 +1964,10 @@ where
                                         connecting_ref: &mut BTreeMap<PeerKey, PendingConnect>,
                                         backoff_ref: &BTreeMap<PeerKey, (u32, Instant)>,
                                         reason: ConnectReason| {
+                    #[cfg(target_os = "linux")]
+                    if mi_core::transport::p2p_win::is_p2p_busy() {
+                        return;
+                    }
                     let force = matches!(reason, ConnectReason::Manual);
                     let key = (ep.ip, ep.port);
                     // Ignore the temporary Wi-Fi Direct SoftAP subnet (192.168.49.0/24) so
@@ -2032,6 +2038,11 @@ where
                 };
 
                 loop {
+                    #[cfg(target_os = "linux")]
+                    if desktop_check.take_finished_direct() {
+                        mdns_watcher.sync_interfaces(true);
+                        mdns_watcher.refresh();
+                    }
                     // Reap disconnected sessions cleanly without stalling other live peers.
                     let mut dropped_keys = Vec::new();
                     for (&key, peer) in &mut sessions {
@@ -2100,6 +2111,11 @@ where
                                 if let Ok(session) = result { tokio::spawn(async move { let _ = session.close().await; }); }
                                 continue;
                             };
+                            #[cfg(target_os = "linux")]
+                            if desktop_check.direct_active() && (sessions.contains_key(&key) || mi_core::transport::p2p_win::is_p2p_busy()) {
+                                if let Ok(session) = result { tokio::spawn(async move { let _ = session.close().await; }); }
+                                continue;
+                            }
                             if *attempt.cancel.borrow() || (attempt.is_pc && (!lock_unpoisoned(&cfg).lan_pc_transfer_enabled
                                 || sessions.values().any(|peer| !peer.session.is_closed() && peer.endpoint.ip == ep.ip))) {
                                 if let Ok(session) = result { tokio::spawn(async move { let _ = session.close().await; }); }
@@ -2609,6 +2625,10 @@ where
                                     }
                                 }
                                 MdnsEvent::NetworkChanged(new_ips) => {
+                                    #[cfg(target_os = "linux")]
+                                    if new_ips.as_slice() != mdns_watcher.local_ips() {
+                                        continue;
+                                    }
                                     let p2p_busy = mi_core::transport::p2p_win::is_p2p_busy();
                                     let has_direct = sessions.values().any(|p| {
                                         p.session.link_kind() == Some(mi_core::session::LinkKind::Direct)
@@ -3108,9 +3128,18 @@ where
                                 }
                                 #[cfg(target_os = "linux")]
                                 DaemonCommand::DesktopCheck { check, reply } => {
+                                    if check.allows_direct() && active_send_aborts.iter().any(|(_, handle)| !handle.is_finished()) {
+                                        let _ = reply.try_send(mi_core::features::desktop::Outcome::Busy);
+                                        continue;
+                                    }
                                     desktop_check.start(check, reply, &sessions, active_account.as_ref(), service_running);
                                 }
                                 DaemonCommand::ConnectDevice(ep) => {
+                                    #[cfg(target_os = "linux")]
+                                    if desktop_check.direct_active() {
+                                        emit(DaemonEvent::Log("妙享桌面直连接收中，请等待网络恢复后再重连。".into()));
+                                        continue;
+                                    }
                                     let Some((_, acc)) = &active_account else {
                                         emit(DaemonEvent::SessionState("请先登录小米账号".into()));
                                         continue;
@@ -3129,6 +3158,11 @@ where
                                     schedule_connect(account_epoch, ep, acc, &cfg, &sessions, &mut connecting, &connect_backoff, ConnectReason::Manual);
                                 }
                                 DaemonCommand::SendFiles(ep, raw_paths) => {
+                                    #[cfg(target_os = "linux")]
+                                    if desktop_check.direct_active() {
+                                        emit_send_terminal(&emit, &cfg, "发送", "暂时无法发送", "请先结束妙享桌面直连接收并等待网络恢复", lock_unpoisoned(&cfg).show_transfer_popup);
+                                        continue;
+                                    }
                                     let Some((_, acc)) = active_account.clone() else {
                                         emit(DaemonEvent::Log("发送失败：请先登录小米账号。".into()));
                                         emit_send_terminal(
@@ -3829,6 +3863,8 @@ where
         rx: evt_rx,
         is_remote_ipc: false,
         shutdown_flushed: None,
+        #[cfg(target_os = "linux")]
+        runtime_thread: Some(_runtime_thread),
         ipc_out_tx: None,
     }
 }

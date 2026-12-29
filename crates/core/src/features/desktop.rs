@@ -22,7 +22,7 @@ use tokio::{sync::broadcast, time::timeout};
 #[cfg(target_os = "linux")]
 mod incoming;
 #[cfg(target_os = "linux")]
-pub use incoming::receive;
+pub use incoming::{receive, receive_direct};
 #[cfg(target_os = "linux")]
 mod player;
 #[cfg(any(target_os = "linux", test))]
@@ -110,6 +110,10 @@ pub enum Outcome {
     NoIncoming,
     AssociationFailed,
     DirectRequired,
+    DirectUnavailable,
+    DirectOfferMissing,
+    DirectFailed,
+    RestoreUnconfirmed,
     OtherScreen,
     PrepareOnly,
     NoResponse,
@@ -249,6 +253,16 @@ async fn media(
     if !same_lan(local, peer) || p2p_win::is_p2p_busy() {
         return Outcome::MediaUnreachable;
     }
+    connect_media(local, peer, port, media_parameters, mode).await
+}
+
+async fn connect_media(
+    local: Ipv4Addr,
+    peer: Ipv4Addr,
+    port: u16,
+    media_parameters: MediaParameters,
+    mode: Mode,
+) -> Outcome {
     let Ok(socket) = net_bypass::bind_tcp_to_local(local) else {
         return Outcome::MediaUnreachable;
     };
@@ -407,11 +421,15 @@ pub async fn inspect(session: &Session, cancelled: impl Future<Output = ()>) -> 
 
 #[cfg(target_os = "linux")]
 pub async fn view(session: &Session, cancelled: impl Future<Output = ()>) -> Outcome {
-    show(session, cancelled, false).await
+    show(session, cancelled, None).await
 }
 
 #[cfg(target_os = "linux")]
-async fn show(session: &Session, cancelled: impl Future<Output = ()>, incoming: bool) -> Outcome {
+async fn show(
+    session: &Session,
+    cancelled: impl Future<Output = ()>,
+    incoming: Option<incoming::Policy>,
+) -> Outcome {
     let available = status(session);
     if available != Availability::Ready {
         return Outcome::Capability(available);
@@ -440,8 +458,8 @@ async fn show(session: &Session, cancelled: impl Future<Output = ()>, incoming: 
             _ = tokio::time::sleep(Duration::from_secs(1800)) => Outcome::ChannelClosed,
         }
     };
-    if incoming {
-        incoming::run(session, stop, Mode::View(player)).await
+    if let Some(policy) = incoming {
+        incoming::run(session, stop, Mode::View(player), policy).await
     } else {
         run(session, stop, Mode::View(player)).await
     }

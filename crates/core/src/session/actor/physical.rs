@@ -305,6 +305,8 @@ impl PhysicalActor {
         let _ = self.session.inner.events.send(event);
     }
     pub(super) fn fail_upgrade(&mut self, full: u32, reason: String) {
+        #[cfg(target_os = "linux")]
+        self.fail_cast_upgrade(full);
         self.session.report_failure("link-upgrade", reason.clone());
         let _ = self
             .session

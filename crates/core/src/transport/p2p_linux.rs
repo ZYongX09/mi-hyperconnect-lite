@@ -3,8 +3,9 @@
 use super::{DEFAULT_P2P_JOIN_TIMEOUT, P2P_ACTIVE_COUNT, P2pBusyGuard, WlanAdapterInfo};
 use crate::{
     Result, WifiCapabilities,
+    features::desktop::Outcome,
     protocol::messages::upgrade::{self, UpgradeOffer, WifiInfo},
-    session::{LinkKind, Session, SessionEvent, UpgradePhysicalParams},
+    session::{LinkKind, Session, SessionEvent, UpgradePhysicalParams, incoming_cast::Direct},
     transport::{lan::PhysicalIo, link::MEDIUM_P2P, net_bypass},
 };
 use anyhow::{Context, bail, ensure};
@@ -68,7 +69,7 @@ fn capabilities(flags: u32, active_frequency: u32) -> Option<WifiCapabilities> {
     Some(WifiCapabilities { flags: flags_out })
 }
 
-fn valid_mac(mac: &str) -> bool {
+pub(crate) fn valid_mac(mac: &str) -> bool {
     let Ok(bytes) = hex::decode(mac.replace(':', "")) else {
         return false;
     };
@@ -391,33 +392,66 @@ impl Lease {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Channel {
-    full: u32,
-    local: u8,
-    remote: u8,
+enum Channel {
+    Files { full: u32, local: u8, remote: u8 },
+    Cast(Direct),
 }
 
 impl Channel {
-    async fn pending(self, session: &Session) -> bool {
-        session
-            .pending_mishare_upgrade(self.full, self.local, self.remote)
-            .await
+    async fn pending(&self, session: &Session) -> bool {
+        match self {
+            Self::Files {
+                full,
+                local,
+                remote,
+            } => {
+                session
+                    .pending_mishare_upgrade(*full, *local, *remote)
+                    .await
+            }
+            Self::Cast(direct) => direct.pending(session).await,
+        }
+    }
+
+    async fn permitted(&self, session: &Session) -> bool {
+        (matches!(self, Self::Cast(_)) || session.prefer_p2p_upgrade())
+            && self.pending(session).await
+    }
+
+    fn claim_radio() -> Result<P2pBusyGuard> {
+        P2P_ACTIVE_COUNT
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| P2pBusyGuard)
+            .map_err(|_| anyhow::anyhow!("another direct transfer is active"))
     }
 }
 
-async fn activate(
+struct Activation {
+    bus: Connection,
+    device: OwnedObjectPath,
+    previous: Option<OwnedObjectPath>,
+    displaced_lan: bool,
+    ap: OwnedObjectPath,
+}
+
+async fn prepare_activation(
     session: &Session,
-    channel: Channel,
+    channel: &Channel,
     iface: &str,
     mac: &str,
     wifi: &WifiInfo,
-) -> Result<Lease> {
+) -> Result<Activation> {
     let bus = system_bus().await?;
     let nm = proxy(&bus, MANAGER, NM).await?;
     let device: OwnedObjectPath = nm.call("GetDeviceByIpIface", &(iface,)).await?;
     let dev = proxy(&bus, device.as_str(), DEVICE).await?;
     let current: OwnedObjectPath = dev.get_property("ActiveConnection").await?;
+    if matches!(channel, Channel::Cast(_)) {
+        ensure!(
+            channel.permitted(session).await,
+            "CAST cancelled before scan"
+        );
+    }
     let ap = timeout(
         Duration::from_secs(6),
         find_go(&bus, device.as_str(), wifi.ssid.as_bytes()),
@@ -448,8 +482,7 @@ async fn activate(
         None
     };
     ensure!(
-        channel.pending(session).await
-            && session.prefer_p2p_upgrade()
+        channel.permitted(session).await
             && session.link_kind() == Some(LinkKind::Lan)
             && !crate::discovery::is_peer_default_gateway(session.local_ip(), session.peer_ip()),
         "upgrade no longer requested"
@@ -459,38 +492,61 @@ async fn activate(
         && if_addrs::get_if_addrs()?
             .iter()
             .any(|addr| addr.name == iface && addr.ip() == session.local_ip());
-    let (_, active, _): (
-        OwnedObjectPath,
-        OwnedObjectPath,
-        HashMap<String, OwnedVariant>,
-    ) = nm
-        .call(
-            "AddAndActivateConnection2",
-            &(profile(iface, wifi), &device, ap, activation_options()),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("NetworkManager rejected the temporary Wi-Fi connection"))?;
-    Ok(Lease {
+    Ok(Activation {
         bus,
         device,
         previous,
-        active,
         displaced_lan,
+        ap,
     })
+}
+
+impl Activation {
+    async fn start(self, iface: &str, wifi: &WifiInfo) -> Result<Lease> {
+        let Self {
+            bus,
+            device,
+            previous,
+            displaced_lan,
+            ap,
+        } = self;
+        let nm = proxy(&bus, MANAGER, NM).await?;
+        let (_, active, _): (
+            OwnedObjectPath,
+            OwnedObjectPath,
+            HashMap<String, OwnedVariant>,
+        ) = nm
+            .call(
+                "AddAndActivateConnection2",
+                &(profile(iface, wifi), &device, ap, activation_options()),
+            )
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("NetworkManager rejected the temporary Wi-Fi connection")
+            })?;
+        Ok(Lease {
+            bus,
+            device,
+            previous,
+            active,
+            displaced_lan,
+        })
+    }
 }
 
 async fn attach(
     session: &Session,
-    channel: Channel,
+    channel: &Channel,
     offer: &UpgradeOffer,
     mac: &str,
     local: Ipv4Addr,
     displaced_lan: bool,
 ) -> Result<()> {
-    ensure!(
-        channel.pending(session).await && session.prefer_p2p_upgrade(),
-        "transfer cancelled"
-    );
+    ensure!(channel.permitted(session).await, "upgrade cancelled");
+    let (full, cast) = match channel {
+        Channel::Files { full, .. } => (*full, None),
+        Channel::Cast(direct) => (direct.full, Some(direct.clone())),
+    };
     let socket = net_bypass::bind_udp_to_local(local).await?;
     let tunnel_port = Some(socket.local_addr()?.port());
     let peer = offer.wifi.kcp_ip;
@@ -502,7 +558,8 @@ async fn attach(
                 incoming: None,
             },
             medium: MEDIUM_P2P,
-            full: channel.full,
+            full,
+            cast,
             introduction: upgrade::introduction(
                 session.account().short_id().as_bytes(),
                 &offer.server_id,
@@ -520,7 +577,7 @@ async fn attach(
 
 async fn handle_offer(
     session: &Session,
-    channel: Channel,
+    channel: &Channel,
     iface: &str,
     mac: &str,
     offer: UpgradeOffer,
@@ -530,16 +587,14 @@ async fn handle_offer(
         session.prefer_p2p_upgrade() && session.link_kind() == Some(LinkKind::Lan),
         "LAN preferred"
     );
-    let _busy = P2P_ACTIVE_COUNT
-        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-        .map(|_| P2pBusyGuard)
-        .map_err(|_| anyhow::anyhow!("another direct transfer is active"))?;
+    let _busy = Channel::claim_radio()?;
     let deadline = tokio::time::Instant::now() + DEFAULT_P2P_JOIN_TIMEOUT;
-    let lease = tokio::time::timeout_at(
+    let prepared = tokio::time::timeout_at(
         deadline,
-        activate(session, channel, iface, mac, &offer.wifi),
+        prepare_activation(session, channel, iface, mac, &offer.wifi),
     )
     .await??;
+    let lease = prepared.start(iface, &offer.wifi).await?;
     let result: Result<()> = async {
         let ip = tokio::time::timeout_at(deadline, lease.wait_for_ip(iface, offer.wifi.kcp_ip))
             .await??;
@@ -559,6 +614,10 @@ async fn handle_offer(
     }
     result
 }
+
+#[path = "p2p_linux_cast.rs"]
+mod cast;
+pub(crate) use cast::{CastLink, CastRoute};
 
 #[cfg(test)]
 #[path = "p2p_linux_tests.rs"]
@@ -580,7 +639,7 @@ pub fn spawn_inbound_p2p_handler(
                     outgoing: false,
                     frame,
                 }) => {
-                    let channel = Channel {
+                    let channel = Channel::Files {
                         full,
                         local,
                         remote,
@@ -590,7 +649,7 @@ pub fn spawn_inbound_p2p_handler(
                     }
                     let result = match UpgradeOffer::decode(&frame) {
                         Ok(Some(offer)) if offer.medium.is_p2p() => {
-                            handle_offer(&session, channel, &iface, &mac, offer).await
+                            handle_offer(&session, &channel, &iface, &mac, offer).await
                         }
                         Ok(_) => continue,
                         Err(_) => Err(anyhow::anyhow!("invalid upgrade offer")),

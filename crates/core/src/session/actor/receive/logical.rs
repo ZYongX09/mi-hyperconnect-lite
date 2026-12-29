@@ -196,8 +196,9 @@ impl PhysicalActor {
             return Ok(InboundConnection::Ignore);
         }
         #[cfg(target_os = "linux")]
-        if service == crate::session::CAST_SERVICE
-            && (cached == Some(1) || !self.can_accept_cast_sync(physical_id, trust, full))
+        if (physical_id == 1 && self.cast_owns_upgrade())
+            || (service == crate::session::CAST_SERVICE
+                && (cached == Some(1) || !self.can_accept_cast_sync(physical_id, trust, full)))
         {
             return Ok(InboundConnection::Ignore);
         }
@@ -321,13 +322,22 @@ impl PhysicalActor {
             upgrade::is_client_introduction_ack(frame)?,
             "candidate Physical did not return Introduction ACK"
         );
-        self.upgrade_event(
-            full,
-            connection.local,
-            connection.remote,
-            connection.outgoing,
-            frame,
-        );
+        #[cfg(target_os = "linux")]
+        if connection.service == crate::session::CAST_SERVICE {
+            ensure!(
+                self.cast_introduction_allowed(connection),
+                "inactive CAST introduction"
+            );
+        }
+        if !(cfg!(target_os = "linux") && connection.service == crate::session::CAST_SERVICE) {
+            self.upgrade_event(
+                full,
+                connection.local,
+                connection.remote,
+                connection.outgoing,
+                frame,
+            );
+        }
         if connection.physical != 1 {
             connection.physical = 1;
             connection.upgrade = UpgradeState::None;
@@ -504,13 +514,7 @@ impl PhysicalActor {
                     );
                     return Ok(true);
                 }
-                self.upgrade_event(
-                    full,
-                    connection.local,
-                    connection.remote,
-                    connection.outgoing,
-                    &frame,
-                );
+                self.inbound_upgrade_event(connection, &frame);
             }
             LogicalBody::Close(ref close) => {
                 // Protocol compatibility: Xiaomi HyperOS phones send Logical `Close` frames
@@ -801,6 +805,16 @@ impl PhysicalActor {
         });
     }
 
+    fn inbound_upgrade_event(&mut self, c: &LogicalConnection, frame: &[u8]) {
+        #[cfg(target_os = "linux")]
+        if c.service == crate::session::CAST_SERVICE && !c.outgoing {
+            // The authenticated offer belongs only to this listener, not the session event bus.
+            self.offer_cast_upgrade(c, frame);
+            return;
+        }
+        self.upgrade_event(c.full, c.local, c.remote, c.outgoing, frame);
+    }
+
     async fn handle_ack(
         &mut self,
         connection: &mut LogicalConnection,
@@ -826,6 +840,10 @@ impl PhysicalActor {
             if connection.upgrade.is_client() {
                 connection.upgrade = UpgradeState::None;
                 self.fail_upgrade(full, format!("phone rejected link upgrade: {status}"));
+                #[cfg(target_os = "linux")]
+                if connection.service == crate::session::CAST_SERVICE {
+                    return Ok(false);
+                }
                 if !connection.outgoing
                     && connection.physical == 0
                     && self.transport.is_active()
@@ -876,13 +894,7 @@ impl PhysicalActor {
                 "rejected unauthenticated link upgrade ACK"
             );
             if let Some(frame) = upgrade {
-                self.upgrade_event(
-                    full,
-                    connection.local,
-                    connection.remote,
-                    connection.outgoing,
-                    &frame,
-                );
+                self.inbound_upgrade_event(connection, &frame);
             }
             connection.phase = 3;
             return Ok(true);

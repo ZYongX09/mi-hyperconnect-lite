@@ -273,6 +273,14 @@ impl MiShare {
             channel.link_kind(),
             channel.id()
         );
+        #[cfg(target_os = "linux")]
+        let _network = match crate::session::incoming_cast::file_lease() {
+            Ok(lease) => lease,
+            Err(err) => {
+                let _ = channel.close().await;
+                return Err(err);
+            }
+        };
         let result = if matches!(channel.link_kind(), LinkKind::Lan | LinkKind::Direct) {
             self.receive_express(channel.clone(), destination, flat, policy, context)
                 .await

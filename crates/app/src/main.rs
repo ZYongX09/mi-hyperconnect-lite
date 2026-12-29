@@ -133,7 +133,16 @@ fn preview_cannot_dispatch_a_real_operation() {
 #[cfg(all(target_os = "linux", test))]
 #[test]
 fn desktop_checks_are_explicit_and_cannot_run_in_preview() {
-    for action in ["status", "probe", "inspect", "view", "listen", "receive"] {
+    for action in [
+        "status",
+        "probe",
+        "inspect",
+        "view",
+        "listen",
+        "receive",
+        "listen-direct",
+        "receive-direct",
+    ] {
         assert!(Cli::try_parse_from(["mi-hyperconnect", "--desktop-check", action]).is_ok());
         for other in [
             "--status",
@@ -169,6 +178,8 @@ fn desktop_trial_is_linux_only_and_cannot_request_a_screen() {
         "--desktop-check=view",
         "--desktop-check=listen",
         "--desktop-check=receive",
+        "--desktop-check=listen-direct",
+        "--desktop-check=receive-direct",
     ] {
         assert!(Cli::try_parse_from(trial.into_iter().chain([other])).is_err());
     }
@@ -736,11 +747,16 @@ fn run_daemon_host(
             rt.block_on(async move {
                 let (ipc_stop_tx, ipc_stop_rx) = tokio::sync::watch::channel(false);
                 #[cfg(target_os = "linux")]
-                if startup == daemon::Startup::DesktopTrial {
+                {
                     let tx = ipc_server_tx.clone();
                     tokio::spawn(async move {
-                        if let Err(err) = tokio::signal::ctrl_c().await {
-                            tracing::warn!("临时后台无法监听 Ctrl+C，将退出：{err}");
+                        use tokio::signal::unix::{SignalKind, signal};
+                        match signal(SignalKind::terminate()) {
+                            Ok(mut term) => tokio::select! {
+                                _ = term.recv() => {},
+                                _ = tokio::signal::ctrl_c() => {},
+                            },
+                            Err(err) => tracing::warn!("无法监听退出信号，将退出：{err}"),
                         }
                         let _ = tx.send(DaemonCommand::Shutdown).await;
                     });
@@ -820,6 +836,9 @@ fn run_daemon_host(
 
     // Ensure shutdown is signaled if tray loop exited directly, then clean up IPC and popup threads.
     shutdown_flag.store(true, std::sync::atomic::Ordering::Release);
+    #[cfg(target_os = "linux")]
+    let _ = proxy_cmd_tx.blocking_send(DaemonCommand::Shutdown);
+    #[cfg(not(target_os = "linux"))]
     let _ = proxy_cmd_tx.try_send(DaemonCommand::Shutdown);
     drop(popup_tx);
     let ipc_ok = matches!(ipc_host.join(), Ok(Ok(())));
@@ -827,14 +846,26 @@ fn run_daemon_host(
         ipc::remove_endpoint();
     }
     #[cfg(target_os = "linux")]
-    if !ipc_ok && startup == daemon::Startup::DesktopTrial {
-        handle.send_shutdown_and_flush(Duration::from_millis(500));
+    {
+        if !ipc_ok {
+            let _ = handle.tx.blocking_send(DaemonCommand::Shutdown);
+        }
+        // Keep the instance lock until the runtime has released the temporary network.
+        if let Some(thread) = handle.runtime_thread {
+            anyhow::ensure!(
+                thread.join().is_ok(),
+                "互联后台异常退出，请检查 Wi-Fi 和投屏状态"
+            );
+        }
     }
-    let wait_deadline = std::time::Instant::now() + Duration::from_secs(4);
-    while std::time::Instant::now() < wait_deadline {
-        match handle.rx.recv_timeout(Duration::from_millis(80)) {
-            Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+    #[cfg(not(target_os = "linux"))]
+    {
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < wait_deadline {
+            match handle.rx.recv_timeout(Duration::from_millis(80)) {
+                Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         }
     }
     drop(handle.rx);

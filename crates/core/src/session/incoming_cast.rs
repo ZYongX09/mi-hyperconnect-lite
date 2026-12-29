@@ -1,11 +1,39 @@
 //! A fresh inbound CAST belongs to one explicit waiter, never the shared CAST pool.
-use super::{Channel, Command, Session};
-use crate::features::desktop::Outcome;
-use std::{sync::Arc, time::Duration};
+use super::{Channel, Command, LinkKind, Session};
+use crate::{features::desktop::Outcome, protocol::messages::upgrade::UpgradeOffer};
+use std::{fs::File, path::Path, sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
 };
+
+// The directory inode is shared with standalone --send. Do not unlink or rewrite a lock file.
+fn network_lease(dir: &Path, exclusive: bool) -> crate::Result<File> {
+    let file = File::open(dir)?;
+    if exclusive {
+        file.try_lock()?;
+    } else {
+        file.try_lock_shared()?;
+    }
+    Ok(file)
+}
+
+pub(crate) fn file_lease() -> crate::Result<File> {
+    let dir = crate::paths::try_data_dir()?;
+    if !dir.exists() {
+        crate::common::ensure_private_dir_sync(&dir)?;
+    }
+    network_lease(&dir, false)
+        .map_err(|_| anyhow::anyhow!("file transfer unavailable during desktop Wi-Fi handoff"))
+}
+
+pub(crate) fn desktop_lease() -> Result<File, Outcome> {
+    network_lease(
+        &crate::paths::try_data_dir().map_err(|_| Outcome::Busy)?,
+        true,
+    )
+    .map_err(|_| Outcome::Busy)
+}
 
 #[derive(Clone)]
 pub(crate) struct Ticket(Arc<()>);
@@ -16,14 +44,40 @@ impl Ticket {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct Direct {
+    pub(super) ticket: Ticket,
+    pub full: u32,
+    pub(super) local: u8,
+    pub(super) remote: u8,
+}
+
+impl Direct {
+    pub async fn pending(&self, session: &Session) -> bool {
+        let (reply, ack) = oneshot::channel();
+        let command = Command::CheckCastUpgrade {
+            direct: self.clone(),
+            reply,
+        };
+        session.inner.commands.try_send(command).is_ok()
+            && matches!(timeout(Duration::from_secs(2), ack).await, Ok(Ok(true)))
+    }
+
+    pub fn advertised(session: &Session, mac: &str) -> bool {
+        session.inner.options.p2p_device_address.as_deref() == Some(mac)
+    }
+}
+
 pub(crate) enum Notice {
-    Accepted,
+    Accepted(LinkKind),
+    Offer(Direct, Box<UpgradeOffer>),
     Ready(Channel),
     Failed(Outcome),
 }
 
 pub(super) struct Request {
     pub ticket: Ticket,
+    pub allow_direct: bool,
     notices: mpsc::Sender<Notice>,
 }
 
@@ -42,12 +96,13 @@ pub(crate) struct Listener {
     notices: mpsc::Receiver<Notice>,
 }
 
-fn pair() -> (Request, Listener) {
+fn pair(allow_direct: bool) -> (Request, Listener) {
     let (tx, rx) = mpsc::channel(4);
     let ticket = Ticket(Arc::new(()));
     (
         Request {
             ticket: ticket.clone(),
+            allow_direct,
             notices: tx,
         },
         Listener {
@@ -58,8 +113,8 @@ fn pair() -> (Request, Listener) {
 }
 
 impl Listener {
-    pub async fn arm(session: &Session) -> Result<Self, Outcome> {
-        let (request, listener) = pair();
+    pub async fn arm(session: &Session, allow_direct: bool) -> Result<Self, Outcome> {
+        let (request, listener) = pair(allow_direct);
         let (reply, ack) = oneshot::channel();
         session
             .inner
@@ -99,16 +154,33 @@ impl Listener {
 mod tests {
     use super::*;
 
+    #[test]
+    fn file_transfers_can_overlap_but_not_during_desktop_handoff() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let a = network_lease(&dir, false).unwrap();
+        let b = network_lease(&dir, false).unwrap();
+        drop(a);
+        assert!(network_lease(&dir, true).is_err());
+        drop(b);
+        let desktop = network_lease(&dir, true).unwrap();
+        assert!(network_lease(&dir, false).is_err());
+        assert!(network_lease(&dir, true).is_err());
+        drop(desktop);
+        assert!(network_lease(&dir, false).is_ok());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn cancellation_cannot_deliver_to_the_next_waiter() {
-        let (first, listener) = pair();
-        assert!(first.ticket.same(&listener.ticket));
+        let (first, listener) = pair(true);
+        assert!(first.allow_direct && first.ticket.same(&listener.ticket));
         let old = listener.ticket.clone();
         drop(listener);
-        let (second, mut listener) = pair();
-        assert!(!second.ticket.same(&old));
+        let (second, mut listener) = pair(false);
+        assert!(!second.allow_direct && !second.ticket.same(&old));
         assert!(!first.live());
-        assert!(!first.notify(Notice::Accepted));
+        assert!(!first.notify(Notice::Accepted(LinkKind::Direct)));
         assert!(second.notify(Notice::Failed(Outcome::DirectRequired)));
         assert!(matches!(
             listener.next().await,
