@@ -58,18 +58,24 @@ fn only_matching_current_phone_with_complete_capabilities_is_eligible() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn inspect_never_connects_if_media_parameters_are_present() {
-    assert_eq!(
-        media(
-            Ipv4Addr::LOCALHOST,
-            Ipv4Addr::LOCALHOST,
-            0,
-            true,
-            Mode::Inspect
-        )
-        .await,
-        Outcome::MediaParameters
-    );
+async fn only_empty_or_absent_parameters_reach_route_validation() {
+    for (parameters, expected) in [
+        (MediaParameters::NonEmpty, Outcome::NonEmptyParameters),
+        (MediaParameters::Empty, Outcome::MediaUnreachable),
+        (MediaParameters::Absent, Outcome::MediaUnreachable),
+    ] {
+        assert_eq!(
+            media(
+                Ipv4Addr::LOCALHOST,
+                Ipv4Addr::LOCALHOST,
+                0,
+                parameters,
+                Mode::Inspect
+            )
+            .await,
+            expected
+        );
+    }
 }
 
 #[test]
@@ -101,9 +107,12 @@ fn screen_is_bound_once_and_privacy_stops_it() {
             port: 11011,
             width: 1440,
             height: 3200,
-            media_parameters: true,
+            media_parameters: MediaParameters::NonEmpty,
         };
-        assert_eq!(control.apply(screen), Step::CheckPort(11011, true));
+        assert_eq!(
+            control.apply(screen),
+            Step::CheckPort(11011, MediaParameters::NonEmpty)
+        );
         assert_eq!(control.apply(Event::SizeChanged), Step::SizeReceipt);
         assert_eq!(control.apply(event), Step::End(result));
     }
@@ -115,7 +124,10 @@ async fn same_packet_revocation_wins_before_opening_any_socket() {
     for (ending, expected) in [
         (frame(56, &[24, 4]), Outcome::PermissionDenied),
         (frame(56, &[24, 1]), Outcome::WaitingPermission),
-        (frame(5, &[24, 1, 0xd2, 1, 0]), Outcome::MediaParameters),
+        (
+            frame(5, &[24, 1, 0xd2, 1, 0]),
+            Outcome::ParametersChanged(MediaParameters::Empty),
+        ),
         (frame(15, &[8, 6, 48, 1]), Outcome::Locked),
         (frame(15, &[8, 4, 48, 1]), Outcome::Private),
         (frame(5, &[24, 3]), Outcome::Hidden),
@@ -147,7 +159,10 @@ async fn revocation_drops_a_live_media_future_before_returning() {
         (frame(15, &[8, 2, 48, 1]), Outcome::Locked),
         (frame(15, &[8, 4, 48, 1]), Outcome::Private),
         (frame(56, &[24, 5]), Outcome::PermissionDenied),
-        (frame(5, &[24, 1, 0xd2, 1, 0]), Outcome::MediaParameters),
+        (
+            frame(5, &[24, 1, 0xd2, 1, 0]),
+            Outcome::ParametersChanged(MediaParameters::Empty),
+        ),
     ] {
         let (tx, mut rx) = broadcast::channel(8);
         tx.send(ChannelEvent::Data(frame(
@@ -225,6 +240,29 @@ async fn pending_permission_cannot_be_overridden_by_a_create_or_status() {
 }
 
 #[tokio::test]
+async fn empty_create_and_nonempty_update_cannot_start_media_together() {
+    let (tx, mut rx) = broadcast::channel(8);
+    let create = frame(5, &[40, 0xc4, 0x38, 48, 1, 56, 2, 0xd2, 1, 0]);
+    let update = frame(5, &[24, 1, 0xd2, 1, 1, 0]);
+    tx.send(ChannelEvent::Data([create, update].concat()))
+        .unwrap();
+    let result = negotiate(
+        &mut rx,
+        |_, shape| {
+            assert_eq!(shape, MediaParameters::Empty);
+            async { panic!("updated requirements must be processed before opening media") }
+        },
+        || Ok(()),
+        &mut Control::default(),
+    )
+    .await;
+    assert_eq!(
+        result,
+        Outcome::ParametersChanged(MediaParameters::NonEmpty)
+    );
+}
+
+#[tokio::test]
 async fn fragmented_create_uses_the_returned_port_and_not_a_default() {
     let (tx, mut rx) = broadcast::channel(8);
     let mut bytes = frame(1, &[48, 1]);
@@ -254,7 +292,7 @@ async fn fragmented_create_uses_the_returned_port_and_not_a_default() {
     assert_eq!(
         result,
         Outcome::WfdOptions {
-            media_parameters: false
+            media_parameters: MediaParameters::Absent
         }
     );
 }

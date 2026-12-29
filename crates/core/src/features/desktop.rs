@@ -7,7 +7,7 @@ use crate::{
             device::NetworkDevice,
             mirror::{
                 FrameDecoder,
-                desktop::{self, Event},
+                desktop::{self, Event, MediaParameters},
             },
         },
         service::CAST,
@@ -112,9 +112,15 @@ pub enum Outcome {
     InvalidResponse,
     MediaUnreachable,
     NotWfd,
-    WfdOptions { media_parameters: bool },
-    WfdQuery(Offer),
-    MediaParameters,
+    WfdOptions {
+        media_parameters: MediaParameters,
+    },
+    WfdQuery {
+        media_parameters: MediaParameters,
+        offer: Offer,
+    },
+    NonEmptyParameters,
+    ParametersChanged(MediaParameters),
     UnsupportedQuery,
     UnsupportedSelection,
     UnsupportedTransport,
@@ -150,7 +156,7 @@ struct Control {
 enum Step {
     Wait,
     SizeReceipt,
-    CheckPort(u16, bool),
+    CheckPort(u16, MediaParameters),
     End(Outcome),
 }
 
@@ -172,7 +178,7 @@ impl Control {
             Event::Private => Step::End(Outcome::Private),
             Event::Disconnected => Step::End(Outcome::ChannelClosed),
             Event::Hidden => Step::End(Outcome::Hidden),
-            Event::MediaParametersChanged => Step::End(Outcome::MediaParameters),
+            Event::MediaParametersChanged(shape) => Step::End(Outcome::ParametersChanged(shape)),
             Event::Created { .. } if self.waiting => Step::End(Outcome::WaitingPermission),
             Event::SizeChanged if self.created => Step::SizeReceipt,
             Event::SizeChanged => Step::Wait,
@@ -216,11 +222,11 @@ async fn media(
     local: Ipv4Addr,
     peer: Ipv4Addr,
     port: u16,
-    media_parameters: bool,
+    media_parameters: MediaParameters,
     mode: Mode,
 ) -> Outcome {
-    if !matches!(mode, Mode::Probe) && media_parameters {
-        return Outcome::MediaParameters;
+    if !matches!(mode, Mode::Probe) && media_parameters == MediaParameters::NonEmpty {
+        return Outcome::NonEmptyParameters;
     }
     if !same_lan(local, peer) || p2p_win::is_p2p_busy() {
         return Outcome::MediaUnreachable;
@@ -250,7 +256,10 @@ async fn media(
             )
             .await
             {
-                Ok(Ok(offer)) => Outcome::WfdQuery(offer),
+                Ok(Ok(offer)) => Outcome::WfdQuery {
+                    media_parameters,
+                    offer,
+                },
                 Ok(Err(e)) => e,
                 Err(_) => Outcome::MediaUnreachable,
             };
@@ -271,7 +280,7 @@ async fn negotiate<F, Fut>(
     control: &mut Control,
 ) -> Outcome
 where
-    F: FnOnce(u16, bool) -> Fut,
+    F: FnOnce(u16, MediaParameters) -> Fut,
     Fut: Future<Output = Outcome>,
 {
     use tokio::time::{Instant, sleep};

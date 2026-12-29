@@ -1,7 +1,18 @@
 //! One authenticated request, one reply. The check never subscribes to the UI
 //! event stream, which also carries account details and clipboard previews.
 use super::*;
-use mi_core::features::desktop::{Availability, Outcome};
+use mi_core::{
+    features::desktop::{Availability, Outcome},
+    protocol::messages::mirror::desktop::MediaParameters,
+};
+
+fn parameter_label(parameters: MediaParameters) -> &'static str {
+    match parameters {
+        MediaParameters::Absent => "未提供",
+        MediaParameters::Empty => "已提供但为空",
+        MediaParameters::NonEmpty => "非空",
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -106,11 +117,18 @@ pub(crate) fn run(action: Check) -> Result<()> {
         }
         Outcome::WfdOptions { media_parameters } if action == Check::Probe => {
             println!(
-                "已收到主屏配置和 MiPlay WFD OPTIONS；含附加媒体参数：{}。未开始播放。",
-                if media_parameters { "是" } else { "否" }
+                "已收到主屏配置和 MiPlay WFD OPTIONS；附加媒体参数：{}。未开始播放。",
+                parameter_label(media_parameters)
             );
         }
-        Outcome::WfdQuery(offer) if action == Check::Inspect => {
+        Outcome::WfdQuery {
+            media_parameters,
+            offer,
+        } if action == Check::Inspect => {
+            println!(
+                "主屏创建时附加媒体参数：{}。",
+                parameter_label(media_parameters)
+            );
             let yes = |present| if present { "是" } else { "否" };
             println!(
                 "已收到 WFD 能力查询，未回答或播放。查询不等于最终选用。\n基础 TCP 视频三项齐全：{}；多路 TCP：{}；MPT：{}；内容保护：{}；安全窗口：{}；镜像控制：{}；其他未知能力：{}。",
@@ -141,7 +159,8 @@ pub(crate) fn run(action: Check) -> Result<()> {
                 Outcome::ChannelFailed => "未建立专用 CAST 通道，可能正被其他会话使用。",
                 Outcome::ChannelClosed => "连接、账号或设备状态已改变，已停止检查。",
                 Outcome::NoResponse => "未在时限内收到有效主屏配置。",
-                Outcome::WaitingPermission => "手机端授权尚未完成。",
+                Outcome::WaitingPermission =>
+                    "手机发送了等待授权通知，本次会话已停止。请核对手机端是否已允许。",
                 Outcome::PermissionDenied => "手机未授予录屏权限，已停止检查。",
                 Outcome::Locked => "手机处于锁定状态，已停止检查。",
                 Outcome::Private => "手机正在保护敏感窗口，已停止检查。",
@@ -149,8 +168,12 @@ pub(crate) fn run(action: Check) -> Result<()> {
                 Outcome::InvalidResponse => "主屏控制消息不完整或版本不兼容。",
                 Outcome::MediaUnreachable => "无法确认原局域网路由，或 MiPlay 连接超时。",
                 Outcome::NotWfd => "主屏已创建，但 WFD 消息不完整或与当前会话不匹配。",
-                Outcome::MediaParameters =>
-                    "手机提供了附加媒体参数，当前版本无法确认兼容性，已停止播放流程。",
+                Outcome::NonEmptyParameters =>
+                    "主屏创建成功，但附加媒体参数非空。未连接媒体端口，未请求播放。",
+                Outcome::ParametersChanged(MediaParameters::Empty) =>
+                    "主屏配置更新携带空的附加媒体参数，已停止，未重新协商。",
+                Outcome::ParametersChanged(_) =>
+                    "主屏配置更新携带非空附加媒体参数，已停止，未重新协商。",
                 Outcome::UnsupportedQuery =>
                     "手机查询了尚未支持的 WFD 能力，未发送格式声明或播放请求。",
                 Outcome::UnsupportedSelection => "手机选择的媒体参数与已声明能力不符，未开始播放。",
@@ -224,11 +247,14 @@ mod tests {
             assert_eq!(check, mode);
             assert_eq!(broadcast.receiver_count(), 0);
             let response = if mode == Check::Inspect {
-                Outcome::WfdQuery(mi_core::features::desktop::Offer {
-                    tcp_video: true,
-                    protection: true,
-                    ..Default::default()
-                })
+                Outcome::WfdQuery {
+                    media_parameters: MediaParameters::Empty,
+                    offer: mi_core::features::desktop::Offer {
+                        tcp_video: true,
+                        protection: true,
+                        ..Default::default()
+                    },
+                }
             } else {
                 Outcome::NoPhone
             };

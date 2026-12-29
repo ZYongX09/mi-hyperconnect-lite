@@ -40,6 +40,14 @@ pub fn size_receipt() -> Vec<u8> {
     )
 }
 
+/// Only the shape of field 26 may leave the control decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum MediaParameters {
+    Absent,
+    Empty,
+    NonEmpty,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     Handshake,
@@ -47,10 +55,10 @@ pub enum Event {
         port: u16,
         width: u32,
         height: u32,
-        media_parameters: bool,
+        media_parameters: MediaParameters,
     },
     SizeChanged,
-    MediaParametersChanged,
+    MediaParametersChanged(MediaParameters),
     Hidden,
     Permission(u32),
     Locked,
@@ -59,22 +67,31 @@ pub enum Event {
     Other,
 }
 
-// Only record the presence of the optional media parameters. Do not deserialize
-// their contents into a loggable protobuf or pass them across IPC.
-fn has_media_parameters(mut bytes: &[u8]) -> Result<bool> {
-    use prost::encoding::{DecodeContext, WireType, decode_key, skip_field};
+// Do not project opaque media parameters into a loggable protobuf. Reject
+// duplicates rather than letting a trailing empty field erase a requirement.
+fn classify_parameters(mut bytes: &[u8]) -> Result<MediaParameters> {
+    use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
+    let mut result = MediaParameters::Absent;
     while !bytes.is_empty() {
         let (tag, wire) = decode_key(&mut bytes)?;
-        if tag == 26 {
-            ensure!(
-                wire == WireType::LengthDelimited,
-                "invalid media parameter type"
-            );
-            return Ok(true);
+        if tag != 26 {
+            skip_field(wire, tag, &mut bytes, DecodeContext::default())?;
+            continue;
         }
-        skip_field(wire, tag, &mut bytes, DecodeContext::default())?;
+        ensure!(
+            wire == WireType::LengthDelimited && result == MediaParameters::Absent,
+            "invalid or duplicate media parameters"
+        );
+        let len = usize::try_from(decode_varint(&mut bytes)?)?;
+        ensure!(len <= bytes.len(), "truncated media parameters");
+        result = if len == 0 {
+            MediaParameters::Empty
+        } else {
+            MediaParameters::NonEmpty
+        };
+        bytes = &bytes[len..];
     }
-    Ok(false)
+    Ok(result)
 }
 
 pub fn decode(kind: u8, payload: &[u8]) -> Result<Event> {
@@ -88,11 +105,13 @@ pub fn decode(kind: u8, payload: &[u8]) -> Result<Event> {
             if msg.screen_id() != 0 {
                 return Ok(Event::Other);
             }
-            let media_parameters = has_media_parameters(payload)?;
+            let media_parameters = classify_parameters(payload)?;
             match msg.configuration() {
                 3 => Event::Hidden,
-                _ if media_parameters && (msg.acknowledged() || msg.configuration() != 0) => {
-                    Event::MediaParametersChanged
+                _ if media_parameters != MediaParameters::Absent
+                    && (msg.acknowledged() || msg.configuration() != 0) =>
+                {
+                    Event::MediaParametersChanged(media_parameters)
                 }
                 _ if msg.acknowledged() => Event::Other,
                 0 => {
@@ -161,7 +180,7 @@ mod tests {
                     port: 7236,
                     width: 1080,
                     height: 2400,
-                    media_parameters: true
+                    media_parameters: MediaParameters::NonEmpty
                 },
                 Event::Permission(5)
             ]
@@ -180,12 +199,49 @@ mod tests {
     }
 
     #[test]
+    fn parameter_shape_is_checked_without_exposing_contents() {
+        let screen = [40, 0xc4, 0x38, 48, 1, 56, 2];
+        for (prefix, expected) in [
+            (&[][..], MediaParameters::Absent),
+            (&[0xd2, 1, 0], MediaParameters::Empty),
+            (&[0xd2, 1, 1, 0], MediaParameters::NonEmpty),
+            (&[0xd2, 1, 2, 0xff, 0xfe], MediaParameters::NonEmpty),
+        ] {
+            let event = decode(5, &[prefix, &screen].concat()).unwrap();
+            assert!(
+                matches!(event, Event::Created { media_parameters, .. } if media_parameters == expected)
+            );
+        }
+        let mut long = vec![0xd2, 1, 0x80, 1];
+        long.extend([0; 128]);
+        assert_eq!(
+            classify_parameters(&long).unwrap(),
+            MediaParameters::NonEmpty
+        );
+        for field in [
+            &[0xd2, 1, 2, 0][..],
+            &[0xd2, 1, 0x80],
+            &[0xd0, 1, 0],
+            &[0xd2, 1, 0, 0xd2, 1, 0],
+            &[0xd2, 1, 1, 1, 0xd2, 1, 0],
+            &[0xd2, 1, 0, 0xd2, 1, 1, 0],
+        ] {
+            assert!(classify_parameters(field).is_err());
+            assert!(decode(5, &[&screen[..], field].concat()).is_err());
+        }
+        assert_eq!(
+            decode(5, &[24, 1, 0xd2, 1, 1, 0]).unwrap(),
+            Event::MediaParametersChanged(MediaParameters::NonEmpty)
+        );
+    }
+
+    #[test]
     fn media_parameter_updates_are_not_ordinary_resizes_or_receipts() {
         for config in [1, 4, 12, 99] {
             for ack in [0, 1] {
                 assert_eq!(
                     decode(5, &[24, config, 32, ack, 0xd2, 1, 0]).unwrap(),
-                    Event::MediaParametersChanged
+                    Event::MediaParametersChanged(MediaParameters::Empty)
                 );
             }
         }
