@@ -16,6 +16,15 @@ impl PhysicalActor {
     pub(super) async fn command(&mut self, command: Command) -> Result<()> {
         match command {
             #[cfg(target_os = "linux")]
+            Command::ListenCast { request, reply } => {
+                let _ = reply.send(self.arm_incoming_cast(request));
+            }
+            #[cfg(target_os = "linux")]
+            Command::StopReceivingCast { ticket, reply } => {
+                self.end_incoming_cast(&ticket).await;
+                let _ = reply.send(());
+            }
+            #[cfg(target_os = "linux")]
             Command::CheckInboundMiShareUpgrade {
                 full,
                 local,
@@ -99,7 +108,9 @@ impl PhysicalActor {
                 let Some(connection) = self.connections.remove(&full) else {
                     return Ok(());
                 };
-                let retry = connection.channel.is_none()
+                let retry = connection.outgoing
+                    && connection.service_responded
+                    && connection.channel.is_none()
                     && !connection.closing
                     && connection.service != crate::session::NETWORKING;
                 tracing::info!(
@@ -340,6 +351,11 @@ impl PhysicalActor {
             return;
         }
         if service == crate::session::CAST_SERVICE {
+            #[cfg(target_os = "linux")]
+            if self.incoming_cast.is_some() {
+                let _ = reply.send(Err(anyhow::anyhow!("CAST receiver is active")));
+                return;
+            }
             // Never claim an unsolicited screen or consume a queued phone request as
             // the response to a locally initiated desktop check.
             if self.connections.values().any(|c| c.service == service) {
@@ -512,7 +528,7 @@ impl PhysicalActor {
     }
 }
 
-fn close_frame(c: &super::LogicalConnection) -> Vec<u8> {
+pub(super) fn close_frame(c: &super::LogicalConnection) -> Vec<u8> {
     LogicalFrame {
         local: c.local,
         remote: if c.peer_local != 0 {

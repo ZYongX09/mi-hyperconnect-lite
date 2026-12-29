@@ -20,6 +20,10 @@ use std::{net::Ipv4Addr, time::Duration};
 use tokio::{sync::broadcast, time::timeout};
 
 #[cfg(target_os = "linux")]
+mod incoming;
+#[cfg(target_os = "linux")]
+pub use incoming::receive;
+#[cfg(target_os = "linux")]
 mod player;
 #[cfg(any(target_os = "linux", test))]
 mod rtp;
@@ -103,6 +107,11 @@ pub enum Outcome {
     Capability(Availability),
     ChannelFailed,
     ChannelClosed,
+    NoIncoming,
+    AssociationFailed,
+    DirectRequired,
+    OtherScreen,
+    PrepareOnly,
     NoResponse,
     WaitingPermission,
     PermissionDenied,
@@ -150,6 +159,8 @@ pub fn status(session: &Session) -> Availability {
 struct Control {
     waiting: bool,
     created: bool,
+    incoming: bool,
+    prepared: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -172,7 +183,14 @@ impl Control {
                     Step::Wait
                 }
             }
-            Event::Permission(0 | 2 | 3) | Event::Handshake | Event::Other => Step::Wait,
+            Event::Prepare => {
+                self.prepared = true;
+                Step::Wait
+            }
+            Event::OtherScreen if self.incoming => Step::End(Outcome::OtherScreen),
+            Event::Permission(0 | 2 | 3) | Event::Handshake | Event::Other | Event::OtherScreen => {
+                Step::Wait
+            }
             Event::Permission(_) => Step::End(Outcome::InvalidResponse),
             Event::Locked => Step::End(Outcome::Locked),
             Event::Private => Step::End(Outcome::Private),
@@ -301,7 +319,9 @@ where
         let packet = tokio::select! {
             biased;
             _ = &mut deadline, if !control.created => {
-                return if control.waiting { Outcome::WaitingPermission } else { Outcome::NoResponse };
+                return if control.waiting { Outcome::WaitingPermission }
+                    else if control.prepared { Outcome::PrepareOnly }
+                    else { Outcome::NoResponse };
             }
             _ = &mut partial, if incomplete => return Outcome::InvalidResponse,
             packet = incoming.recv() => packet,
@@ -387,6 +407,11 @@ pub async fn inspect(session: &Session, cancelled: impl Future<Output = ()>) -> 
 
 #[cfg(target_os = "linux")]
 pub async fn view(session: &Session, cancelled: impl Future<Output = ()>) -> Outcome {
+    show(session, cancelled, false).await
+}
+
+#[cfg(target_os = "linux")]
+async fn show(session: &Session, cancelled: impl Future<Output = ()>, incoming: bool) -> Outcome {
     let available = status(session);
     if available != Availability::Ready {
         return Outcome::Capability(available);
@@ -415,7 +440,11 @@ pub async fn view(session: &Session, cancelled: impl Future<Output = ()>) -> Out
             _ = tokio::time::sleep(Duration::from_secs(1800)) => Outcome::ChannelClosed,
         }
     };
-    run(session, stop, Mode::View(player)).await
+    if incoming {
+        incoming::run(session, stop, Mode::View(player)).await
+    } else {
+        run(session, stop, Mode::View(player)).await
+    }
 }
 
 #[derive(Default)]

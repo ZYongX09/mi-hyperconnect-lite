@@ -53,7 +53,7 @@ struct Cli {
     #[arg(long, exclusive = true)]
     desktop_trial: bool,
 
-    /// Experimental Xiaomi main screen. Only status avoids a real screen request.
+    /// Experimental Xiaomi main screen. Use status to query the current session only.
     #[cfg(target_os = "linux")]
     #[arg(long, exclusive = true, value_enum)]
     desktop_check: Option<ipc::desktop::Check>,
@@ -133,7 +133,7 @@ fn preview_cannot_dispatch_a_real_operation() {
 #[cfg(all(target_os = "linux", test))]
 #[test]
 fn desktop_checks_are_explicit_and_cannot_run_in_preview() {
-    for action in ["status", "probe", "inspect", "view"] {
+    for action in ["status", "probe", "inspect", "view", "listen", "receive"] {
         assert!(Cli::try_parse_from(["mi-hyperconnect", "--desktop-check", action]).is_ok());
         for other in [
             "--status",
@@ -167,6 +167,8 @@ fn desktop_trial_is_linux_only_and_cannot_request_a_screen() {
         "--desktop-check=probe",
         "--desktop-check=inspect",
         "--desktop-check=view",
+        "--desktop-check=listen",
+        "--desktop-check=receive",
     ] {
         assert!(Cli::try_parse_from(trial.into_iter().chain([other])).is_err());
     }

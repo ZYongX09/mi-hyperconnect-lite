@@ -240,6 +240,13 @@ impl PhysicalActor {
                     self.phase(&format!("P2P CAST SDK ready full={full}"));
                     let _ = upgrade.reply.send(Ok(()));
                 }
+                #[cfg(target_os = "linux")]
+                if channel.service() == crate::session::CAST_SERVICE
+                    && self.connections.get(&full).is_some_and(|c| !c.outgoing)
+                {
+                    self.deliver_incoming_cast(full, channel);
+                    return;
+                }
                 let mut overflow_channel_id = None;
                 let mut cancelled_channel_id = None;
                 if let Some(c) = self.connections.get_mut(&full) {
@@ -324,6 +331,8 @@ impl PhysicalActor {
                 {
                     self.fail_upgrade(full, reason.clone());
                 }
+                #[cfg(target_os = "linux")]
+                self.report_cast_association_failure(full);
                 let mut dead_non_upgrade_id = None;
                 if let Some(c) = self.connections.get_mut(&full) {
                     if c.upgrade == UpgradeState::None {

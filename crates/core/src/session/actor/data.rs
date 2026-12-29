@@ -463,7 +463,22 @@ impl PhysicalActor {
                         }
                     }
                 }
-                ChannelBody::PeerPortRequest { id, key, .. } if !c.outgoing => {
+                ChannelBody::PeerPortRequest {
+                    id,
+                    key,
+                    full: claimed,
+                    ..
+                } if !c.outgoing => {
+                    if cfg!(target_os = "linux")
+                        && c.service == crate::session::CAST_SERVICE
+                        && (!c.service_responded
+                            || c.closing
+                            || c.upgrade.is_client()
+                            || (claimed != 0 && claimed != u64::from(full))
+                            || (!from_encrypted_frame && c.sdk_port.is_none()))
+                    {
+                        return Ok(());
+                    }
                     if let Err(error) = self
                         .respond_peer_port(c, id, &key, from_encrypted_frame)
                         .await

@@ -195,6 +195,12 @@ impl PhysicalActor {
         if service != NETWORKING && !INCOMING.contains(&service.as_str()) {
             return Ok(InboundConnection::Ignore);
         }
+        #[cfg(target_os = "linux")]
+        if service == crate::session::CAST_SERVICE
+            && (cached == Some(1) || !self.can_accept_cast_sync(physical_id, trust, full))
+        {
+            return Ok(InboundConnection::Ignore);
+        }
         if service == crate::protocol::service::CLIPBOARD_LOCAL && !self.clipboard_active {
             return Ok(InboundConnection::Ignore);
         }
@@ -273,6 +279,10 @@ impl PhysicalActor {
             connection.remote,
             connection.service
         );
+        #[cfg(target_os = "linux")]
+        if connection.service == crate::session::CAST_SERVICE {
+            self.bind_incoming_cast(full)?;
+        }
         self.queue_on(physical_id, &try_encode_logical_envelope(&response)?)?;
         self.connections.insert(full, connection);
         if self.connections[&full].service == NETWORKING

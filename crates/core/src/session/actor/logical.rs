@@ -279,6 +279,20 @@ impl PhysicalActor {
             request.service() == c.service,
             "logical service name changed"
         );
+        #[cfg(target_os = "linux")]
+        if c.service == crate::session::CAST_SERVICE
+            && !self.admit_cast_request(c, &request, upgrade_query.as_deref())
+        {
+            self.send_inner(
+                c,
+                &LogicalBody::ServiceResponse {
+                    response: make_service_response(1, Vec::new(), Some(1)),
+                    upgrade: None,
+                },
+                true,
+            )?;
+            return Ok(false);
+        }
         if c.service_responded {
             // The phone retransmits the same ServiceRequest when its ACK was
             // delayed. Re-send the cached acceptance (including any pending

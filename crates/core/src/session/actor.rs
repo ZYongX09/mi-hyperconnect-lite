@@ -2,6 +2,8 @@
 mod command;
 mod data;
 #[cfg(target_os = "linux")]
+mod incoming;
+#[cfg(target_os = "linux")]
 mod lan_handoff;
 mod logical;
 #[cfg(target_os = "linux")]
@@ -281,6 +283,8 @@ pub(super) struct PhysicalActor {
     next_auth_exchange_id: u64,
     fallback_grace_until: Option<Instant>,
     #[cfg(target_os = "linux")]
+    incoming_cast: Option<incoming::IncomingCast>,
+    #[cfg(target_os = "linux")]
     lan_handoff: LanHandoff,
     heartbeat_queue_failures: [u64; 2],
     last_mesh_clamp_count: u64,
@@ -329,6 +333,8 @@ impl PhysicalActor {
             next_channel_generation: 1,
             next_auth_exchange_id: 1,
             fallback_grace_until: None,
+            #[cfg(target_os = "linux")]
+            incoming_cast: None,
             #[cfg(target_os = "linux")]
             lan_handoff: LanHandoff::default(),
             heartbeat_queue_failures: [0, 0],
@@ -726,6 +732,10 @@ impl PhysicalActor {
                         }
                         None => break,
                     },
+                }
+                #[cfg(target_os = "linux")]
+                if self.incoming_cast.is_some() {
+                    self.reap_incoming_cast().await;
                 }
                 ensure!(
                     self.transport.is_active()

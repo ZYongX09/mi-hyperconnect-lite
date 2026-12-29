@@ -15,7 +15,7 @@ fn parameter_label(parameters: MediaParameters) -> &'static str {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum Check {
     /// Read the current authenticated phone's capabilities without contacting it.
     Status,
@@ -25,6 +25,10 @@ pub(crate) enum Check {
     Inspect,
     /// View only an explicitly supported WFD/TCP stream. Requires the native player.
     View,
+    /// Wait for one new phone-initiated CAST and inspect it without playing or switching Wi-Fi.
+    Listen,
+    /// Receive one new phone-initiated main screen on the current LAN.
+    Receive,
 }
 
 pub(super) async fn serve(
@@ -50,7 +54,8 @@ pub(super) async fn serve(
     }
     let mut extra = [0u8];
     let budget = match check {
-        Check::View => 1890,
+        Check::View | Check::Receive => 1920,
+        Check::Listen => 140,
         Check::Inspect => 65,
         Check::Status | Check::Probe => 55,
     };
@@ -77,7 +82,8 @@ fn request(ep: &IpcEndpoint, action: Check) -> Result<Outcome> {
         Check::Status => 3,
         Check::Probe => 60,
         Check::Inspect => 70,
-        Check::View => 1900,
+        Check::View | Check::Receive => 1930,
+        Check::Listen => 150,
     };
     stream.set_read_timeout(Some(Duration::from_secs(seconds)))?;
     writeln!(stream, "{}", serde_json::to_string(&action)?)?;
@@ -110,6 +116,16 @@ pub(crate) fn run(action: Check) -> Result<()> {
             "将申请一次手机主屏，请在手机上确认。仅支持原生 TCP 交织视频；按 Esc 或关闭窗口结束，不录制或回传键鼠。"
         );
     }
+    if matches!(action, Check::Listen | Check::Receive) {
+        println!(
+            "请在手机上发起一次妙享桌面。只等待新请求，不主动开屏、不切换 Wi-Fi。{}",
+            if action == Check::Listen {
+                "仅检查，不播放。"
+            } else {
+                "收到主屏后尝试显示，按 Esc 退出。"
+            }
+        );
+    }
     let result = request(&ep, action)?;
     match result {
         Outcome::Capability(Availability::Ready) if action == Check::Status => {
@@ -124,7 +140,7 @@ pub(crate) fn run(action: Check) -> Result<()> {
         Outcome::WfdQuery {
             media_parameters,
             offer,
-        } if action == Check::Inspect => {
+        } if matches!(action, Check::Inspect | Check::Listen) => {
             println!(
                 "主屏创建时附加媒体参数：{}。",
                 parameter_label(media_parameters)
@@ -141,7 +157,7 @@ pub(crate) fn run(action: Check) -> Result<()> {
                 yes(offer.other)
             );
         }
-        Outcome::Displayed if action == Check::View => {
+        Outcome::Displayed if matches!(action, Check::View | Check::Receive) => {
             println!("妙享桌面会话已结束，播放器已确认显示画面。")
         }
         other => anyhow::bail!(
@@ -158,6 +174,12 @@ pub(crate) fn run(action: Check) -> Result<()> {
                     "手机没有声明完整的通用电脑支持条件。",
                 Outcome::ChannelFailed => "未建立专用 CAST 通道，可能正被其他会话使用。",
                 Outcome::ChannelClosed => "连接、账号或设备状态已改变，已停止检查。",
+                Outcome::NoIncoming =>
+                    "60 秒内没有收到新的手机妙享桌面请求。请先等待，再在手机上发起。",
+                Outcome::AssociationFailed => "手机已请求 CAST，但 SDK 关联没有完成，未开始播放。",
+                Outcome::DirectRequired => "手机请求了 Wi-Fi Direct。当前命令不允许切网，已结束。",
+                Outcome::OtherScreen => "收到应用、任务或副屏请求，不当作手机主屏处理。",
+                Outcome::PrepareOnly => "仅收到准备通知，未收到手机主屏创建消息。",
                 Outcome::NoResponse => "未在时限内收到有效主屏配置。",
                 Outcome::WaitingPermission =>
                     "手机发送了等待授权通知，本次会话已停止。请核对手机端是否已允许。",
@@ -234,7 +256,14 @@ mod tests {
                 .is_err()
         );
         assert!(rx.try_recv().is_err());
-        for mode in [Check::Status, Check::Probe, Check::Inspect, Check::View] {
+        for mode in [
+            Check::Status,
+            Check::Probe,
+            Check::Inspect,
+            Check::View,
+            Check::Listen,
+            Check::Receive,
+        ] {
             let client = ep.clone();
             let result = tokio::task::spawn_blocking(move || request(&client, mode));
             let Some(DaemonCommand::DesktopCheck { check, reply }) =
@@ -246,7 +275,7 @@ mod tests {
             };
             assert_eq!(check, mode);
             assert_eq!(broadcast.receiver_count(), 0);
-            let response = if mode == Check::Inspect {
+            let response = if matches!(mode, Check::Inspect | Check::Listen) {
                 Outcome::WfdQuery {
                     media_parameters: MediaParameters::Empty,
                     offer: mi_core::features::desktop::Offer {

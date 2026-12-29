@@ -58,6 +58,8 @@ pub enum Event {
         media_parameters: MediaParameters,
     },
     SizeChanged,
+    OtherScreen,
+    Prepare,
     MediaParametersChanged(MediaParameters),
     Hidden,
     Permission(u32),
@@ -103,7 +105,11 @@ pub fn decode(kind: u8, payload: &[u8]) -> Result<Event> {
         TYPE_SCREEN => {
             let msg = pb::DesktopConfiguration::decode(payload)?;
             if msg.screen_id() != 0 {
-                return Ok(Event::Other);
+                return Ok(if msg.configuration() == 0 && !msg.acknowledged() {
+                    Event::OtherScreen
+                } else {
+                    Event::Other
+                });
             }
             let media_parameters = classify_parameters(payload)?;
             match msg.configuration() {
@@ -114,6 +120,8 @@ pub fn decode(kind: u8, payload: &[u8]) -> Result<Event> {
                     Event::MediaParametersChanged(media_parameters)
                 }
                 _ if msg.acknowledged() => Event::Other,
+                12 => Event::Prepare,
+                0 if msg.create_from() != 0 => Event::OtherScreen,
                 0 => {
                     let port = u16::try_from(msg.port())?;
                     ensure!(port >= 1024, "missing or reserved media port");
@@ -189,7 +197,18 @@ mod tests {
 
     #[test]
     fn subwindows_and_resize_are_never_main_screen_creation() {
-        assert_eq!(decode(5, &[16, 1, 24, 0]).unwrap(), Event::Other);
+        assert_eq!(decode(5, &[16, 1, 24, 0]).unwrap(), Event::OtherScreen);
+        for source in [1, 6, 7, 11, 255] {
+            let payload = pb::DesktopConfiguration {
+                create_from: Some(source),
+                ..Default::default()
+            };
+            assert_eq!(
+                decode(5, &payload.encode_to_vec()).unwrap(),
+                Event::OtherScreen
+            );
+        }
+        assert_eq!(decode(5, &[24, 12]).unwrap(), Event::Prepare);
         assert_eq!(decode(5, &[24, 1]).unwrap(), Event::SizeChanged);
         assert_eq!(decode(5, &[24, 3]).unwrap(), Event::Hidden);
         assert!(decode(5, &[]).is_err());

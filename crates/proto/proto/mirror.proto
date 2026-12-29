@@ -43,6 +43,7 @@ message DesktopConfiguration {
   optional uint32 port = 5;
   optional uint32 width = 6;
   optional uint32 height = 7;
+  optional uint32 create_from = 10;
 }
 
 message ScreenCommandMsg {

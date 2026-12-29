@@ -20,6 +20,8 @@ mod actor;
 mod channel;
 mod device;
 mod handle;
+#[cfg(target_os = "linux")]
+pub(crate) mod incoming_cast;
 mod lifecycle;
 pub(crate) mod policy;
 
@@ -219,6 +221,16 @@ pub(crate) struct UpgradePhysicalParams {
 }
 
 enum Command {
+    #[cfg(target_os = "linux")]
+    ListenCast {
+        request: incoming_cast::Request,
+        reply: oneshot::Sender<bool>,
+    },
+    #[cfg(target_os = "linux")]
+    StopReceivingCast {
+        ticket: incoming_cast::Ticket,
+        reply: oneshot::Sender<()>,
+    },
     #[cfg(target_os = "linux")]
     CheckInboundMiShareUpgrade {
         full: u32,
