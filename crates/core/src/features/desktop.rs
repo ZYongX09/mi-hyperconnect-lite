@@ -33,6 +33,7 @@ mod sink;
 #[cfg(test)]
 mod tests;
 mod wfd;
+pub use wfd::Greeting;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Availability {
@@ -127,7 +128,13 @@ pub enum Outcome {
     NotWfd,
     WfdOptions {
         media_parameters: MediaParameters,
+        greeting: Greeting,
     },
+    GreetingFailed {
+        media_parameters: MediaParameters,
+        timed_out: bool,
+    },
+    MediaAuthentication,
     WfdQuery {
         media_parameters: MediaParameters,
         offer: Offer,
@@ -247,9 +254,6 @@ async fn media(
     media_parameters: MediaParameters,
     mode: Mode,
 ) -> Outcome {
-    if !matches!(mode, Mode::Probe) && media_parameters == MediaParameters::NonEmpty {
-        return Outcome::NonEmptyParameters;
-    }
     if !same_lan(local, peer) || p2p_win::is_p2p_busy() {
         return Outcome::MediaUnreachable;
     }
@@ -263,6 +267,16 @@ async fn connect_media(
     media_parameters: MediaParameters,
     mode: Mode,
 ) -> Outcome {
+    // An opaque creation parameter can require media authentication. Do not answer
+    // even standard-looking OPTIONS in this case, and never connect a viewer.
+    #[cfg(target_os = "linux")]
+    let mode = match mode {
+        Mode::View(_) if media_parameters == MediaParameters::NonEmpty => {
+            return Outcome::NonEmptyParameters;
+        }
+        Mode::Inspect if media_parameters == MediaParameters::NonEmpty => Mode::Probe,
+        mode => mode,
+    };
     let Ok(socket) = net_bypass::bind_tcp_to_local(local) else {
         return Outcome::MediaUnreachable;
     };
@@ -299,9 +313,18 @@ async fn connect_media(
         Mode::View(player) => return player.show(stream, peer).await,
     }
     match timeout(Duration::from_secs(5), wfd::source_options(&mut stream)).await {
-        Ok(Ok(())) => Outcome::WfdOptions { media_parameters },
-        Ok(Err(_)) => Outcome::NotWfd,
-        Err(_) => Outcome::MediaUnreachable,
+        Ok(Ok(greeting)) => Outcome::WfdOptions {
+            media_parameters,
+            greeting,
+        },
+        Ok(Err(_)) => Outcome::GreetingFailed {
+            media_parameters,
+            timed_out: false,
+        },
+        Err(_) => Outcome::GreetingFailed {
+            media_parameters,
+            timed_out: true,
+        },
     }
 }
 
@@ -405,7 +428,7 @@ pub async fn probe(session: &Session, cancelled: impl Future<Output = ()>) -> Ou
     .await
 }
 
-/// Stop at the source's first capability query. No capability reply or player.
+/// Stop at the source's first query, or read only its greeting for opaque media configurations.
 #[cfg(target_os = "linux")]
 pub async fn inspect(session: &Session, cancelled: impl Future<Output = ()>) -> Outcome {
     run(

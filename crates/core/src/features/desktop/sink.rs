@@ -422,6 +422,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn authentication_on_the_first_request_never_gets_a_plain_reply() {
+        for header in [
+            "AuthMsg",
+            "authAlgorithmTypes",
+            "AUTHKEYTYPE",
+            "WWW-Authenticate",
+        ] {
+            let wire = format!(
+                "OPTIONS * RTSP/1.0\r\nCSeq: 7\r\nRequire: org.wfa.wfd1.0\r\n{header}: test-only\r\n\r\n"
+            );
+            let mut out = Vec::new();
+            assert_eq!(
+                inspect(&mut wire.as_bytes(), &mut out).await,
+                Err(Outcome::MediaAuthentication)
+            );
+            assert_eq!(
+                setup(&mut wire.as_bytes(), &mut out, Ipv4Addr::LOCALHOST)
+                    .await
+                    .err(),
+                Some(Outcome::MediaAuthentication)
+            );
+            assert!(out.is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn inspect_stops_before_capability_reply_even_with_pipelined_selection() {
         let query = format!(
             "{QUERY}wfd_video_enctype\r\nwfd_video_gamuttype\r\nwfd_video_bitrate\r\nwfd_dynamic_video_enable\r\nwfd_audio_codecs_v2\r\nwfd_current_video_info\r\nwfd_standby_resume_capability\r\nwfd_tcp_multi_session_enable\r\nwfd_content_SP_protection\r\nwfd_support_secure_win\r\nwfd_mirror_control_enable\r\n"

@@ -2,7 +2,7 @@
 //! event stream, which also carries account details and clipboard previews.
 use super::*;
 use mi_core::{
-    features::desktop::{Availability, Outcome},
+    features::desktop::{Availability, Greeting, Outcome},
     protocol::messages::mirror::desktop::MediaParameters,
 };
 
@@ -21,7 +21,7 @@ pub(crate) enum Check {
     Status,
     /// Ask the phone to create the main screen, validate WFD OPTIONS, then close.
     Probe,
-    /// Request the main screen once and stop at the WFD capability query, before answering it.
+    /// Inspect WFD through the first query, or only read OPTIONS for opaque media parameters.
     Inspect,
     /// View only an explicitly supported WFD/TCP stream. Requires the native player.
     View,
@@ -120,7 +120,7 @@ pub(crate) fn run(action: Check) -> Result<()> {
     }
     if action == Check::Inspect {
         println!(
-            "仅向唯一已认证手机申请一次主屏，请在手机上确认。读到 WFD 能力查询即关闭，不声明格式、不播放或保存画面。"
+            "仅向唯一已认证手机申请一次主屏，请在手机上确认。附加参数非空时只读 WFD 首包，否则最多检查到能力查询。不协商播放或保存画面。"
         );
     }
     if action == Check::View {
@@ -153,10 +153,37 @@ pub(crate) fn run(action: Check) -> Result<()> {
         Outcome::Capability(Availability::Ready) if action == Check::Status => {
             println!("手机已声明妙享桌面能力并开启开关；未申请投屏，未验证手机授权。")
         }
-        Outcome::WfdOptions { media_parameters } if action == Check::Probe => {
+        Outcome::WfdOptions {
+            media_parameters,
+            greeting,
+        } if action == Check::Probe
+            || (media_parameters == MediaParameters::NonEmpty
+                && matches!(action, Check::Inspect | Check::Listen | Check::ListenDirect)) =>
+        {
+            let category = match greeting {
+                Greeting::Standard => "未见已知认证头，不代表可以明文播放",
+                Greeting::Authentication => "检测到媒体认证头，尚未完成媒体认证",
+                Greeting::Extension => "检测到未支持的扩展头",
+            };
             println!(
-                "已收到主屏配置和 MiPlay WFD OPTIONS；附加媒体参数：{}。未开始播放。",
-                parameter_label(media_parameters)
+                "已收到 MiPlay WFD OPTIONS；附加媒体参数：{}。{}。只读首包，未回复、未请求播放。",
+                parameter_label(media_parameters),
+                category
+            );
+        }
+        Outcome::GreetingFailed {
+            media_parameters,
+            timed_out,
+        } => {
+            let reason = if timed_out {
+                "等待 WFD 首包超时"
+            } else {
+                "未收到完整有效的 WFD 首包"
+            };
+            anyhow::bail!(
+                "主屏已创建，附加媒体参数：{}。媒体 TCP 已连接，{}。未回复、未请求播放。",
+                parameter_label(media_parameters),
+                reason
             );
         }
         Outcome::WfdQuery {
@@ -227,7 +254,8 @@ pub(crate) fn run(action: Check) -> Result<()> {
                 Outcome::MediaUnreachable => "无法确认当前手机的媒体路由，或 MiPlay 连接超时。",
                 Outcome::NotWfd => "主屏已创建，但 WFD 消息不完整或与当前会话不匹配。",
                 Outcome::NonEmptyParameters =>
-                    "主屏创建成功，但附加媒体参数非空。未连接媒体端口，未请求播放。",
+                    "主屏创建成功，但附加媒体参数非空，当前播放器不支持该初始化流程。未连接媒体端口，未请求播放。",
+                Outcome::MediaAuthentication => "收到媒体认证头，未回复该认证要求，未继续协商。",
                 Outcome::ParametersChanged(MediaParameters::Empty) =>
                     "主屏配置更新携带空的附加媒体参数，已停止，未重新协商。",
                 Outcome::ParametersChanged(_) =>
@@ -334,7 +362,12 @@ mod tests {
             };
             assert_eq!(check, mode);
             assert_eq!(broadcast.receiver_count(), 0);
-            let response = if matches!(mode, Check::Inspect | Check::Listen | Check::ListenDirect) {
+            let response = if matches!(mode, Check::Probe | Check::ListenDirect) {
+                Outcome::WfdOptions {
+                    media_parameters: MediaParameters::NonEmpty,
+                    greeting: Greeting::Authentication,
+                }
+            } else if matches!(mode, Check::Inspect | Check::Listen) {
                 Outcome::WfdQuery {
                     media_parameters: MediaParameters::Empty,
                     offer: mi_core::features::desktop::Offer {

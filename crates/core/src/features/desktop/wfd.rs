@@ -1,15 +1,32 @@
 //! The source initiates Wi-Fi Display M1 even though the sink opens TCP.
-use super::rtsp::{self, Item};
-use anyhow::{Result, ensure};
+use super::{
+    Outcome,
+    rtsp::{self, Item, Result},
+};
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 
-pub(super) async fn source_options(input: impl AsyncRead + Unpin) -> Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Greeting {
+    Standard,
+    Authentication,
+    Extension,
+}
+
+// The passive path has no writer, even when the source pipelines another request.
+pub(super) async fn source_options(input: impl AsyncRead + Unpin) -> Result<Greeting> {
     let mut buf = BufReader::new(input.take(8192));
-    ensure!(
-        matches!(rtsp::read(&mut buf).await, Ok(Item::Control(msg)) if msg.is_options()),
-        "not a WFD source greeting"
-    );
-    Ok(())
+    let Item::Control(msg) = rtsp::read(&mut buf).await? else {
+        return Err(Outcome::NotWfd);
+    };
+    if !msg.is_options() {
+        return Err(Outcome::NotWfd);
+    }
+    Ok(match msg.require_plain_profile() {
+        Ok(()) => Greeting::Standard,
+        Err(Outcome::MediaAuthentication) => Greeting::Authentication,
+        Err(_) => Greeting::Extension,
+    })
 }
 
 #[cfg(test)]
@@ -24,9 +41,28 @@ mod tests {
         let greeting = b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\n\r\n";
         let (write, read) = tokio::join!(source.write_all(greeting), source_options(&mut sink));
         write.unwrap();
-        read.unwrap();
+        assert_eq!(read.unwrap(), Greeting::Standard);
         drop(sink);
         assert_eq!(source.read(&mut [0; 1]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn first_request_reports_header_categories_without_returning_values() {
+        for (extra, expected) in [
+            ("lib_version: example", Greeting::Standard),
+            ("authMsg: test-only", Greeting::Authentication),
+            ("authAlgorithmTypes: example", Greeting::Authentication),
+            (
+                "X-Extra: test\r\nAuThKeYtYpE: example",
+                Greeting::Authentication,
+            ),
+            ("X-Extra: example", Greeting::Extension),
+        ] {
+            let wire = format!(
+                "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\n{extra}\r\n\r\n"
+            );
+            assert_eq!(source_options(wire.as_bytes()).await, Ok(expected));
+        }
     }
 
     #[tokio::test]

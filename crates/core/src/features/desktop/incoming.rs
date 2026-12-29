@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     LinkKind, Session,
-    protocol::{messages::mirror::desktop::MediaParameters, service::CAST},
+    protocol::service::CAST,
     session::{
         Channel, SessionEvent, SessionState,
         incoming_cast::{Listener, Notice, desktop_lease},
@@ -237,7 +237,6 @@ pub(super) async fn run(
                     }
                 } => Outcome::ChannelClosed,
                 result = negotiate(&mut incoming, |port, params| async move {
-                    if params == MediaParameters::NonEmpty { return Outcome::NonEmptyParameters; }
                     if !receiver.valid(session) { return Outcome::MediaUnreachable; }
                     connect_media(local, peer, port, params, mode).await
                 }, || channel.try_send(&desktop::size_receipt()), &mut control) => result,
@@ -266,7 +265,11 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{protocol::messages::mirror::frame, session::ChannelEvent};
+    use crate::{
+        features::desktop::Greeting,
+        protocol::messages::mirror::{desktop::MediaParameters, frame},
+        session::ChannelEvent,
+    };
     use tokio::sync::broadcast;
 
     #[test]
@@ -316,6 +319,7 @@ mod tests {
                 [frame(5, &[24, 12]), frame(1, &[]), create].concat(),
                 Outcome::WfdOptions {
                     media_parameters: MediaParameters::Absent,
+                    greeting: Greeting::Standard,
                 },
             ),
         ] {
@@ -329,7 +333,10 @@ mod tests {
                 &mut rx,
                 |port, media_parameters| async move {
                     assert_eq!(port, 7236);
-                    Outcome::WfdOptions { media_parameters }
+                    Outcome::WfdOptions {
+                        media_parameters,
+                        greeting: Greeting::Standard,
+                    }
                 },
                 || panic!("no reply before a resize"),
                 &mut control,

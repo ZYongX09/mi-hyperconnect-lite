@@ -27,6 +27,21 @@ fn number(text: &str) -> Result<u32> {
     text.parse().map_err(|_| Outcome::NotWfd)
 }
 
+fn authentication_header(name: &str) -> bool {
+    matches!(
+        name,
+        "authmsg"
+            | "authmsgack"
+            | "authalgorithmtypes"
+            | "authalgorithmval"
+            | "authkeytype"
+            | "www-authenticate"
+            | "authorization"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+    )
+}
+
 impl Message {
     pub fn header(&self, key: &str) -> Option<&str> {
         self.headers.get(key).map(String::as_str)
@@ -85,6 +100,9 @@ impl Message {
     pub fn require_plain_profile(&self) -> Result<()> {
         // Do not answer unimplemented protection or vendor challenges as if they
         // were optional. An unsupported exchange stops before advertising formats.
+        if self.headers.keys().any(|key| authentication_header(key)) {
+            return Err(Outcome::MediaAuthentication);
+        }
         for (key, value) in &self.headers {
             match key.as_str() {
                 "cseq" | "date" | "user-agent" | "server" | "lib_version" | "lib-version"
@@ -157,14 +175,19 @@ pub(super) async fn read(input: &mut (impl AsyncBufRead + Unpin)) -> Result<Item
             continue;
         }
         let (key, value) = text.split_once(':').ok_or(Outcome::NotWfd)?;
+        let key = key.to_ascii_lowercase();
+        // Only the presence of a media authentication header is relevant to this sink.
+        let value = if authentication_header(&key) {
+            ""
+        } else {
+            value.trim()
+        };
         if key.is_empty()
             || !key
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             || headers.len() >= 64
-            || headers
-                .insert(key.to_ascii_lowercase(), value.trim().to_owned())
-                .is_some()
+            || headers.insert(key, value.to_owned()).is_some()
         {
             return Err(Outcome::NotWfd);
         }
@@ -237,6 +260,21 @@ pub(super) async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn authentication_values_are_not_retained_or_accepted_as_plain() {
+        let wire = b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\nauthMsg: test-only\r\n\r\n";
+        let Item::Control(m) = read(&mut &wire[..]).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(m.header("authmsg"), Some(""));
+        assert_eq!(m.require_plain_profile(), Err(Outcome::MediaAuthentication));
+        let duplicate = b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nauthMsg: test\r\nAUTHMSG: test\r\n\r\n";
+        assert!(matches!(
+            read(&mut &duplicate[..]).await,
+            Err(Outcome::NotWfd)
+        ));
+    }
 
     #[tokio::test]
     async fn separates_text_and_interleaved_data_without_overreading() {

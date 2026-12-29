@@ -58,11 +58,11 @@ fn only_matching_current_phone_with_complete_capabilities_is_eligible() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn only_empty_or_absent_parameters_reach_route_validation() {
-    for (parameters, expected) in [
-        (MediaParameters::NonEmpty, Outcome::NonEmptyParameters),
-        (MediaParameters::Empty, Outcome::MediaUnreachable),
-        (MediaParameters::Absent, Outcome::MediaUnreachable),
+async fn inspection_requires_a_valid_route_even_for_passive_greetings() {
+    for parameters in [
+        MediaParameters::NonEmpty,
+        MediaParameters::Empty,
+        MediaParameters::Absent,
     ] {
         assert_eq!(
             media(
@@ -73,7 +73,45 @@ async fn only_empty_or_absent_parameters_reach_route_validation() {
                 Mode::Inspect
             )
             .await,
-            expected
+            Outcome::MediaUnreachable
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn opaque_inspection_reads_only_one_greeting_and_sends_nothing() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let local = Ipv4Addr::LOCALHOST;
+    for (header, greeting) in [
+        ("", Greeting::Standard),
+        ("authMsg: synthetic\r\n", Greeting::Authentication),
+        ("X-Extra: synthetic\r\n", Greeting::Extension),
+    ] {
+        let listener = tokio::net::TcpListener::bind((local, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let source = async {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let messages = format!(
+                "OPTIONS * RTSP/1.0\r\nCSeq: 7\r\nRequire: org.wfa.wfd1.0\r\n{header}\r\nGET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 8\r\n\r\n"
+            );
+            tcp.write_all(messages.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            tcp.read_to_end(&mut response).await.unwrap();
+            assert!(response.is_empty());
+        };
+        let check = connect_media(local, local, port, MediaParameters::NonEmpty, Mode::Inspect);
+        let (outcome, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(check, source)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            Outcome::WfdOptions {
+                media_parameters: MediaParameters::NonEmpty,
+                greeting
+            }
         );
     }
 }
@@ -279,6 +317,7 @@ async fn fragmented_create_uses_the_returned_port_and_not_a_default() {
             assert_eq!(port, 8193);
             Outcome::WfdOptions {
                 media_parameters: params,
+                greeting: Greeting::Standard,
             }
         },
         || {
@@ -292,7 +331,8 @@ async fn fragmented_create_uses_the_returned_port_and_not_a_default() {
     assert_eq!(
         result,
         Outcome::WfdOptions {
-            media_parameters: MediaParameters::Absent
+            media_parameters: MediaParameters::Absent,
+            greeting: Greeting::Standard,
         }
     );
 }
