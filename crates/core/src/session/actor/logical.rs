@@ -391,7 +391,12 @@ impl PhysicalActor {
                     .p2p_device_address
                     .as_deref()
                     .unwrap_or("02:00:00:00:00:00");
-                let query = upgrade::query(address, upgrade::UpgradeMedium::P2p);
+                let query =
+                    if cfg!(target_os = "linux") && c.service == crate::session::CAST_SERVICE {
+                        upgrade::desktop_gc_query(address)
+                    } else {
+                        upgrade::query(address, upgrade::UpgradeMedium::P2p)
+                    };
                 self.send_inner(
                     c,
                     &LogicalBody::ServiceResponse {

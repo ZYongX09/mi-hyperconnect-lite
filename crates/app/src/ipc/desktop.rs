@@ -3,7 +3,7 @@
 use super::*;
 use mi_core::{
     features::desktop::{Availability, Greeting, Outcome},
-    protocol::messages::mirror::desktop::MediaParameters,
+    protocol::messages::{mirror::desktop::MediaParameters, upgrade::DirectRejection},
 };
 
 fn parameter_label(parameters: MediaParameters) -> &'static str {
@@ -11,6 +11,30 @@ fn parameter_label(parameters: MediaParameters) -> &'static str {
         MediaParameters::Absent => "未提供",
         MediaParameters::Empty => "已提供但为空",
         MediaParameters::NonEmpty => "非空",
+    }
+}
+
+fn direct_rejection(reason: DirectRejection) -> &'static str {
+    match reason {
+        DirectRejection::RequestMedium => "手机的 CAST 请求与附带链路信息不匹配。未切网。",
+        DirectRejection::QueryFrame => "手机的 Direct 查询缺失、格式错误或包含冲突消息。未切网。",
+        DirectRejection::QueryMedium => "手机业务请求与 Direct 查询指定的网络类型不一致。未切网。",
+        DirectRejection::ServerCapability => {
+            "手机的 Direct 查询没有明确声明可建组，或能力标志异常。未切网。"
+        }
+        DirectRejection::MissingRoles => "手机的 Direct 查询没有附带角色候选。未切网。",
+        DirectRejection::RoleMedium => "手机角色候选指定的链路类型不兼容。未切网。",
+        DirectRejection::NoCommonRole => "手机没有提供普通 GC/GO 角色组合。未切网。",
+        DirectRejection::AmbiguousRoles => "手机提供了重复或异常的 Direct 角色候选。未切网。",
+        DirectRejection::CandidateNotServer => {
+            "手机提供了普通 GC/GO 组合，但没有声明可作为该组的 GO。未切网。"
+        }
+        DirectRejection::OfferFrame => "已匹配角色候选，但没有收到有效的手机建组通知。未切网。",
+        DirectRejection::OfferMedium => "已收到建组通知，但网络类型不是单一 Wi-Fi Direct。未切网。",
+        DirectRejection::SelectedRole => {
+            "已收到建组通知，但手机选定的角色与电脑仅作 GC 的声明不匹配。未切网。"
+        }
+        DirectRejection::GroupInfo => "已收到建组通知，但临时网络或连接信息不完整或无效。未切网。",
     }
 }
 
@@ -25,7 +49,7 @@ pub(crate) enum Check {
     Inspect,
     /// View only an explicitly supported WFD/TCP stream. Requires the native player.
     View,
-    /// Wait for one new phone-initiated CAST and inspect it without playing or switching Wi-Fi.
+    /// Inspect one phone-initiated CAST or validate its Direct roles, without switching Wi-Fi.
     Listen,
     /// Receive one new phone-initiated main screen on the current LAN.
     Receive,
@@ -229,18 +253,21 @@ pub(crate) fn run(action: Check) -> Result<()> {
                     "60 秒内没有收到新的手机妙享桌面请求。请先等待，再在手机上发起。",
                 Outcome::AssociationFailed => "手机已请求 CAST，但 SDK 关联没有完成，未开始播放。",
                 Outcome::DirectRequired =>
-                    "手机请求了 Wi-Fi Direct。当前命令不允许切网，已结束。若可暂时断网，请改用 listen-direct 后在手机上重新发起。",
+                    "手机请求了 Wi-Fi Direct，普通 GC/GO 角色匹配。当前命令不允许切网，已结束。若可暂时断网，请改用 listen-direct 后在手机上重新发起。",
                 Outcome::DirectUnavailable =>
                     "未确认有可用的无线网卡，或手机是当前热点网关。未切网。",
                 Outcome::DirectOfferMissing =>
                     "已回复仅作为 Wi-Fi Direct 客户端，未收到手机建组通知。未切网。",
-                Outcome::DirectFailed =>
-                    "未完成手机建组、临时网络加入或 Direct 通道认证。未回退到局域网播放。",
+                Outcome::DirectRejected(reason) => direct_rejection(reason),
+                Outcome::DirectPrepareFailed =>
+                    "已收到手机建组通知，但未找到可用的临时网络，或扫描期间连接已改变。未切网。",
+                Outcome::DirectAddressFailed =>
+                    "已申请加入手机临时网络，但没有取得可用的同网段地址。未开始播放。",
+                Outcome::DirectAttachFailed =>
+                    "已取得临时网络地址，但 Direct 通道认证或路由复核未完成。未开始播放。",
+                Outcome::DirectFailed => "手机取消或未完成 Direct 链路协商。未回退到局域网播放。",
                 Outcome::RestoreUnconfirmed =>
                     "未确认原 Wi-Fi 已恢复。请检查 NetworkManager 的当前连接和手机投屏状态。",
-                Outcome::UnsupportedTransport
-                    if matches!(action, Check::Listen | Check::ListenDirect) =>
-                    "手机请求的链路、角色或建组信息与当前接收模式不兼容，未播放。",
                 Outcome::OtherScreen => "收到应用、任务或副屏请求，不当作手机主屏处理。",
                 Outcome::PrepareOnly => "仅收到准备通知，未收到手机主屏创建消息。",
                 Outcome::NoResponse => "未在时限内收到有效主屏配置。",
@@ -281,6 +308,35 @@ pub(crate) fn run(action: Check) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_rejections_do_not_share_the_wfd_transport_error_or_return_peer_data() {
+        use DirectRejection::*;
+        let reasons = [
+            RequestMedium,
+            QueryFrame,
+            QueryMedium,
+            ServerCapability,
+            MissingRoles,
+            RoleMedium,
+            NoCommonRole,
+            AmbiguousRoles,
+            CandidateNotServer,
+            OfferFrame,
+            OfferMedium,
+            SelectedRole,
+            GroupInfo,
+        ];
+        let mut labels = std::collections::BTreeSet::new();
+        for reason in reasons {
+            let label = direct_rejection(reason);
+            assert!(label.contains("未切网") && labels.insert(label));
+            let status = Outcome::DirectRejected(reason);
+            let bytes = serde_json::to_vec(&status).unwrap();
+            assert!(bytes.len() < 64);
+            assert_eq!(serde_json::from_slice::<Outcome>(&bytes).unwrap(), status);
+        }
+    }
 
     #[test]
     fn only_direct_commands_can_authorize_a_wifi_change() {

@@ -40,16 +40,23 @@ fn eligible_sync(physical: u8, trust: u32, full: u32, bound: Option<u32>) -> boo
 fn requested_link(
     request: &ServiceRequest,
     query: Option<&[u8]>,
+    allow_direct: bool,
 ) -> std::result::Result<LinkKind, Outcome> {
     if request.trust() != TRUST_PAIR || request.service() != CAST_SERVICE {
         return Err(Outcome::InvalidResponse);
     }
     match (request.medium, query) {
         (None | Some(MEDIUM_LAN | MEDIUM_LAN1), None) => Ok(LinkKind::Lan),
-        (Some(MEDIUM_P2P), Some(bytes)) if upgrade::query_medium(bytes) == Some(MEDIUM_P2P) => {
+        (Some(MEDIUM_P2P), Some(bytes)) => {
+            upgrade::check_phone_go_query(bytes).map_err(Outcome::DirectRejected)?;
+            if !allow_direct {
+                return Err(Outcome::DirectRequired);
+            }
             Ok(LinkKind::Direct)
         }
-        _ => Err(Outcome::UnsupportedTransport),
+        _ => Err(Outcome::DirectRejected(
+            upgrade::DirectRejection::RequestMedium,
+        )),
     }
 }
 
@@ -130,11 +137,10 @@ impl PhysicalActor {
         {
             return false;
         }
-        let decision = requested_link(request, query);
+        let decision = requested_link(request, query, slot.request.allow_direct);
         if c.service_responded {
             return decision.is_ok_and(|kind| slot.accepted == Some(kind))
-                && (slot.accepted != Some(LinkKind::Direct)
-                    || (c.upgrade.is_client() && query.is_some_and(upgrade::phone_go_query)));
+                && (slot.accepted != Some(LinkKind::Direct) || c.upgrade.is_client());
         }
         let decision = decision.and_then(|kind| {
             if slot.accepted.is_some()
@@ -150,12 +156,6 @@ impl PhysicalActor {
                 return Err(Outcome::ChannelClosed);
             }
             if kind == LinkKind::Direct {
-                if !slot.request.allow_direct {
-                    return Err(Outcome::DirectRequired);
-                }
-                if !query.is_some_and(upgrade::phone_go_query) {
-                    return Err(Outcome::UnsupportedTransport);
-                }
                 let opts = &self.session.inner.options;
                 if !opts
                     .wifi_capabilities
@@ -273,7 +273,7 @@ impl PhysicalActor {
                 },
                 Box::new(offer),
             ),
-            Err(_) => Notice::Failed(Outcome::UnsupportedTransport),
+            Err(reason) => Notice::Failed(Outcome::DirectRejected(reason)),
         };
         slot.request.notify(notice);
     }
@@ -415,19 +415,59 @@ mod tests {
 
     #[test]
     fn ambiguous_or_mismatched_transport_never_falls_back_to_lan() {
+        use upgrade::DirectRejection;
         let mut req = make_service_request(CAST_SERVICE.into(), vec![], TRUST_PAIR, 20000, None);
-        assert_eq!(requested_link(&req, None), Ok(LinkKind::Lan));
+        assert_eq!(requested_link(&req, None, false), Ok(LinkKind::Lan));
+        assert_eq!(requested_link(&req, None, true), Ok(LinkKind::Lan));
         req.medium = Some(MEDIUM_P2P);
-        assert!(requested_link(&req, None).is_err());
-        assert!(requested_link(&req, Some(&[0xff])).is_err());
-        let query = upgrade::query("", upgrade::UpgradeMedium::P2p);
-        assert_eq!(requested_link(&req, Some(&query)), Ok(LinkKind::Direct));
+        assert_eq!(
+            requested_link(&req, None, true),
+            Err(Outcome::DirectRejected(DirectRejection::RequestMedium))
+        );
+        assert_eq!(
+            requested_link(&req, Some(&[0xff]), true),
+            Err(Outcome::DirectRejected(DirectRejection::QueryFrame))
+        );
+        let gc_only = upgrade::desktop_gc_query("");
+        for allow_direct in [false, true] {
+            assert_eq!(
+                requested_link(&req, Some(&gc_only), allow_direct),
+                Err(Outcome::DirectRejected(DirectRejection::ServerCapability))
+            );
+        }
+        let query = [
+            8, 2, 26, 26, 10, 2, 8, 32, 16, 1, 24, 0, 32, 1, 42, 14, 8, 32, 16, 32, 26, 8, 8, 1,
+            16, 5, 24, 0, 32, 1,
+        ];
+        let body = crate::protocol::messages::lyra::LogicalBody::ServiceRequest {
+            request: req.clone(),
+            upgrade_query: Some(query.to_vec()),
+        }
+        .encode_inner();
+        let crate::protocol::messages::lyra::LogicalBody::ServiceRequest {
+            request,
+            upgrade_query,
+        } = crate::protocol::messages::lyra::LogicalBody::decode_inner(&body).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            requested_link(&request, upgrade_query.as_deref(), false),
+            Err(Outcome::DirectRequired)
+        );
+        assert_eq!(
+            requested_link(&request, upgrade_query.as_deref(), true),
+            Ok(LinkKind::Direct)
+        );
         req.medium = Some(MEDIUM_LAN);
-        assert!(requested_link(&req, Some(&query)).is_err());
+        assert_eq!(
+            requested_link(&req, Some(&query), true),
+            Err(Outcome::DirectRejected(DirectRejection::RequestMedium))
+        );
         req.trust = Some(48);
-        assert!(requested_link(&req, None).is_err());
+        assert!(requested_link(&req, None, true).is_err());
         req.trust = Some(TRUST_PAIR);
         req.service = Some(crate::protocol::service::RECENT_APPS.into());
-        assert!(requested_link(&req, None).is_err());
+        assert!(requested_link(&req, None, true).is_err());
     }
 }

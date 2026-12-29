@@ -46,7 +46,10 @@ pub struct UpgradeOffer {
 
 impl UpgradeOffer {
     pub fn decode(data: &[u8]) -> Result<Option<Self>> {
-        let frame = pb::LinkUpgradeFrame::decode(data)?;
+        Self::from_frame(pb::LinkUpgradeFrame::decode(data)?)
+    }
+
+    fn from_frame(frame: pb::LinkUpgradeFrame) -> Result<Option<Self>> {
         if frame.upgrade_type() != UpgradeFrameKind::ServerAvailable as u64 {
             return Ok(None);
         }
@@ -167,52 +170,116 @@ pub fn query_medium(data: &[u8]) -> Option<u64> {
     (medium != 0).then_some(medium)
 }
 
-fn phone_go_roles(roles: &pb::P2pRolePairs) -> bool {
-    matches!(roles.entries.as_slice(), [pair]
-        if roles.medium.is_none_or(|m| m == UpgradeMedium::P2p.value())
-            && roles.role_pair_types.is_none_or(|mask| mask == 1)
-            && pair.role_pair_type == Some(1)
-            && pair.can_be_server.is_none_or(|v| v == 1)
-            && pair.can_be_client() == 0)
+const GC_GO: u64 = 1;
+
+/// Fixed diagnostics only. No frame bytes, group credentials or identifiers cross IPC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DirectRejection {
+    RequestMedium,
+    QueryFrame,
+    QueryMedium,
+    ServerCapability,
+    MissingRoles,
+    RoleMedium,
+    NoCommonRole,
+    AmbiguousRoles,
+    CandidateNotServer,
+    OfferFrame,
+    OfferMedium,
+    SelectedRole,
+    GroupInfo,
 }
 
-/// The desktop receiver only joins a phone-hosted group, never a reverse or mixed offer.
-pub fn phone_go_query(data: &[u8]) -> bool {
-    let Ok(frame) = pb::LinkUpgradeFrame::decode(data) else {
-        return false;
-    };
-    frame.upgrade_type() == UpgradeFrameKind::ServerQuery as u64
-        && frame.server_available.is_none()
-        && frame.client_introduction.is_none()
-        && frame.client_introduction_ack.is_none()
-        && frame.server_query.is_some_and(|q| {
-            q.can_be_server() == 1
-                && q.can_be_client() == 0
-                && q.config
-                    .is_some_and(|c| c.medium() == UpgradeMedium::P2p.value())
-                && q.roles.as_ref().is_some_and(phone_go_roles)
-        })
+fn compatible_medium(roles: &pb::P2pRolePairs) -> bool {
+    // Legacy profiles use 1; current GC/GO profiles repeat the P2P medium (32).
+    // Neither value identifies a role. Match the entries themselves below.
+    roles.medium.is_none_or(|m| m == UpgradeMedium::P2p.value())
+        && matches!(roles.link_medium, None | Some(1 | 32))
 }
 
-pub fn phone_go_offer(data: &[u8]) -> Result<UpgradeOffer> {
-    let frame = pb::LinkUpgradeFrame::decode(data)?;
-    ensure!(
-        frame.upgrade_type() == UpgradeFrameKind::ServerAvailable as u64
-            && frame.server_query.is_none()
-            && frame.client_introduction.is_none()
-            && frame.client_introduction_ack.is_none()
-            && frame.server_available.is_some_and(|a| {
-                !a.server_id().is_empty()
-                    && a.roles.as_ref().is_none_or(phone_go_roles)
-                    && a.config.is_some_and(|c| {
-                        c.medium() == UpgradeMedium::P2p.value()
-                            && c.lan_kcp.is_none()
-                            && c.wifi.is_some()
-                    })
-            }),
-        "incompatible phone Direct offer"
-    );
-    UpgradeOffer::decode(data)?.context("missing phone Direct offer")
+fn phone_can_host(pair: &pb::P2pRolePairInfo) -> bool {
+    pair.role_pair_type == Some(GC_GO) && pair.can_be_server() == 1 && pair.can_be_client() <= 1
+}
+
+/// Match the phone's candidate capabilities against the single local GC role.
+/// The source may also be capable of joining another device's group.
+pub fn check_phone_go_query(data: &[u8]) -> std::result::Result<(), DirectRejection> {
+    use DirectRejection::*;
+    let frame = pb::LinkUpgradeFrame::decode(data).map_err(|_| QueryFrame)?;
+    if frame.upgrade_type() != UpgradeFrameKind::ServerQuery as u64
+        || frame.server_available.is_some()
+        || frame.client_introduction.is_some()
+        || frame.client_introduction_ack.is_some()
+    {
+        return Err(QueryFrame);
+    }
+    let q = frame.server_query.ok_or(QueryFrame)?;
+    if q.config
+        .as_ref()
+        .is_none_or(|c| c.medium() != UpgradeMedium::P2p.value())
+    {
+        return Err(QueryMedium);
+    }
+    if q.can_be_server() != 1 || q.can_be_client() > 1 {
+        return Err(ServerCapability);
+    }
+    let roles = q.roles.ok_or(MissingRoles)?;
+    if !compatible_medium(&roles) {
+        return Err(RoleMedium);
+    }
+    if roles.entries.is_empty() {
+        return Err(MissingRoles);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for pair in &roles.entries {
+        let kind = pair.role_pair_type();
+        if !(1..=7).contains(&kind)
+            || !seen.insert(kind)
+            || pair.can_be_client() > 1
+            || pair.can_be_server() > 1
+        {
+            return Err(AmbiguousRoles);
+        }
+    }
+    let candidate = roles
+        .entries
+        .iter()
+        .find(|pair| pair.role_pair_type() == GC_GO)
+        .ok_or(NoCommonRole)?;
+    if !phone_can_host(candidate) {
+        return Err(CandidateNotServer);
+    }
+    Ok(())
+}
+
+pub fn phone_go_offer(data: &[u8]) -> std::result::Result<UpgradeOffer, DirectRejection> {
+    use DirectRejection::*;
+    let frame = pb::LinkUpgradeFrame::decode(data).map_err(|_| OfferFrame)?;
+    if frame.upgrade_type() != UpgradeFrameKind::ServerAvailable as u64
+        || frame.server_query.is_some()
+        || frame.client_introduction.is_some()
+        || frame.client_introduction_ack.is_some()
+    {
+        return Err(OfferFrame);
+    }
+    let available = frame.server_available.as_ref().ok_or(OfferFrame)?;
+    let config = available.config.as_ref().ok_or(OfferMedium)?;
+    if config.medium() != UpgradeMedium::P2p.value() || config.lan_kcp.is_some() {
+        return Err(OfferMedium);
+    }
+    // Unlike a query, an explicit selection cannot contain alternatives.
+    if let Some(roles) = &available.roles
+        && (!compatible_medium(roles)
+            || !matches!(roles.entries.as_slice(), [pair] if phone_can_host(pair)))
+    {
+        return Err(SelectedRole);
+    }
+    if available.server_id().is_empty() || config.wifi.is_none() {
+        return Err(GroupInfo);
+    }
+    UpgradeOffer::from_frame(frame)
+        .map_err(|_| GroupInfo)?
+        .ok_or(OfferFrame)
 }
 
 fn client_config(address: &str, medium: UpgradeMedium) -> pb::ClientConfig {
@@ -222,26 +289,47 @@ fn client_config(address: &str, medium: UpgradeMedium) -> pb::ClientConfig {
     }
 }
 
-/// One GC-only P2P role-pair entry (`can_be_client = 1`, `can_be_server = 0`)
-/// so role negotiation selects `Phone = GO, PC = GC` in both directions.
+// Keep the established MiShare wire profile independent of CAST negotiation.
 fn gc_only_role_frame() -> pb::P2pRolePairs {
     pb::P2pRolePairs {
         medium: Some(0x20),
-        role_pair_types: Some(1),
+        link_medium: Some(1),
         entries: vec![pb::P2pRolePairInfo {
-            role_pair_type: Some(1),
-            can_be_server: None,
+            role_pair_type: Some(GC_GO),
             can_be_client: Some(1),
-            c_link_client_type: Some(0x20),
-            c_link_server_type: Some(1),
-            s_link_client_type: Some(0x20),
-            s_link_server_type: Some(1),
+            client_card_type: Some(0x20),
+            client_trans_mode: Some(1),
+            server_card_type: Some(0x20),
+            server_trans_mode: Some(1),
+            ..Default::default()
         }],
     }
 }
 
 /// Build a GC-only `ServerQuery` (`can_be_server = false`, `can_be_client = true`).
 pub fn query(address: &str, medium: UpgradeMedium) -> Vec<u8> {
+    encode_query(address, medium, medium.is_p2p().then(gc_only_role_frame))
+}
+
+/// A desktop receiver can only join the ordinary phone GO, not host a group.
+pub fn desktop_gc_query(address: &str) -> Vec<u8> {
+    let medium = UpgradeMedium::P2p;
+    let roles = pb::P2pRolePairs {
+        medium: Some(medium.value()),
+        link_medium: Some(medium.value()),
+        entries: vec![pb::P2pRolePairInfo {
+            role_pair_type: Some(GC_GO),
+            role_attribute: Some(5),
+            can_be_client: Some(1),
+            client_card_type: Some(0x20),
+            client_trans_mode: Some(1),
+            ..Default::default()
+        }],
+    };
+    encode_query(address, medium, Some(roles))
+}
+
+fn encode_query(address: &str, medium: UpgradeMedium, roles: Option<pb::P2pRolePairs>) -> Vec<u8> {
     pb::LinkUpgradeFrame {
         upgrade_type: Some(UpgradeFrameKind::ServerQuery as u64),
         server_query: Some(pb::ServerQuery {
@@ -249,7 +337,7 @@ pub fn query(address: &str, medium: UpgradeMedium) -> Vec<u8> {
             can_be_server: None,
             can_be_client: Some(1),
             flag4: medium.is_p2p().then_some(1),
-            roles: medium.is_p2p().then(gc_only_role_frame),
+            roles,
         }),
         ..Default::default()
     }
@@ -297,39 +385,126 @@ impl UpgradeFrame {
 mod tests {
     use super::*;
 
+    // Hand-written wire fixture, independent of our sender and generated field names.
+    const PHONE_QUERY: &[u8] = &[
+        8, 2, 26, 26, 10, 2, 8, 32, 16, 1, 24, 0, 32, 1, 42, 14, 8, 32, 16, 32, 26, 8, 8, 1, 16, 5,
+        24, 0, 32, 1,
+    ];
+
     fn phone_query() -> pb::LinkUpgradeFrame {
-        let mut frame =
-            pb::LinkUpgradeFrame::decode(query("", UpgradeMedium::P2p).as_slice()).unwrap();
-        let q = frame.server_query.as_mut().unwrap();
-        q.can_be_server = Some(1);
-        q.can_be_client = Some(0);
-        let role = &mut q.roles.as_mut().unwrap().entries[0];
-        role.can_be_server = Some(1);
-        role.can_be_client = Some(0);
-        frame
+        pb::LinkUpgradeFrame::decode(PHONE_QUERY).unwrap()
     }
 
     #[test]
-    fn desktop_query_requires_a_single_phone_server_role() {
-        assert!(phone_go_query(&phone_query().encode_to_vec()));
-        assert!(!phone_go_query(&query("", UpgradeMedium::P2p)));
-        assert!(!phone_go_query(&[0xff]));
-        for case in 0..8 {
+    fn server_capability_is_field_four_not_the_role_attribute() {
+        assert_eq!(check_phone_go_query(PHONE_QUERY), Ok(()));
+        let mut frame = phone_query();
+        let role = &mut frame
+            .server_query
+            .as_mut()
+            .unwrap()
+            .roles
+            .as_mut()
+            .unwrap()
+            .entries[0];
+        assert_eq!(role.role_attribute, Some(5));
+        assert_eq!(role.can_be_server, Some(1));
+        role.role_attribute = Some(1);
+        role.can_be_server = None;
+        assert_eq!(
+            check_phone_go_query(&frame.encode_to_vec()),
+            Err(DirectRejection::CandidateNotServer)
+        );
+    }
+
+    #[test]
+    fn matches_one_common_candidate_not_the_first_or_only_role() {
+        let mut frame = phone_query();
+        let q = frame.server_query.as_mut().unwrap();
+        q.can_be_client = Some(1);
+        let roles = q.roles.as_mut().unwrap();
+        roles.entries[0].can_be_client = Some(1);
+        roles.entries.insert(
+            0,
+            pb::P2pRolePairInfo {
+                role_pair_type: Some(2),
+                can_be_client: Some(1),
+                ..Default::default()
+            },
+        );
+        assert_eq!(check_phone_go_query(&frame.encode_to_vec()), Ok(()));
+        assert_eq!(
+            check_phone_go_query(&desktop_gc_query("")),
+            Err(DirectRejection::ServerCapability)
+        );
+    }
+
+    #[test]
+    fn rejects_mixed_queries_invalid_modes_and_ambiguous_candidates() {
+        use DirectRejection::*;
+        assert_eq!(check_phone_go_query(&[0xff]), Err(QueryFrame));
+        for (case, expected) in [
+            QueryFrame,
+            ServerCapability,
+            ServerCapability,
+            QueryMedium,
+            MissingRoles,
+            AmbiguousRoles,
+            AmbiguousRoles,
+            QueryFrame,
+            RoleMedium,
+            NoCommonRole,
+            CandidateNotServer,
+            AmbiguousRoles,
+            MissingRoles,
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let mut frame = phone_query();
             let q = frame.server_query.as_mut().unwrap();
             let roles = q.roles.as_mut().unwrap();
             match case {
                 0 => frame.upgrade_type = Some(1),
-                1 => q.can_be_client = Some(1),
+                1 => q.can_be_client = Some(2),
                 2 => q.can_be_server = None,
                 3 => q.config.as_mut().unwrap().medium = Some(128),
                 4 => roles.entries.clear(),
                 5 => roles.entries.push(roles.entries[0]),
                 6 => roles.entries[0].role_pair_type = Some(0x100000001),
-                _ => frame.server_available = Some(Default::default()),
+                7 => frame.server_available = Some(Default::default()),
+                8 => roles.link_medium = Some(128),
+                9 => roles.entries[0].role_pair_type = Some(4),
+                10 => roles.entries[0].can_be_server = Some(0),
+                11 => roles.entries[0].can_be_client = Some(2),
+                _ => q.roles = None,
             }
-            assert!(!phone_go_query(&frame.encode_to_vec()));
+            assert_eq!(check_phone_go_query(&frame.encode_to_vec()), Err(expected));
         }
+    }
+
+    #[test]
+    fn desktop_advertises_gc_only_without_changing_mishare_bytes() {
+        let pair = |wire: Vec<u8>| {
+            pb::LinkUpgradeFrame::decode(wire.as_slice())
+                .unwrap()
+                .server_query
+                .unwrap()
+        };
+        let desktop = pair(desktop_gc_query(""));
+        assert_eq!(desktop.can_be_client, Some(1));
+        assert_eq!(desktop.can_be_server, None);
+        assert_eq!(
+            desktop.roles.unwrap().encode_to_vec(),
+            [8, 32, 16, 32, 26, 10, 8, 1, 16, 5, 24, 1, 40, 32, 48, 1]
+        );
+        let files = pair(query("", UpgradeMedium::P2p));
+        assert_eq!(
+            files.roles.unwrap().encode_to_vec(),
+            [
+                8, 32, 16, 1, 26, 12, 8, 1, 24, 1, 40, 32, 48, 1, 56, 32, 64, 1
+            ]
+        );
     }
 
     #[test]
@@ -356,10 +531,28 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(phone_go_offer(&frame.encode_to_vec()).is_ok());
+        let result = |msg: &pb::LinkUpgradeFrame| {
+            phone_go_offer(&msg.encode_to_vec()).map(|offer| offer.role_pair)
+        };
+        assert_eq!(result(&frame), Ok(Some(GC_GO as u32)));
+        let mut ambiguous = frame.clone();
+        let entries = &mut ambiguous
+            .server_available
+            .as_mut()
+            .unwrap()
+            .roles
+            .as_mut()
+            .unwrap()
+            .entries;
+        entries.push(entries[0]);
+        assert_eq!(result(&ambiguous), Err(DirectRejection::SelectedRole));
+        let mut missing = frame.clone();
+        missing.server_available.as_mut().unwrap().server_id = None;
+        assert_eq!(result(&missing), Err(DirectRejection::GroupInfo));
         frame.server_available.as_mut().unwrap().roles = Some(gc_only_role_frame());
-        assert!(phone_go_offer(&frame.encode_to_vec()).is_err());
+        assert_eq!(result(&frame), Err(DirectRejection::SelectedRole));
         frame.server_available.as_mut().unwrap().roles = None;
+        assert_eq!(result(&frame), Ok(None));
         frame
             .server_available
             .as_mut()

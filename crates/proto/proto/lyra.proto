@@ -266,17 +266,19 @@ message MediumConfig {
 
 message P2pRolePairInfo {
   optional uint64 role_pair_type = 1;
-  optional uint64 can_be_server = 2;
+  optional uint64 role_attribute = 2;
   optional uint64 can_be_client = 3;
-  optional uint64 c_link_client_type = 5;
-  optional uint64 c_link_server_type = 6;
-  optional uint64 s_link_client_type = 7;
-  optional uint64 s_link_server_type = 8;
+  optional uint64 can_be_server = 4;
+  optional uint64 client_card_type = 5;
+  optional uint64 client_trans_mode = 6;
+  optional uint64 server_card_type = 7;
+  optional uint64 server_trans_mode = 8;
 }
 
 message P2pRolePairs {
   optional uint64 medium = 1;
-  optional uint64 role_pair_types = 2;
+  optional uint64 link_medium = 2;
+  // Queries carry candidates. Keep the list on decode to reject multiple selections in an offer.
   repeated P2pRolePairInfo entries = 3;
 }
 

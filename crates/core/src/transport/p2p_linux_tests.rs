@@ -75,6 +75,28 @@ fn ephemeral_profile_uses_networkmanager_wire_types_and_no_default_route() {
 }
 
 #[test]
+fn invalid_desktop_group_stops_before_claiming_the_radio() {
+    let mut offer = UpgradeOffer {
+        server_id: vec![1],
+        medium: upgrade::UpgradeMedium::P2p,
+        role_pair: Some(1),
+        wifi: go(),
+    };
+    assert!(cast::check_offer(&offer).is_ok());
+    offer.server_id.clear();
+    assert!(cast::check_offer(&offer).is_err());
+    offer.server_id.push(1);
+    offer.wifi.server_mac.clear();
+    assert_eq!(
+        cast::check_offer(&offer),
+        Err(Outcome::DirectRejected(upgrade::DirectRejection::GroupInfo))
+    );
+    offer.wifi = go();
+    offer.wifi.ssid = "ordinary-network".into();
+    assert!(cast::check_offer(&offer).is_err());
+}
+
+#[test]
 fn invalid_offers_are_rejected_before_wifi_activation() {
     assert!(validate_offer(&go()).is_ok());
     for bad in [

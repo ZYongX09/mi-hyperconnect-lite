@@ -3,7 +3,7 @@ use super::{
     Channel, DEFAULT_P2P_JOIN_TIMEOUT, Direct, LinkKind, Outcome, Session, UpgradeOffer, attach,
     detect_wlan, on_link, prepare_activation, valid_mac, validate_offer,
 };
-use crate::session::SessionState;
+use crate::{protocol::messages::upgrade::DirectRejection, session::SessionState};
 use std::{fs::File, net::Ipv4Addr, sync::Arc, time::Duration};
 use tokio::{
     sync::oneshot,
@@ -89,7 +89,7 @@ impl CastLink {
                 prepared = timeout_at(deadline, prepare_activation(&session, &channel, iface, mac, wifi)) => prepared,
             };
             let Ok(Ok(prepared)) = prepared else {
-                let _ = tx.send(Err(Outcome::DirectFailed));
+                let _ = tx.send(Err(Outcome::DirectPrepareFailed));
                 return true;
             };
             if stop.try_recv() != Err(oneshot::error::TryRecvError::Empty)
@@ -104,30 +104,35 @@ impl CastLink {
                 return false;
             };
             let join = async {
-                let local = timeout_at(deadline, lease.wait_for_ip(iface, wifi.kcp_ip)).await??;
+                let Ok(Ok(local)) =
+                    timeout_at(deadline, lease.wait_for_ip(iface, wifi.kcp_ip)).await
+                else {
+                    return Err(Outcome::DirectAddressFailed);
+                };
                 let route = CastRoute {
                     interface: iface.clone(),
                     local,
                     peer: wifi.kcp_ip,
                     generation: session.lifecycle().generation().wrapping_add(1),
                 };
-                anyhow::ensure!(
-                    route.on_interface(&if_addrs::get_if_addrs()?),
-                    "ambiguous Direct route"
-                );
-                timeout(
+                if !if_addrs::get_if_addrs().is_ok_and(|ifaces| route.on_interface(&ifaces)) {
+                    return Err(Outcome::DirectAddressFailed);
+                }
+                let attached = timeout(
                     Duration::from_secs(7),
                     attach(&session, &channel, &offer, mac, local, lease.displaced_lan),
                 )
-                .await??;
-                anyhow::ensure!(route.valid(&session), "Direct route changed");
-                Ok::<_, anyhow::Error>(route)
+                .await;
+                if !matches!(attached, Ok(Ok(()))) || !route.valid(&session) {
+                    return Err(Outcome::DirectAttachFailed);
+                }
+                Ok(route)
             };
             tokio::select! {
                 biased;
                 _ = &mut stop => {},
                 result = join => {
-                    if tx.send(result.map_err(|_| Outcome::DirectFailed)).is_ok() {
+                    if tx.send(result).is_ok() {
                         let _ = stop.await;
                     }
                 }
@@ -164,10 +169,11 @@ impl CastLink {
 
 pub(super) fn check_offer(offer: &UpgradeOffer) -> Result<(), Outcome> {
     if !offer.medium.is_p2p()
+        || offer.server_id.is_empty()
         || !valid_mac(&offer.wifi.server_mac)
         || validate_offer(&offer.wifi).is_err()
     {
-        return Err(Outcome::UnsupportedTransport);
+        return Err(Outcome::DirectRejected(DirectRejection::GroupInfo));
     }
     Ok(())
 }
