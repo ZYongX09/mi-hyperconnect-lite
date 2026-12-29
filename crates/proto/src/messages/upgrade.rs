@@ -324,7 +324,7 @@ mod tests {
                 2 => q.can_be_server = None,
                 3 => q.config.as_mut().unwrap().medium = Some(128),
                 4 => roles.entries.clear(),
-                5 => roles.entries.push(roles.entries[0].clone()),
+                5 => roles.entries.push(roles.entries[0]),
                 6 => roles.entries[0].role_pair_type = Some(0x100000001),
                 _ => frame.server_available = Some(Default::default()),
             }
