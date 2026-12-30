@@ -85,7 +85,18 @@ async fn opaque_inspection_reads_only_one_greeting_and_sends_nothing() {
     let local = Ipv4Addr::LOCALHOST;
     for (header, greeting) in [
         ("", Greeting::Standard),
-        ("authMsg: synthetic\r\n", Greeting::Authentication),
+        (
+            "authMsg: synthetic\r\n",
+            Greeting::Authentication(Authentication::MiPlay),
+        ),
+        (
+            "WWW-Authenticate: synthetic\r\n",
+            Greeting::Authentication(Authentication::Rtsp),
+        ),
+        (
+            "WWW-Authenticate: synthetic\r\nAuthMsg: synthetic\r\n",
+            Greeting::Authentication(Authentication::Mixed),
+        ),
         ("X-Extra: synthetic\r\n", Greeting::Extension),
     ] {
         let listener = tokio::net::TcpListener::bind((local, 0)).await.unwrap();

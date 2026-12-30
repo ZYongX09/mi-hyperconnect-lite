@@ -2,7 +2,7 @@
 //! event stream, which also carries account details and clipboard previews.
 use super::*;
 use mi_core::{
-    features::desktop::{Availability, Greeting, Outcome},
+    features::desktop::{Authentication, Availability, Greeting, Outcome},
     protocol::messages::{mirror::desktop::MediaParameters, upgrade::DirectRejection},
 };
 
@@ -11,6 +11,14 @@ fn parameter_label(parameters: MediaParameters) -> &'static str {
         MediaParameters::Absent => "未提供",
         MediaParameters::Empty => "已提供但为空",
         MediaParameters::NonEmpty => "非空",
+    }
+}
+
+fn authentication_label(kind: Authentication) -> &'static str {
+    match kind {
+        Authentication::MiPlay => "检测到 MiPlay 媒体认证扩展，当前版本未实现该认证",
+        Authentication::Rtsp => "检测到 RTSP 认证要求，当前版本没有可用的认证方式",
+        Authentication::Mixed => "同时检测到 MiPlay 和 RTSP 认证头，未选择或降级认证方式",
     }
 }
 
@@ -226,7 +234,7 @@ pub(crate) fn run(action: Check) -> Result<()> {
         {
             let category = match greeting {
                 Greeting::Standard => "未见已知认证头，不代表可以明文播放",
-                Greeting::Authentication => "检测到媒体认证头，尚未完成媒体认证",
+                Greeting::Authentication(kind) => authentication_label(kind),
                 Greeting::Extension => "检测到未支持的扩展头",
             };
             println!(
@@ -324,7 +332,7 @@ pub(crate) fn run(action: Check) -> Result<()> {
                 Outcome::NotWfd => "主屏已创建，但 WFD 消息不完整或与当前会话不匹配。",
                 Outcome::NonEmptyParameters =>
                     "主屏创建成功，但附加媒体参数非空，当前播放器不支持该初始化流程。未连接媒体端口，未请求播放。",
-                Outcome::MediaAuthentication => "收到媒体认证头，未回复该认证要求，未继续协商。",
+                Outcome::MediaAuthentication(kind) => authentication_label(kind),
                 Outcome::ParametersChanged(MediaParameters::Empty) =>
                     "主屏配置更新携带空的附加媒体参数，已停止，未重新协商。",
                 Outcome::ParametersChanged(_) =>
@@ -479,7 +487,7 @@ mod tests {
             } else if matches!(mode, Check::Probe | Check::ListenDirect) {
                 Outcome::WfdOptions {
                     media_parameters: MediaParameters::NonEmpty,
-                    greeting: Greeting::Authentication,
+                    greeting: Greeting::Authentication(Authentication::MiPlay),
                 }
             } else if matches!(mode, Check::Inspect | Check::Listen) {
                 Outcome::WfdQuery {

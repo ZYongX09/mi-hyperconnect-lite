@@ -33,6 +33,7 @@ mod sink;
 #[cfg(test)]
 mod tests;
 mod wfd;
+pub use rtsp::Authentication;
 pub use wfd::Greeting;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,7 +145,7 @@ pub enum Outcome {
         media_parameters: MediaParameters,
         timed_out: bool,
     },
-    MediaAuthentication,
+    MediaAuthentication(Authentication),
     WfdQuery {
         media_parameters: MediaParameters,
         offer: Offer,

@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Greeting {
     Standard,
-    Authentication,
+    Authentication(rtsp::Authentication),
     Extension,
 }
 
@@ -24,7 +24,7 @@ pub(super) async fn source_options(input: impl AsyncRead + Unpin) -> Result<Gree
     }
     Ok(match msg.require_plain_profile() {
         Ok(()) => Greeting::Standard,
-        Err(Outcome::MediaAuthentication) => Greeting::Authentication,
+        Err(Outcome::MediaAuthentication(kind)) => Greeting::Authentication(kind),
         Err(_) => Greeting::Extension,
     })
 }
@@ -48,13 +48,26 @@ mod tests {
 
     #[tokio::test]
     async fn first_request_reports_header_categories_without_returning_values() {
+        use rtsp::Authentication::{MiPlay, Mixed, Rtsp};
         for (extra, expected) in [
             ("lib_version: example", Greeting::Standard),
-            ("authMsg: test-only", Greeting::Authentication),
-            ("authAlgorithmTypes: example", Greeting::Authentication),
+            ("authMsg: test-only", Greeting::Authentication(MiPlay)),
+            (
+                "authAlgorithmTypes: example",
+                Greeting::Authentication(MiPlay),
+            ),
             (
                 "X-Extra: test\r\nAuThKeYtYpE: example",
-                Greeting::Authentication,
+                Greeting::Authentication(MiPlay),
+            ),
+            ("WWW-Authenticate: test", Greeting::Authentication(Rtsp)),
+            (
+                "Proxy-Authenticate: test\r\nauthMsg: test",
+                Greeting::Authentication(Mixed),
+            ),
+            (
+                "authMsg: test\r\nauthKeyType: test\r\nWWW-Authenticate: test",
+                Greeting::Authentication(Mixed),
             ),
             ("X-Extra: example", Greeting::Extension),
         ] {

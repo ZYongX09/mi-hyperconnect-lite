@@ -27,19 +27,26 @@ fn number(text: &str) -> Result<u32> {
     text.parse().map_err(|_| Outcome::NotWfd)
 }
 
-fn authentication_header(name: &str) -> bool {
-    matches!(
-        name,
-        "authmsg"
-            | "authmsgack"
-            | "authalgorithmtypes"
-            | "authalgorithmval"
-            | "authkeytype"
-            | "www-authenticate"
-            | "authorization"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-    )
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Authentication {
+    MiPlay,
+    Rtsp,
+    Mixed,
+}
+
+fn authentication_header(name: &str) -> Option<Authentication> {
+    match name {
+        "authmsg" | "authmsgack" | "authalgorithmtypes" | "authalgorithmval" | "authkeytype" => {
+            Some(Authentication::MiPlay)
+        }
+        "www-authenticate"
+        | "authorization"
+        | "proxy-authenticate"
+        | "proxy-authorization"
+        | "authentication-info"
+        | "proxy-authentication-info" => Some(Authentication::Rtsp),
+        _ => None,
+    }
 }
 
 impl Message {
@@ -100,8 +107,16 @@ impl Message {
     pub fn require_plain_profile(&self) -> Result<()> {
         // Do not answer unimplemented protection or vendor challenges as if they
         // were optional. An unsupported exchange stops before advertising formats.
-        if self.headers.keys().any(|key| authentication_header(key)) {
-            return Err(Outcome::MediaAuthentication);
+        let authentication = self
+            .headers
+            .keys()
+            .filter_map(|key| authentication_header(key))
+            .reduce(|a, b| if a == b { a } else { Authentication::Mixed });
+        if let Some(kind) = authentication {
+            return Err(Outcome::MediaAuthentication(kind));
+        }
+        if self.start.starts_with("RTSP/1.0 401 ") || self.start.starts_with("RTSP/1.0 407 ") {
+            return Err(Outcome::MediaAuthentication(Authentication::Rtsp));
         }
         for (key, value) in &self.headers {
             match key.as_str() {
@@ -176,11 +191,12 @@ pub(super) async fn read(input: &mut (impl AsyncBufRead + Unpin)) -> Result<Item
         }
         let (key, value) = text.split_once(':').ok_or(Outcome::NotWfd)?;
         let key = key.to_ascii_lowercase();
-        // Only the presence of a media authentication header is relevant to this sink.
-        let value = if authentication_header(&key) {
-            ""
-        } else {
-            value.trim()
+        // Keep only values consumed by the protocol. In particular, no authentication
+        // or unknown extension value should survive in the parsed message.
+        let value = match key.as_str() {
+            "cseq" | "content-type" | "content-length" | "public" | "require" | "session"
+            | "transport" => value.trim(),
+            _ => "",
         };
         if key.is_empty()
             || !key
@@ -268,7 +284,10 @@ mod tests {
             panic!()
         };
         assert_eq!(m.header("authmsg"), Some(""));
-        assert_eq!(m.require_plain_profile(), Err(Outcome::MediaAuthentication));
+        assert_eq!(
+            m.require_plain_profile(),
+            Err(Outcome::MediaAuthentication(Authentication::MiPlay))
+        );
         let duplicate = b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nauthMsg: test\r\nAUTHMSG: test\r\n\r\n";
         assert!(matches!(
             read(&mut &duplicate[..]).await,
@@ -325,6 +344,10 @@ mod tests {
             assert!(control(&mut reply.as_bytes()).await.is_err());
         }
         let vendor = b"RTSP/1.0 200 OK\r\nCSeq: 3\r\nX-Vendor-Challenge: unknown\r\n\r\n";
+        let Item::Control(message) = read(&mut &vendor[..]).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(message.header("x-vendor-challenge"), Some(""));
         assert!(matches!(
             control(&mut &vendor[..]).await,
             Err(Outcome::UnsupportedProfile)

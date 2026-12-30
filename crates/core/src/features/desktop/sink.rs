@@ -423,11 +423,13 @@ mod tests {
 
     #[tokio::test]
     async fn authentication_on_the_first_request_never_gets_a_plain_reply() {
-        for header in [
-            "AuthMsg",
-            "authAlgorithmTypes",
-            "AUTHKEYTYPE",
-            "WWW-Authenticate",
+        use rtsp::Authentication::{MiPlay, Mixed, Rtsp};
+        for (header, kind) in [
+            ("AuthMsg", MiPlay),
+            ("authAlgorithmTypes", MiPlay),
+            ("AUTHKEYTYPE", MiPlay),
+            ("WWW-Authenticate", Rtsp),
+            ("authMsg: test-only\r\nProxy-Authenticate", Mixed),
         ] {
             let wire = format!(
                 "OPTIONS * RTSP/1.0\r\nCSeq: 7\r\nRequire: org.wfa.wfd1.0\r\n{header}: test-only\r\n\r\n"
@@ -435,16 +437,61 @@ mod tests {
             let mut out = Vec::new();
             assert_eq!(
                 inspect(&mut wire.as_bytes(), &mut out).await,
-                Err(Outcome::MediaAuthentication)
+                Err(Outcome::MediaAuthentication(kind))
             );
             assert_eq!(
                 setup(&mut wire.as_bytes(), &mut out, Ipv4Addr::LOCALHOST)
                     .await
                     .err(),
-                Some(Outcome::MediaAuthentication)
+                Some(Outcome::MediaAuthentication(kind))
             );
             assert!(out.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn later_authentication_stops_before_the_next_step() {
+        use rtsp::Authentication::{MiPlay, Rtsp};
+        for (reply, kind) in [
+            ("RTSP/1.0 401 Unauthorized\r\nCSeq: 1\r\n\r\n", Rtsp),
+            (
+                "RTSP/1.0 407 Proxy Authentication Required\r\nCSeq: 1\r\n\r\n",
+                Rtsp,
+            ),
+            (
+                "RTSP/1.0 200 OK\r\nCSeq: 1\r\nAuthMsgAck: test-only\r\n\r\n",
+                MiPlay,
+            ),
+        ] {
+            let wire =
+                format!("OPTIONS * RTSP/1.0\r\nCSeq: 7\r\nRequire: org.wfa.wfd1.0\r\n\r\n{reply}");
+            let mut out = Vec::new();
+            assert_eq!(
+                setup(&mut wire.as_bytes(), &mut out, Ipv4Addr::LOCALHOST)
+                    .await
+                    .err(),
+                Some(Outcome::MediaAuthentication(kind))
+            );
+            let mut sent = out.as_slice();
+            control(&mut sent).await.unwrap().expect_ok(7).unwrap();
+            assert!(control(&mut sent).await.unwrap().is_options());
+            assert!(sent.is_empty());
+        }
+        let wire = String::from_utf8(dialogue(TCP).await)
+            .unwrap()
+            .replace("Transport: ", "AuthMsg: test-only\r\nTransport: ");
+        let mut out = Vec::new();
+        assert_eq!(
+            setup(
+                &mut wire.as_bytes(),
+                &mut out,
+                Ipv4Addr::new(192, 168, 1, 20)
+            )
+            .await
+            .err(),
+            Some(Outcome::MediaAuthentication(MiPlay))
+        );
+        assert!(!String::from_utf8(out).unwrap().contains("PLAY "));
     }
 
     #[tokio::test]
@@ -596,6 +643,34 @@ mod tests {
             Ok(Stop::Teardown)
         );
         assert_eq!(out, b"RTSP/1.0 200 OK\r\nCSeq: 11\r\n\r\n");
+    }
+
+    #[tokio::test]
+    async fn authentication_during_playback_stops_before_queued_video() {
+        let peer = Ipv4Addr::new(192, 168, 1, 20);
+        let wire = dialogue(TCP).await;
+        let session = setup(&mut wire.as_slice(), &mut Vec::new(), peer)
+            .await
+            .unwrap();
+        let mut data = Vec::new();
+        send(
+            &mut data,
+            GET,
+            11,
+            "Session: test\r\nAuthMsg: synthetic\r\n",
+            "",
+        )
+        .await
+        .unwrap();
+        data.extend_from_slice(b"$\x00\x00\x04data");
+        let mut input = data.as_slice();
+        let mut out = Vec::new();
+        let mut player = Vec::new();
+        assert_eq!(
+            session.receive(&mut input, &mut out, &mut player).await,
+            Err(Outcome::MediaAuthentication(rtsp::Authentication::MiPlay))
+        );
+        assert!(input.starts_with(b"$") && out.is_empty() && player.is_empty());
     }
 
     #[tokio::test]
