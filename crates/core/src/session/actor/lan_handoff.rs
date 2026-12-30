@@ -19,6 +19,15 @@ impl LanHandoff {
         }
     }
 
+    // Switching back to the LAN profile does not establish that the old session survived.
+    pub(super) fn resumed(&mut self, last_lan_rx: Option<Instant>) -> bool {
+        if matches!(self, Self::Restoring(start) if last_lan_rx.is_some_and(|rx| rx > *start)) {
+            *self = Self::Normal;
+            return true;
+        }
+        false
+    }
+
     pub(super) fn defers_idle(
         &self,
         now: Instant,
@@ -49,6 +58,22 @@ mod tests {
         assert!(!wired.defers_idle(now, start, false));
         assert!(LanHandoff::Displaced.defers_idle(now, start, true));
         assert!(!LanHandoff::Displaced.defers_idle(now, start, false));
+    }
+
+    #[test]
+    fn only_fresh_primary_traffic_reopens_desktop_after_displacement() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let mut handoff = LanHandoff::Displaced;
+        assert!(!handoff.resumed(Some(later)));
+        handoff.secondary_ended(now);
+        assert!(!handoff.resumed(None));
+        assert!(!handoff.resumed(Some(now)));
+        assert!(handoff.defers_idle(later, now, false));
+        assert!(handoff.resumed(Some(later)));
+        assert!(!handoff.resumed(Some(later)));
+        assert!(!handoff.defers_idle(later, now, false));
+        assert!(matches!(handoff, LanHandoff::Normal));
     }
 
     #[test]

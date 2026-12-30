@@ -338,6 +338,11 @@ impl PhysicalActor {
             && self.transport.is_active()
         {
             self.lan_handoff = super::LanHandoff::Displaced;
+            self.session
+                .inner
+                .cast
+                .awaiting_lan
+                .store(true, std::sync::atomic::Ordering::Release);
         }
         self.secondary = Some(secondary);
         self.upgrade = Some(PendingPhysical {

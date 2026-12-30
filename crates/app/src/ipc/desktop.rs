@@ -291,6 +291,8 @@ pub(crate) fn run(action: Check) -> Result<()> {
                 Outcome::Busy => "已有检查、文件传输或通道正在使用，请稍后再试。",
                 Outcome::Capability(Availability::Unavailable) =>
                     "未能核实当前局域网手机的身份或 CAST 服务。",
+                Outcome::Capability(Availability::RestoringLan) =>
+                    "已回到局域网会话，但尚未收到手机的新数据。请等通信恢复或重新认证后再试；本次未开始监听或申请主屏。",
                 Outcome::Capability(Availability::SwitchOff) =>
                     "请在手机上开启设备互联和妙享桌面。",
                 Outcome::Capability(Availability::Unsupported) =>

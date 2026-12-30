@@ -477,7 +477,12 @@ impl PhysicalActor {
                 .await
                 {
                     ActorLoopEvent::Tick => {
-                        if let Some(last) = self.transport.last_received()
+                        let last_lan_rx = self.transport.last_received();
+                        #[cfg(target_os = "linux")]
+                        if self.lan_handoff.resumed(last_lan_rx) {
+                            self.session.inner.cast.awaiting_lan.store(false, std::sync::atomic::Ordering::Release);
+                        }
+                        if let Some(last) = last_lan_rx
                             && last.elapsed() >= self.session.inner.options.idle_timeout
                         {
                             let pending_upgrade = self.upgrade.is_some()

@@ -40,6 +40,7 @@ pub use wfd::Greeting;
 pub enum Availability {
     #[default]
     Unavailable,
+    RestoringLan,
     SwitchOff,
     Unsupported,
     Ready,
@@ -173,6 +174,10 @@ pub fn status(session: &Session) -> Availability {
         || p2p_win::is_p2p_busy()
     {
         return Availability::Unavailable;
+    }
+    #[cfg(target_os = "linux")]
+    if session.desktop_awaiting_lan() {
+        return Availability::RestoringLan;
     }
     *session.desktop_availability().borrow()
 }

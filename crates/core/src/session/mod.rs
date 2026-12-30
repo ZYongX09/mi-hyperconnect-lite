@@ -163,6 +163,8 @@ pub struct Channel {
 }
 #[derive(Default)]
 struct CastPool {
+    #[cfg(target_os = "linux")]
+    awaiting_lan: AtomicBool,
     current: tokio::sync::Mutex<Option<Arc<CastShared>>>,
     availability: tokio::sync::watch::Sender<crate::features::desktop::Availability>,
 }

@@ -459,6 +459,11 @@ impl Session {
         self.open_channel_with_data(service, trust, platform, "")
             .await
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn desktop_awaiting_lan(&self) -> bool {
+        self.inner.cast.awaiting_lan.load(Ordering::Acquire)
+    }
+
     pub(crate) fn desktop_availability(
         &self,
     ) -> tokio::sync::watch::Receiver<crate::features::desktop::Availability> {
