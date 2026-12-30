@@ -1,4 +1,6 @@
 //! Physical actor state shared across physical, logical and SDK handling.
+#[cfg(target_os = "linux")]
+mod cast_sync;
 mod command;
 mod data;
 #[cfg(target_os = "linux")]
@@ -162,6 +164,8 @@ struct LogicalConnection {
     quick_peer_port: Option<Vec<u8>>,
     #[cfg(target_os = "linux")]
     file_lease: Option<std::fs::File>,
+    #[cfg(target_os = "linux")]
+    cast_sync: Option<super::incoming_cast::Ticket>,
     service_request_sent: bool,
     service_responded: bool,
     sdk_port: Option<u16>,
@@ -190,6 +194,8 @@ struct LogicalConnection {
 
 pub(super) struct LogicalConnectionInit {
     pub(super) physical: u8,
+    #[cfg(target_os = "linux")]
+    pub(super) cast_sync: Option<super::incoming_cast::Ticket>,
     pub(super) local: u8,
     pub(super) remote: u8,
     pub(super) full: u32,
@@ -204,9 +210,19 @@ pub(super) struct LogicalConnectionInit {
 }
 
 impl LogicalConnection {
+    fn session_networking(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.cast_sync.is_some() {
+            return false;
+        }
+        self.service == super::NETWORKING
+    }
+
     fn new(init: LogicalConnectionInit) -> Self {
         Self {
             physical: init.physical,
+            #[cfg(target_os = "linux")]
+            cast_sync: init.cast_sync,
             upgrade: UpgradeState::None,
             quick_request: init.quick_request,
             quick_peer_port: None,

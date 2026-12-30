@@ -180,13 +180,11 @@ impl PhysicalActor {
         self.network_full = self
             .connections
             .iter()
-            .find_map(|(id, c)| {
-                (c.service == crate::session::NETWORKING && c.phase == 3).then_some(*id)
-            })
+            .find_map(|(id, c)| (c.session_networking() && c.phase == 3).then_some(*id))
             .or_else(|| {
                 self.connections
                     .iter()
-                    .find_map(|(id, c)| (c.service == crate::session::NETWORKING).then_some(*id))
+                    .find_map(|(id, c)| c.session_networking().then_some(*id))
             })
             .unwrap_or(0);
     }

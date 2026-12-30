@@ -109,6 +109,12 @@ impl PhysicalActor {
             envelope.body
         };
         let body = LogicalBody::decode_inner(&clear)?;
+        #[cfg(target_os = "linux")]
+        if connection.cast_sync.is_some()
+            && !self.cast_sync_frame_allowed(connection, &body, envelope.encrypted)
+        {
+            return Ok(true);
+        }
         // Never allow pre-auth/unencrypted Sync or Auth frames to overwrite
         // routing slots (`remote`/`peer_local`) of an already-authenticated slot,
         // and reject late/mismatched pre-auth Sync slot overwrites.
@@ -196,12 +202,19 @@ impl PhysicalActor {
             return Ok(InboundConnection::Ignore);
         }
         #[cfg(target_os = "linux")]
-        if (physical_id == 1 && self.cast_owns_upgrade())
-            || (service == crate::session::CAST_SERVICE
-                && (cached == Some(1) || !self.can_accept_cast_sync(physical_id, trust, full)))
-        {
-            return Ok(InboundConnection::Ignore);
-        }
+        let cast_sync = if physical_id == 1 && self.cast_owns_upgrade() {
+            let Some(owner) = self.accept_cast_sync(&service, trust, full, cached) else {
+                return Ok(InboundConnection::Ignore);
+            };
+            Some(owner)
+        } else {
+            if service == crate::session::CAST_SERVICE
+                && (cached == Some(1) || !self.can_accept_cast_sync(physical_id, trust, full))
+            {
+                return Ok(InboundConnection::Ignore);
+            }
+            None
+        };
         if service == crate::protocol::service::CLIPBOARD_LOCAL && !self.clipboard_active {
             return Ok(InboundConnection::Ignore);
         }
@@ -240,6 +253,8 @@ impl PhysicalActor {
         let quick_request = cached.filter(|&kind| kind == 1).map(|_| sync_cache.clone());
         let connection = LogicalConnection::new(super::super::LogicalConnectionInit {
             physical: physical_id,
+            #[cfg(target_os = "linux")]
+            cast_sync,
             local,
             remote: envelope.local,
             full,
@@ -286,7 +301,7 @@ impl PhysicalActor {
         }
         self.queue_on(physical_id, &try_encode_logical_envelope(&response)?)?;
         self.connections.insert(full, connection);
-        if self.connections[&full].service == NETWORKING
+        if self.connections[&full].session_networking()
             && (self.network_full == 0 || !self.connections.contains_key(&self.network_full))
         {
             self.network_full = full;
@@ -637,6 +652,10 @@ impl PhysicalActor {
         if !connection.auth.complete() {
             return Ok(true);
         }
+        #[cfg(target_os = "linux")]
+        if connection.cast_sync.is_some() && !self.cast_sync_authenticated(connection) {
+            return Ok(false);
+        }
         if let Some(key) = &connection.auth.peer_key {
             self.cached_peer = Some(*key);
         }
@@ -826,6 +845,14 @@ impl PhysicalActor {
         // A zero or omitted `status_code` in the logical ACK means accepted;
         // any non-zero value means rejected by the peer.
         let status = status_code.unwrap_or(0);
+        #[cfg(target_os = "linux")]
+        if connection.cast_sync.is_some() {
+            if status != 0 {
+                return Ok(false);
+            }
+            self.start_cast_sync(connection)?;
+            return Ok(true);
+        }
         if status != 0 {
             ensure!(
                 encrypted && connection.auth.complete(),

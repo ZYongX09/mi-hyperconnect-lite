@@ -16,9 +16,20 @@ pub(super) struct IncomingCast {
     full: Option<u32>,
     accepted: Option<LinkKind>,
     offered: bool,
+    sync_failed: bool,
 }
 
 impl IncomingCast {
+    pub(super) fn sync_owner(&self) -> Option<(&Ticket, u32)> {
+        let full = self.full?;
+        (self.request.policy == Policy::AllowDirect
+            && self.request.live()
+            && !self.sync_failed
+            && self.offered
+            && self.owns_direct(full))
+        .then_some((&self.request.ticket, full))
+    }
+
     fn owns_direct(&self, full: u32) -> bool {
         self.request.policy != Policy::Lan
             && self.full == Some(full)
@@ -83,6 +94,7 @@ impl PhysicalActor {
             full: None,
             accepted: None,
             offered: false,
+            sync_failed: false,
         });
         true
     }
@@ -117,6 +129,9 @@ impl PhysicalActor {
         query: Option<&[u8]>,
     ) -> bool {
         use crate::protocol::service::{MISHARE_TRANSFER, PC_MISHARE_TRANSFER};
+        if c.cast_sync.is_some() {
+            return self.admit_cast_sync_request(c, request, query);
+        }
         match c.service.as_str() {
             PC_MISHARE_TRANSFER | MISHARE_TRANSFER => {
                 if c.file_lease.is_none() {
@@ -279,6 +294,13 @@ impl PhysicalActor {
         slot.request.notify(notice);
     }
 
+    pub(super) fn stop_unverified_cast(&mut self) {
+        if let Some(slot) = self.incoming_cast.as_mut() {
+            slot.sync_failed = true;
+            slot.request.notify(Notice::Failed(Outcome::ChannelClosed));
+        }
+    }
+
     pub(super) fn report_cast_association_failure(&self, full: u32) {
         if let Some(slot) = self
             .incoming_cast
@@ -330,6 +352,7 @@ impl PhysicalActor {
             return;
         };
         if !slot.request.live()
+            || slot.sync_failed
             || self.closing.is_some()
             || slot
                 .full
@@ -368,6 +391,7 @@ impl PhysicalActor {
                 let _ = self.queue_on(c.physical, &close_frame(&c));
             }
         }
+        self.close_cast_sync(ticket);
         if owned_direct
             && self.secondary_ready
             && self.upgrade.is_none()
@@ -398,6 +422,28 @@ mod tests {
             (0, TRUST_PAIR, 2, Some(1)),
         ] {
             assert!(!eligible_sync(physical, trust, id, existing));
+        }
+    }
+
+    #[test]
+    fn device_sync_requires_the_live_direct_waiter_and_its_offer() {
+        for policy in [Policy::Lan, Policy::InspectGroup, Policy::AllowDirect] {
+            let (request, listener) = crate::session::incoming_cast::pair(policy);
+            let mut slot = IncomingCast {
+                request,
+                full: Some(9),
+                accepted: Some(LinkKind::Direct),
+                offered: false,
+                sync_failed: false,
+            };
+            assert!(slot.sync_owner().is_none());
+            slot.offered = true;
+            assert_eq!(slot.sync_owner().is_some(), policy == Policy::AllowDirect);
+            slot.accepted = Some(LinkKind::Lan);
+            assert!(slot.sync_owner().is_none());
+            slot.accepted = Some(LinkKind::Direct);
+            drop(listener);
+            assert!(slot.sync_owner().is_none());
         }
     }
 

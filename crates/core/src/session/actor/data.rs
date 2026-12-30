@@ -192,6 +192,10 @@ impl PhysicalActor {
             if candidate.physical != physical_id {
                 continue;
             }
+            #[cfg(target_os = "linux")]
+            if candidate.cast_sync.is_some() && frame.kind != DataKind::Networking {
+                continue;
+            }
             let clear = if should_accept_data_frame(frame.encrypted, candidate.auth.complete()) {
                 match candidate.auth.decrypt(&frame.payload) {
                     Ok(clear) => clear,
@@ -298,6 +302,10 @@ impl PhysicalActor {
                 c.service
             );
             return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if c.cast_sync.is_some() {
+            return self.receive_cast_sync(c, clear, from_encrypted_frame);
         }
         if c.service == NETWORKING {
             let payload = match NetworkingPayload::decode(clear) {

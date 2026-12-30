@@ -128,7 +128,7 @@ pub(crate) struct Listener {
     notices: mpsc::Receiver<Notice>,
 }
 
-fn pair(policy: Policy) -> (Request, Listener) {
+pub(super) fn pair(policy: Policy) -> (Request, Listener) {
     let (tx, rx) = mpsc::channel(4);
     let ticket = Ticket(Arc::new(()));
     (

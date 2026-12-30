@@ -216,6 +216,8 @@ impl PhysicalActor {
             full,
             LogicalConnection::new(super::LogicalConnectionInit {
                 physical,
+                #[cfg(target_os = "linux")]
+                cast_sync: None,
                 local,
                 remote: 0,
                 full,
