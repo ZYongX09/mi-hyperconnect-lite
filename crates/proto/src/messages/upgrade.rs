@@ -49,6 +49,41 @@ impl UpgradeOffer {
         Self::from_frame(pb::LinkUpgradeFrame::decode(data)?)
     }
 
+    /// Only an authenticated CAST group offer may use this profile. Its MAC hint
+    /// is not the peer identity: the new physical link must still authenticate.
+    pub fn check_desktop_group(&self) -> std::result::Result<(), DirectRejection> {
+        use DirectRejection::*;
+        if !self.medium.is_p2p() {
+            return Err(OfferMedium);
+        }
+        if self.role_pair.is_some_and(|role| u64::from(role) != GC_GO) {
+            return Err(SelectedRole);
+        }
+        let wifi = &self.wifi;
+        if !wifi.kcp_ip.is_private() {
+            return Err(EndpointAddress);
+        }
+        if wifi.kcp_port == 0 {
+            return Err(EndpointPort);
+        }
+        if !wifi.ssid.starts_with("DIRECT-")
+            || wifi.ssid.len() > 32
+            || wifi.ssid.chars().any(char::is_control)
+        {
+            return Err(GroupName);
+        }
+        let psk = &wifi.password;
+        if !((8..=63).contains(&psk.len()) && !psk.chars().any(char::is_control)
+            || psk.len() == 64 && psk.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(GroupSecurity);
+        }
+        if !wifi.server_mac.is_empty() && !group_address(&wifi.server_mac) {
+            return Err(ServerAddress);
+        }
+        Ok(())
+    }
+
     fn from_frame(frame: pb::LinkUpgradeFrame) -> Result<Option<Self>> {
         if frame.upgrade_type() != UpgradeFrameKind::ServerAvailable as u64 {
             return Ok(None);
@@ -187,7 +222,34 @@ pub enum DirectRejection {
     OfferFrame,
     OfferMedium,
     SelectedRole,
-    GroupInfo,
+    WifiConfig,
+    WifiAware,
+    MissingEndpoint,
+    EndpointAddress,
+    EndpointPort,
+    GroupName,
+    GroupSecurity,
+    ServerAddress,
+}
+
+fn group_address(mac: &str) -> bool {
+    let mut octets = [0; 6];
+    let raw = mac.as_bytes();
+    let mut compact = [0; 12];
+    let digits = match raw.len() {
+        12 => raw,
+        17 if matches!(raw[2], b':' | b'-') => {
+            for (i, chunk) in raw.chunks(3).enumerate() {
+                if chunk.len() == 3 && chunk[2] != raw[2] {
+                    return false;
+                }
+                compact[2 * i..2 * i + 2].copy_from_slice(&chunk[..2]);
+            }
+            &compact
+        }
+        _ => return false,
+    };
+    hex::decode_to_slice(digits, &mut octets).is_ok() && octets != [0; 6] && octets[0] & 1 == 0
 }
 
 fn compatible_medium(roles: &pb::P2pRolePairs) -> bool {
@@ -262,10 +324,13 @@ pub fn phone_go_offer(data: &[u8]) -> std::result::Result<UpgradeOffer, DirectRe
     {
         return Err(OfferFrame);
     }
-    let available = frame.server_available.as_ref().ok_or(OfferFrame)?;
-    let config = available.config.as_ref().ok_or(OfferMedium)?;
+    let available = frame.server_available.ok_or(OfferFrame)?;
+    let config = available.config.ok_or(OfferMedium)?;
     if config.medium() != UpgradeMedium::P2p.value() || config.lan_kcp.is_some() {
         return Err(OfferMedium);
+    }
+    if config.wifi_aware.is_some() {
+        return Err(WifiAware);
     }
     // Unlike a query, an explicit selection cannot contain alternatives.
     if let Some(roles) = &available.roles
@@ -274,12 +339,40 @@ pub fn phone_go_offer(data: &[u8]) -> std::result::Result<UpgradeOffer, DirectRe
     {
         return Err(SelectedRole);
     }
-    if available.server_id().is_empty() || config.wifi.is_none() {
-        return Err(GroupInfo);
+    let wifi = config.wifi.ok_or(WifiConfig)?;
+    let endpoint = wifi.kcp.ok_or(MissingEndpoint)?;
+    let kcp_ip = endpoint
+        .ip()
+        .parse::<Ipv4Addr>()
+        .map_err(|_| EndpointAddress)?;
+    if !kcp_ip.is_private() {
+        return Err(EndpointAddress);
     }
-    UpgradeOffer::from_frame(frame)
-        .map_err(|_| GroupInfo)?
-        .ok_or(OfferFrame)
+    let kcp_port = u16::try_from(endpoint.port())
+        .ok()
+        .filter(|p| *p != 0)
+        .ok_or(EndpointPort)?;
+    // Linux uses DHCP. A static client hint is not a substitute for the phone endpoint.
+    let client_ip = wifi
+        .client_ip
+        .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+        .filter(Ipv4Addr::is_private);
+    let offer = UpgradeOffer {
+        server_id: available.server_id.unwrap_or_default(),
+        medium: UpgradeMedium::P2p,
+        role_pair: available.roles.map(|_| GC_GO as u32),
+        wifi: WifiInfo {
+            ssid: wifi.ssid.unwrap_or_default(),
+            password: wifi.password.unwrap_or_default(),
+            channel: wifi.channel.unwrap_or_default(),
+            kcp_ip,
+            kcp_port,
+            client_ip,
+            server_mac: wifi.server_mac.unwrap_or_default(),
+        },
+    };
+    offer.check_desktop_group()?;
+    Ok(offer)
 }
 
 fn client_config(address: &str, medium: UpgradeMedium) -> pb::ClientConfig {
@@ -350,11 +443,29 @@ pub fn introduction(
     address: &str,
     medium: UpgradeMedium,
 ) -> Vec<u8> {
+    encode_introduction(device_id, Some(server_id), address, medium)
+}
+
+pub fn desktop_introduction(device_id: &[u8], server_id: &[u8], address: &str) -> Vec<u8> {
+    encode_introduction(
+        device_id,
+        (!server_id.is_empty()).then_some(server_id),
+        address,
+        UpgradeMedium::P2p,
+    )
+}
+
+fn encode_introduction(
+    device_id: &[u8],
+    server_id: Option<&[u8]>,
+    address: &str,
+    medium: UpgradeMedium,
+) -> Vec<u8> {
     pb::LinkUpgradeFrame {
         upgrade_type: Some(UpgradeFrameKind::ClientIntroduction as u64),
         client_introduction: Some(pb::ClientIntroduction {
             device_id: Some(device_id.to_vec()),
-            server_id: Some(server_id.to_vec()),
+            server_id: server_id.map(<[u8]>::to_vec),
             version: Some(1),
             address: Some(address.to_owned()),
             config: Some(client_config(address, medium)),
@@ -507,9 +618,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn desktop_offer_does_not_accept_lan_or_conflicting_roles() {
-        let mut frame = pb::LinkUpgradeFrame {
+    fn group_offer() -> pb::LinkUpgradeFrame {
+        pb::LinkUpgradeFrame {
             upgrade_type: Some(1),
             server_available: Some(pb::ServerAvailable {
                 roles: phone_query().server_query.unwrap().roles,
@@ -530,7 +640,155 @@ mod tests {
                 }),
             }),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn minimal_wire_group_needs_the_kcp_submessage_not_an_address_hint() {
+        // Independent of prost's encoder. The network, endpoint and port are synthetic.
+        let mut wire = vec![8, 1, 18, 47, 10, 45, 8, 32, 42, 41, 10, 8];
+        wire.extend_from_slice(b"DIRECT-x");
+        wire.extend_from_slice(&[18, 9]);
+        wire.extend_from_slice(b"test-only");
+        wire.extend_from_slice(&[40, 6, 66, 16, 10, 11]);
+        wire.extend_from_slice(b"10.20.30.40");
+        wire.extend_from_slice(&[16, 185, 96]);
+        let offer = phone_go_offer(&wire).unwrap();
+        assert_eq!(offer.wifi.kcp_ip, Ipv4Addr::new(10, 20, 30, 40));
+        assert_eq!(offer.wifi.kcp_port, 12345);
+        assert!(offer.server_id.is_empty() && offer.wifi.server_mac.is_empty());
+        assert_eq!(offer.wifi.client_ip, None);
+        wire[33] = 58;
+        assert_eq!(
+            phone_go_offer(&wire).err(),
+            Some(DirectRejection::MissingEndpoint)
+        );
+    }
+
+    #[test]
+    fn desktop_omits_absent_server_id_without_losing_the_local_identity() {
+        let decode = |bytes: Vec<u8>| {
+            pb::LinkUpgradeFrame::decode(bytes.as_slice())
+                .unwrap()
+                .client_introduction
+                .unwrap()
         };
+        let desktop = decode(desktop_introduction(b"local", &[], ""));
+        assert_eq!(desktop.device_id(), b"local");
+        assert_eq!(desktop.server_id, None);
+        assert_eq!(desktop.config.unwrap().medium(), 32);
+        assert_eq!(
+            decode(desktop_introduction(b"local", b"group", "")).server_id(),
+            b"group"
+        );
+        assert_eq!(
+            decode(introduction(b"local", &[], "", UpgradeMedium::P2p)).server_id,
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn desktop_group_hints_are_optional_without_relaxing_file_transfer() {
+        for mac in [
+            None,
+            Some(""),
+            Some("020000000001"),
+            Some("02-00-00-00-00-01"),
+        ] {
+            let mut frame = group_offer();
+            let a = frame.server_available.as_mut().unwrap();
+            a.server_id = None;
+            let wifi = a.config.as_mut().unwrap().wifi.as_mut().unwrap();
+            wifi.server_mac = mac.map(str::to_owned);
+            wifi.client_ip = Some("not-a-static-address".into());
+            let wire = frame.encode_to_vec();
+            let offer = phone_go_offer(&wire).unwrap();
+            assert!(offer.server_id.is_empty());
+            assert!(offer.wifi.client_ip.is_none());
+            assert!(UpgradeOffer::decode(&wire).is_err());
+        }
+        let mut frame = group_offer();
+        let wifi = frame
+            .server_available
+            .as_mut()
+            .unwrap()
+            .config
+            .as_mut()
+            .unwrap()
+            .wifi
+            .as_mut()
+            .unwrap();
+        wifi.server_mac = None;
+        let wire = frame.encode_to_vec();
+        assert!(UpgradeOffer::decode(&wire).is_err());
+        assert!(phone_go_offer(&wire).is_ok());
+    }
+
+    #[test]
+    fn group_errors_are_specific_before_any_network_operation() {
+        use DirectRejection::*;
+        for (case, expected) in [
+            WifiConfig,
+            WifiAware,
+            MissingEndpoint,
+            EndpointAddress,
+            EndpointAddress,
+            EndpointPort,
+            EndpointPort,
+            GroupName,
+            GroupSecurity,
+            ServerAddress,
+            ServerAddress,
+            ServerAddress,
+            GroupSecurity,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut frame = group_offer();
+            let config = frame
+                .server_available
+                .as_mut()
+                .unwrap()
+                .config
+                .as_mut()
+                .unwrap();
+            let wifi = config.wifi.as_mut().unwrap();
+            match case {
+                0 => config.wifi = None,
+                1 => config.wifi_aware = Some(Vec::new()),
+                2 => wifi.kcp = None,
+                3 => wifi.kcp.as_mut().unwrap().ip = None,
+                4 => wifi.kcp.as_mut().unwrap().ip = Some(Ipv4Addr::LOCALHOST.to_string()),
+                5 => wifi.kcp.as_mut().unwrap().port = Some(0),
+                6 => wifi.kcp.as_mut().unwrap().port = Some(65536),
+                7 => wifi.ssid = Some("home".into()),
+                8 => wifi.password = None,
+                9 => wifi.server_mac = Some("00-00-00-00-00-00".into()),
+                10 => wifi.server_mac = Some("01-00-00-00-00-01".into()),
+                11 => wifi.server_mac = Some("02-00:00-00-00-01".into()),
+                _ => wifi.password = Some("x".repeat(64)),
+            }
+            assert_eq!(phone_go_offer(&frame.encode_to_vec()).err(), Some(expected));
+        }
+        let mut frame = group_offer();
+        let wifi = frame
+            .server_available
+            .as_mut()
+            .unwrap()
+            .config
+            .as_mut()
+            .unwrap()
+            .wifi
+            .as_mut()
+            .unwrap();
+        wifi.password = Some("a".repeat(64));
+        assert!(phone_go_offer(&frame.encode_to_vec()).is_ok());
+    }
+
+    #[test]
+    fn desktop_offer_does_not_accept_lan_or_conflicting_roles() {
+        let mut frame = group_offer();
         let result = |msg: &pb::LinkUpgradeFrame| {
             phone_go_offer(&msg.encode_to_vec()).map(|offer| offer.role_pair)
         };
@@ -548,7 +806,7 @@ mod tests {
         assert_eq!(result(&ambiguous), Err(DirectRejection::SelectedRole));
         let mut missing = frame.clone();
         missing.server_available.as_mut().unwrap().server_id = None;
-        assert_eq!(result(&missing), Err(DirectRejection::GroupInfo));
+        assert_eq!(result(&missing), Ok(Some(1)));
         frame.server_available.as_mut().unwrap().roles = Some(gc_only_role_frame());
         assert_eq!(result(&frame), Err(DirectRejection::SelectedRole));
         frame.server_available.as_mut().unwrap().roles = None;

@@ -198,6 +198,7 @@ Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-rende
 - `mi-hyperconnect --status`：`LAN devices` 是本次最多 3 秒的 mDNS 发现结果，`Daemon peers` 是同一账号后台的已认证连接数。若前者为 0、后者为 1，表示本次没搜到新应答，但已有连接仍可用。后台未运行、账号不匹配或无法读取时显示 `unavailable`，不会启动或重启后台。发送窗口会合并仍在线的已认证会话与附近设备；打开窗口自动刷新，连续点击合并为一次查询，不阻塞收件或退出。
 - `mi-hyperconnect --desktop-trial`（Linux 实验性）：临时启动互联后台，不接管现有后台、不改自启动、不申请屏幕。试用另一个构建时请先结束传输并退出原后台。
 - `mi-hyperconnect --desktop-check listen` / `receive`（Linux 实验性）：等手机发起一次新请求，分别为只诊断和尝试显示主屏，不主动开屏或切换 Wi-Fi。
+- `mi-hyperconnect --desktop-check inspect-group`：请手机发起一次妙享桌面并创建临时组，只在现有 LAN 上检查建组通知。电脑不扫描、不切网、不请求画面。
 - `mi-hyperconnect --desktop-check listen-direct` / `receive-direct`：仅本次允许加入已认证手机创建的 Wi-Fi Direct 临时网络，分别为只诊断和尝试显示。**单网卡可能暂时断网**，请先结束互传，退出后等待原网络恢复。未通过真机直连验收。
 - `mi-hyperconnect --desktop-check status`（Linux 实验性）：只读查询唯一已认证手机的妙享桌面能力。`probe`、`inspect` 和 `view` 都会真实申请主屏；分别用于检查 WFD 首包、查看匿名能力查询、使用可选播放器接收单连接 TCP 交织视频。主屏附加参数非空时，诊断只读首包且不回复，观看命令不连接媒体端口。**仅通过合成视频环回，尚未真机验收。** 构建方法和限制见[妙享桌面](docs/shared-desktop.md)。
 - `mi-hyperconnect --ble-scan <秒数>`：扫描附近小米 Lyra 蓝牙（BLE）广播设备（Windows）

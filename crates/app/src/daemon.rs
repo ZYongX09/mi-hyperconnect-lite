@@ -3128,7 +3128,7 @@ where
                                 }
                                 #[cfg(target_os = "linux")]
                                 DaemonCommand::DesktopCheck { check, reply } => {
-                                    if check.allows_direct() && active_send_aborts.iter().any(|(_, handle)| !handle.is_finished()) {
+                                    if check.reserves_transfer() && active_send_aborts.iter().any(|(_, handle)| !handle.is_finished()) {
                                         let _ = reply.try_send(mi_core::features::desktop::Outcome::Busy);
                                         continue;
                                     }

@@ -262,6 +262,8 @@ message MediumConfig {
   optional uint64 medium = 1;
   optional KcpEndpoint lan_kcp = 4;
   optional WifiGroupConfig wifi = 5;
+  // Separate bearer; never decode it as a Wi-Fi Direct group.
+  optional bytes wifi_aware = 6;
 }
 
 message P2pRolePairInfo {

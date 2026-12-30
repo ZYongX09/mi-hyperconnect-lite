@@ -1,9 +1,9 @@
 //! A desktop handoff owns the Wi-Fi lease until the CAST channel has been retired.
 use super::{
     Channel, DEFAULT_P2P_JOIN_TIMEOUT, Direct, LinkKind, Outcome, Session, UpgradeOffer, attach,
-    detect_wlan, on_link, prepare_activation, valid_mac, validate_offer,
+    detect_wlan, on_link, prepare_activation,
 };
-use crate::{protocol::messages::upgrade::DirectRejection, session::SessionState};
+use crate::session::SessionState;
 use std::{fs::File, net::Ipv4Addr, sync::Arc, time::Duration};
 use tokio::{
     sync::oneshot,
@@ -168,14 +168,7 @@ impl CastLink {
 }
 
 pub(super) fn check_offer(offer: &UpgradeOffer) -> Result<(), Outcome> {
-    if !offer.medium.is_p2p()
-        || offer.server_id.is_empty()
-        || !valid_mac(&offer.wifi.server_mac)
-        || validate_offer(&offer.wifi).is_err()
-    {
-        return Err(Outcome::DirectRejected(DirectRejection::GroupInfo));
-    }
-    Ok(())
+    offer.check_desktop_group().map_err(Outcome::DirectRejected)
 }
 
 #[cfg(test)]

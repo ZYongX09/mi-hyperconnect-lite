@@ -15,10 +15,11 @@ use crate::{
 use std::{fs::File, net::Ipv4Addr, sync::Arc, time::Duration};
 use tokio::time::timeout;
 
-#[derive(Clone, Copy)]
-pub(super) enum Policy {
-    Lan,
-    AllowDirect,
+pub(super) use crate::session::incoming_cast::Policy;
+
+/// Negotiate one group offer on the current authenticated LAN without joining it.
+pub async fn inspect_group(session: &Session, cancelled: impl Future<Output = ()>) -> Outcome {
+    receive_once(session, cancelled, false, Policy::InspectGroup).await
 }
 
 pub async fn receive(
@@ -89,8 +90,18 @@ impl Receiver {
             _ => return Err(Outcome::ChannelClosed),
         };
         if kind == LinkKind::Direct {
-            let exclusive = self.exclusive.clone().ok_or(Outcome::DirectRequired)?;
             let (direct, offer) = match timeout(Duration::from_secs(10), listener.next()).await {
+                Ok(Some(Notice::GroupChecked {
+                    server_id,
+                    group_address,
+                    static_hint,
+                })) => {
+                    return Err(Outcome::GroupChecked {
+                        server_id_present: server_id,
+                        group_address_present: group_address,
+                        static_hint,
+                    });
+                }
                 Ok(Some(Notice::Offer(direct, offer))) => (direct, offer),
                 Ok(Some(Notice::Failed(e))) => return Err(e),
                 Ok(None) => return Err(Outcome::ChannelClosed),
@@ -99,6 +110,7 @@ impl Receiver {
             if !self.valid(session) {
                 return Err(Outcome::ChannelClosed);
             }
+            let exclusive = self.exclusive.clone().ok_or(Outcome::DirectRequired)?;
             let link =
                 self.link
                     .insert(CastLink::start(session.clone(), direct, *offer, exclusive));
@@ -166,7 +178,7 @@ pub(super) async fn run(
         return Outcome::Capability(available);
     }
     let allow_direct = matches!(policy, Policy::AllowDirect);
-    let exclusive = if allow_direct {
+    let reservation = if policy != Policy::Lan {
         match desktop_lease() {
             Ok(lease) => Some(Arc::new(lease)),
             Err(e) => return e,
@@ -176,7 +188,12 @@ pub(super) async fn run(
     };
     let mut receiver = Receiver {
         lan: (session.local_ip(), session.peer_ip()),
-        exclusive,
+        // The notification-only policy never holds the capability to start CastLink.
+        exclusive: if allow_direct {
+            reservation.clone()
+        } else {
+            None
+        },
         link: None,
         route: None,
     };
@@ -202,7 +219,7 @@ pub(super) async fn run(
     let mut listener = tokio::select! {
         biased;
         result = &mut stop => return result,
-        armed = Listener::arm(session, allow_direct) => match armed {
+        armed = Listener::arm(session, policy) => match armed {
             Ok(listener) => listener,
             Err(e) => return e,
         },
@@ -217,6 +234,7 @@ pub(super) async fn run(
         result = &mut stop => result,
         result = async {
             let channel = match receiver.wait_channel(session, &mut listener).await {
+                Ok(_) if policy == Policy::InspectGroup => return Outcome::InvalidResponse,
                 Ok(channel) => channel,
                 Err(e) => return e,
             };

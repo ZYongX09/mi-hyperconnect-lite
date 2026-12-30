@@ -280,12 +280,10 @@ impl PhysicalActor {
                 );
                 tracing::debug!(
                     target: "session",
-                    "[session] LinkUpgrade ServerAvailable details full={full} ssid={:?} client_ip={:?} server_mac={:?} kcp={:?} lan_kcp={:?}",
-                    wifi.and_then(|w| w.ssid.as_deref()),
-                    wifi.and_then(|w| w.client_ip.as_deref()),
-                    wifi.and_then(|w| w.server_mac.as_deref()),
-                    wifi.and_then(|w| w.kcp.as_ref()).map(|k| (k.ip.as_deref(), k.port)),
-                    lan_kcp.map(|k| (k.ip.as_deref(), k.port)),
+                    "[session] LinkUpgrade ServerAvailable has_kcp={} has_static_hint={} has_group_address={}",
+                    wifi.is_some_and(|w| w.kcp.is_some()),
+                    wifi.is_some_and(|w| !w.client_ip().is_empty()),
+                    wifi.is_some_and(|w| !w.server_mac().is_empty()),
                 );
             } else {
                 tracing::info!(

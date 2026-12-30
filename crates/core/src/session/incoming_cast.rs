@@ -68,8 +68,20 @@ impl Direct {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Policy {
+    Lan,
+    InspectGroup,
+    AllowDirect,
+}
+
 pub(crate) enum Notice {
     Accepted(LinkKind),
+    GroupChecked {
+        server_id: bool,
+        group_address: bool,
+        static_hint: bool,
+    },
     Offer(Direct, Box<UpgradeOffer>),
     Ready(Channel),
     Failed(Outcome),
@@ -77,11 +89,31 @@ pub(crate) enum Notice {
 
 pub(super) struct Request {
     pub ticket: Ticket,
-    pub allow_direct: bool,
+    pub policy: Policy,
     notices: mpsc::Sender<Notice>,
 }
 
 impl Request {
+    pub fn group_notice(&self, full: u32, local: u8, remote: u8, offer: UpgradeOffer) -> Notice {
+        match self.policy {
+            Policy::Lan => Notice::Failed(Outcome::DirectRequired),
+            Policy::InspectGroup => Notice::GroupChecked {
+                server_id: !offer.server_id.is_empty(),
+                group_address: !offer.wifi.server_mac.is_empty(),
+                static_hint: offer.wifi.client_ip.is_some(),
+            },
+            Policy::AllowDirect => Notice::Offer(
+                Direct {
+                    ticket: self.ticket.clone(),
+                    full,
+                    local,
+                    remote,
+                },
+                Box::new(offer),
+            ),
+        }
+    }
+
     pub fn live(&self) -> bool {
         !self.notices.is_closed()
     }
@@ -96,13 +128,13 @@ pub(crate) struct Listener {
     notices: mpsc::Receiver<Notice>,
 }
 
-fn pair(allow_direct: bool) -> (Request, Listener) {
+fn pair(policy: Policy) -> (Request, Listener) {
     let (tx, rx) = mpsc::channel(4);
     let ticket = Ticket(Arc::new(()));
     (
         Request {
             ticket: ticket.clone(),
-            allow_direct,
+            policy,
             notices: tx,
         },
         Listener {
@@ -113,8 +145,8 @@ fn pair(allow_direct: bool) -> (Request, Listener) {
 }
 
 impl Listener {
-    pub async fn arm(session: &Session, allow_direct: bool) -> Result<Self, Outcome> {
-        let (request, listener) = pair(allow_direct);
+    pub async fn arm(session: &Session, policy: Policy) -> Result<Self, Outcome> {
+        let (request, listener) = pair(policy);
         let (reply, ack) = oneshot::channel();
         session
             .inner
@@ -171,14 +203,52 @@ mod tests {
         std::fs::remove_dir(dir).unwrap();
     }
 
+    #[test]
+    fn only_join_permission_can_issue_a_direct_ticket_and_group_data() {
+        use crate::protocol::messages::upgrade::{UpgradeMedium, WifiInfo};
+        let offer = || UpgradeOffer {
+            server_id: Vec::new(),
+            medium: UpgradeMedium::P2p,
+            role_pair: Some(1),
+            wifi: WifiInfo {
+                ssid: "DIRECT-test".into(),
+                password: "test-only".into(),
+                channel: 6,
+                kcp_ip: std::net::Ipv4Addr::new(192, 168, 49, 1),
+                kcp_port: 12345,
+                client_ip: None,
+                server_mac: String::new(),
+            },
+        };
+        for policy in [Policy::Lan, Policy::InspectGroup, Policy::AllowDirect] {
+            let (request, listener) = pair(policy);
+            let notice = request.group_notice(1, 2, 3, offer());
+            match (policy, notice) {
+                (Policy::Lan, Notice::Failed(Outcome::DirectRequired)) => {}
+                (
+                    Policy::InspectGroup,
+                    Notice::GroupChecked {
+                        server_id: false,
+                        group_address: false,
+                        static_hint: false,
+                    },
+                ) => {}
+                (Policy::AllowDirect, Notice::Offer(direct, _)) => {
+                    assert!(direct.ticket.same(&listener.ticket))
+                }
+                _ => panic!("wrong notice for {policy:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn cancellation_cannot_deliver_to_the_next_waiter() {
-        let (first, listener) = pair(true);
-        assert!(first.allow_direct && first.ticket.same(&listener.ticket));
+        let (first, listener) = pair(Policy::AllowDirect);
+        assert!(first.policy == Policy::AllowDirect && first.ticket.same(&listener.ticket));
         let old = listener.ticket.clone();
         drop(listener);
-        let (second, mut listener) = pair(false);
-        assert!(!second.allow_direct && !second.ticket.same(&old));
+        let (second, mut listener) = pair(Policy::Lan);
+        assert!(second.policy == Policy::Lan && !second.ticket.same(&old));
         assert!(!first.live());
         assert!(!first.notify(Notice::Accepted(LinkKind::Direct)));
         assert!(second.notify(Notice::Failed(Outcome::DirectRequired)));

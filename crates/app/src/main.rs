@@ -140,6 +140,7 @@ fn desktop_checks_are_explicit_and_cannot_run_in_preview() {
         "view",
         "listen",
         "receive",
+        "inspect-group",
         "listen-direct",
         "receive-direct",
     ] {
@@ -178,6 +179,7 @@ fn desktop_trial_is_linux_only_and_cannot_request_a_screen() {
         "--desktop-check=view",
         "--desktop-check=listen",
         "--desktop-check=receive",
+        "--desktop-check=inspect-group",
         "--desktop-check=listen-direct",
         "--desktop-check=receive-direct",
     ] {

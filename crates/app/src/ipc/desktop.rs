@@ -34,7 +34,16 @@ fn direct_rejection(reason: DirectRejection) -> &'static str {
         DirectRejection::SelectedRole => {
             "已收到建组通知，但手机选定的角色与电脑仅作 GC 的声明不匹配。未切网。"
         }
-        DirectRejection::GroupInfo => "已收到建组通知，但临时网络或连接信息不完整或无效。未切网。",
+        DirectRejection::WifiConfig => "已收到建组通知，但没有 Wi-Fi Direct 组配置。未切网。",
+        DirectRejection::WifiAware => {
+            "建组通知包含 Wi-Fi Aware 配置，不能当作普通 Wi-Fi Direct。未切网。"
+        }
+        DirectRejection::MissingEndpoint => "建组通知没有提供 KCP 服务端点。未切网。",
+        DirectRejection::EndpointAddress => "建组通知的 KCP 地址不是可用的私网 IPv4。未切网。",
+        DirectRejection::EndpointPort => "建组通知的 KCP 端口缺失或超出范围。未切网。",
+        DirectRejection::GroupName => "建组通知未提供有效的 DIRECT- 临时网络名称。未切网。",
+        DirectRejection::GroupSecurity => "建组通知的临时网络安全配置不符合 WPA2 要求。未切网。",
+        DirectRejection::ServerAddress => "建组通知附带的服务端无线地址格式无效。未切网。",
     }
 }
 
@@ -53,6 +62,8 @@ pub(crate) enum Check {
     Listen,
     /// Receive one new phone-initiated main screen on the current LAN.
     Receive,
+    /// Ask the initiating phone for one group offer; do not scan, join, or request media.
+    InspectGroup,
     /// Allow one phone-initiated Wi-Fi Direct handoff for inspection; may disconnect Wi-Fi.
     ListenDirect,
     /// Allow one phone-initiated Wi-Fi Direct handoff and display; may disconnect Wi-Fi.
@@ -62,6 +73,10 @@ pub(crate) enum Check {
 impl Check {
     pub(crate) fn allows_direct(self) -> bool {
         matches!(self, Self::ListenDirect | Self::ReceiveDirect)
+    }
+
+    pub(crate) fn reserves_transfer(self) -> bool {
+        self == Self::InspectGroup || self.allows_direct()
     }
 }
 
@@ -89,6 +104,7 @@ pub(super) async fn serve(
     let mut extra = [0u8];
     let budget = match check {
         Check::View | Check::Receive | Check::ReceiveDirect => 1920,
+        Check::InspectGroup => 90,
         Check::ListenDirect => 180,
         Check::Listen => 140,
         Check::Inspect => 65,
@@ -118,6 +134,7 @@ fn request(ep: &IpcEndpoint, action: Check) -> Result<Outcome> {
         Check::Probe => 60,
         Check::Inspect => 70,
         Check::View | Check::Receive | Check::ReceiveDirect => 1930,
+        Check::InspectGroup => 100,
         Check::ListenDirect => 190,
         Check::Listen => 150,
     };
@@ -162,6 +179,11 @@ pub(crate) fn run(action: Check) -> Result<()> {
             }
         );
     }
+    if action == Check::InspectGroup {
+        println!(
+            "请在手机上发起一次妙享桌面。手机可能临时建组；电脑仅检查建组通知，不扫描、不切换 Wi-Fi、不请求画面。"
+        );
+    }
     if action.allows_direct() {
         println!(
             "本次允许手机发起 Wi-Fi Direct，可能暂时断网。{}请在手机上发起一次妙享桌面。结束后请等原 Wi-Fi 恢复，不要强行停止后台。",
@@ -174,8 +196,26 @@ pub(crate) fn run(action: Check) -> Result<()> {
     }
     let result = request(&ep, action)?;
     match result {
+        Outcome::DirectRequired if action == Check::Listen => {
+            println!(
+                "手机请求了 Wi-Fi Direct，普通 GC/GO 角色匹配。当前命令不允许切网；可用 inspect-group 检查一次建组通知。"
+            );
+        }
         Outcome::Capability(Availability::Ready) if action == Check::Status => {
             println!("手机已声明妙享桌面能力并开启开关；未申请投屏，未验证手机授权。")
+        }
+        Outcome::GroupChecked {
+            server_id_present,
+            group_address_present,
+            static_hint,
+        } if action == Check::InspectGroup => {
+            let present = |v| if v { "有" } else { "无" };
+            println!(
+                "手机建组通知校验通过。组标识：{}；无线地址：{}；可用静态地址提示：{}。电脑未扫描、未切网、未连接媒体。",
+                present(server_id_present),
+                present(group_address_present),
+                present(static_hint)
+            );
         }
         Outcome::WfdOptions {
             media_parameters,
@@ -252,6 +292,8 @@ pub(crate) fn run(action: Check) -> Result<()> {
                 Outcome::NoIncoming =>
                     "60 秒内没有收到新的手机妙享桌面请求。请先等待，再在手机上发起。",
                 Outcome::AssociationFailed => "手机已请求 CAST，但 SDK 关联没有完成，未开始播放。",
+                Outcome::GroupNotRequested =>
+                    "手机本次只请求了局域网连接，没有 Direct 建组通知。未切网、未接收画面。",
                 Outcome::DirectRequired =>
                     "手机请求了 Wi-Fi Direct，普通 GC/GO 角色匹配。当前命令不允许切网，已结束。若可暂时断网，请改用 listen-direct 后在手机上重新发起。",
                 Outcome::DirectUnavailable =>
@@ -325,7 +367,14 @@ mod tests {
             OfferFrame,
             OfferMedium,
             SelectedRole,
-            GroupInfo,
+            WifiConfig,
+            WifiAware,
+            MissingEndpoint,
+            EndpointAddress,
+            EndpointPort,
+            GroupName,
+            GroupSecurity,
+            ServerAddress,
         ];
         let mut labels = std::collections::BTreeSet::new();
         for reason in reasons {
@@ -347,8 +396,10 @@ mod tests {
             Check::View,
             Check::Listen,
             Check::Receive,
+            Check::InspectGroup,
         ] {
             assert!(!mode.allows_direct());
+            assert_eq!(mode.reserves_transfer(), mode == Check::InspectGroup);
         }
         for (mode, name) in [
             (Check::ListenDirect, "listen-direct"),
@@ -404,6 +455,7 @@ mod tests {
             Check::View,
             Check::Listen,
             Check::Receive,
+            Check::InspectGroup,
             Check::ListenDirect,
             Check::ReceiveDirect,
         ] {
@@ -418,7 +470,13 @@ mod tests {
             };
             assert_eq!(check, mode);
             assert_eq!(broadcast.receiver_count(), 0);
-            let response = if matches!(mode, Check::Probe | Check::ListenDirect) {
+            let response = if mode == Check::InspectGroup {
+                Outcome::GroupChecked {
+                    server_id_present: false,
+                    group_address_present: true,
+                    static_hint: false,
+                }
+            } else if matches!(mode, Check::Probe | Check::ListenDirect) {
                 Outcome::WfdOptions {
                     media_parameters: MediaParameters::NonEmpty,
                     greeting: Greeting::Authentication,

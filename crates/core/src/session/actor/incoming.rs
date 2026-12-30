@@ -6,7 +6,7 @@ use crate::{
     protocol::messages::{lyra::ServiceRequest, upgrade},
     session::{
         CAST_SERVICE, MEDIUM_LAN, MEDIUM_LAN1, MEDIUM_P2P, TRUST_PAIR,
-        incoming_cast::{Direct, Notice, Request, Ticket},
+        incoming_cast::{Direct, Notice, Policy, Request, Ticket},
     },
 };
 use anyhow::ensure;
@@ -20,7 +20,7 @@ pub(super) struct IncomingCast {
 
 impl IncomingCast {
     fn owns_direct(&self, full: u32) -> bool {
-        self.request.allow_direct
+        self.request.policy != Policy::Lan
             && self.full == Some(full)
             && self.accepted == Some(LinkKind::Direct)
     }
@@ -40,16 +40,19 @@ fn eligible_sync(physical: u8, trust: u32, full: u32, bound: Option<u32>) -> boo
 fn requested_link(
     request: &ServiceRequest,
     query: Option<&[u8]>,
-    allow_direct: bool,
+    policy: Policy,
 ) -> std::result::Result<LinkKind, Outcome> {
     if request.trust() != TRUST_PAIR || request.service() != CAST_SERVICE {
         return Err(Outcome::InvalidResponse);
     }
     match (request.medium, query) {
+        (None | Some(MEDIUM_LAN | MEDIUM_LAN1), None) if policy == Policy::InspectGroup => {
+            Err(Outcome::GroupNotRequested)
+        }
         (None | Some(MEDIUM_LAN | MEDIUM_LAN1), None) => Ok(LinkKind::Lan),
         (Some(MEDIUM_P2P), Some(bytes)) => {
             upgrade::check_phone_go_query(bytes).map_err(Outcome::DirectRejected)?;
-            if !allow_direct {
+            if policy == Policy::Lan {
                 return Err(Outcome::DirectRequired);
             }
             Ok(LinkKind::Direct)
@@ -137,7 +140,7 @@ impl PhysicalActor {
         {
             return false;
         }
-        let decision = requested_link(request, query, slot.request.allow_direct);
+        let decision = requested_link(request, query, slot.request.policy);
         if c.service_responded {
             return decision.is_ok_and(|kind| slot.accepted == Some(kind))
                 && (slot.accepted != Some(LinkKind::Direct) || c.upgrade.is_client());
@@ -195,6 +198,7 @@ impl PhysicalActor {
     pub(super) fn cast_sdk_allowed(&self, c: &LogicalConnection) -> bool {
         self.incoming_cast.as_ref().is_some_and(|slot| {
             slot.request.live()
+                && slot.request.policy != Policy::InspectGroup
                 && slot.full == Some(c.full)
                 && expected_route(slot.accepted, c.physical)
                 && (c.physical == 0 || (slot.offered && self.secondary_ready))
@@ -202,10 +206,12 @@ impl PhysicalActor {
     }
 
     pub(super) fn cast_introduction_allowed(&self, c: &LogicalConnection) -> bool {
-        self.incoming_cast
-            .as_ref()
-            .is_some_and(|slot| slot.owns_direct(c.full) && slot.offered && slot.request.live())
-            && c.service == CAST_SERVICE
+        self.incoming_cast.as_ref().is_some_and(|slot| {
+            slot.request.policy == Policy::AllowDirect
+                && slot.owns_direct(c.full)
+                && slot.offered
+                && slot.request.live()
+        }) && c.service == CAST_SERVICE
             && !c.outgoing
             && !c.closing
             && c.physical == 0
@@ -264,16 +270,11 @@ impl PhysicalActor {
         }
         slot.offered = true;
         let notice = match upgrade::phone_go_offer(frame) {
-            Ok(offer) => Notice::Offer(
-                Direct {
-                    ticket: slot.request.ticket.clone(),
-                    full: c.full,
-                    local: c.local,
-                    remote: c.remote,
-                },
-                Box::new(offer),
-            ),
-            Err(reason) => Notice::Failed(Outcome::DirectRejected(reason)),
+            Ok(offer) => slot.request.group_notice(c.full, c.local, c.remote, offer),
+            Err(reason) => {
+                tracing::warn!(target: "session", "[desktop] Direct offer rejected before scan: {reason:?}");
+                Notice::Failed(Outcome::DirectRejected(reason))
+            }
         };
         slot.request.notify(notice);
     }
@@ -415,23 +416,28 @@ mod tests {
 
     #[test]
     fn ambiguous_or_mismatched_transport_never_falls_back_to_lan() {
+        use Policy::{AllowDirect, InspectGroup, Lan};
         use upgrade::DirectRejection;
         let mut req = make_service_request(CAST_SERVICE.into(), vec![], TRUST_PAIR, 20000, None);
-        assert_eq!(requested_link(&req, None, false), Ok(LinkKind::Lan));
-        assert_eq!(requested_link(&req, None, true), Ok(LinkKind::Lan));
+        assert_eq!(requested_link(&req, None, Lan), Ok(LinkKind::Lan));
+        assert_eq!(requested_link(&req, None, AllowDirect), Ok(LinkKind::Lan));
+        assert_eq!(
+            requested_link(&req, None, InspectGroup),
+            Err(Outcome::GroupNotRequested)
+        );
         req.medium = Some(MEDIUM_P2P);
         assert_eq!(
-            requested_link(&req, None, true),
+            requested_link(&req, None, AllowDirect),
             Err(Outcome::DirectRejected(DirectRejection::RequestMedium))
         );
         assert_eq!(
-            requested_link(&req, Some(&[0xff]), true),
+            requested_link(&req, Some(&[0xff]), AllowDirect),
             Err(Outcome::DirectRejected(DirectRejection::QueryFrame))
         );
         let gc_only = upgrade::desktop_gc_query("");
-        for allow_direct in [false, true] {
+        for policy in [Lan, InspectGroup, AllowDirect] {
             assert_eq!(
-                requested_link(&req, Some(&gc_only), allow_direct),
+                requested_link(&req, Some(&gc_only), policy),
                 Err(Outcome::DirectRejected(DirectRejection::ServerCapability))
             );
         }
@@ -452,22 +458,24 @@ mod tests {
             panic!()
         };
         assert_eq!(
-            requested_link(&request, upgrade_query.as_deref(), false),
+            requested_link(&request, upgrade_query.as_deref(), Lan),
             Err(Outcome::DirectRequired)
         );
-        assert_eq!(
-            requested_link(&request, upgrade_query.as_deref(), true),
-            Ok(LinkKind::Direct)
-        );
+        for policy in [InspectGroup, AllowDirect] {
+            assert_eq!(
+                requested_link(&request, upgrade_query.as_deref(), policy),
+                Ok(LinkKind::Direct)
+            );
+        }
         req.medium = Some(MEDIUM_LAN);
         assert_eq!(
-            requested_link(&req, Some(&query), true),
+            requested_link(&req, Some(&query), AllowDirect),
             Err(Outcome::DirectRejected(DirectRejection::RequestMedium))
         );
         req.trust = Some(48);
-        assert!(requested_link(&req, None, true).is_err());
+        assert!(requested_link(&req, None, AllowDirect).is_err());
         req.trust = Some(TRUST_PAIR);
         req.service = Some(crate::protocol::service::RECENT_APPS.into());
-        assert!(requested_link(&req, None, true).is_err());
+        assert!(requested_link(&req, None, AllowDirect).is_err());
     }
 }

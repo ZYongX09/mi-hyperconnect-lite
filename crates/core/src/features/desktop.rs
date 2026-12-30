@@ -22,7 +22,7 @@ use tokio::{sync::broadcast, time::timeout};
 #[cfg(target_os = "linux")]
 mod incoming;
 #[cfg(target_os = "linux")]
-pub use incoming::{receive, receive_direct};
+pub use incoming::{inspect_group, receive, receive_direct};
 #[cfg(target_os = "linux")]
 mod player;
 #[cfg(any(target_os = "linux", test))]
@@ -111,6 +111,12 @@ pub enum Outcome {
     NoIncoming,
     AssociationFailed,
     DirectRequired,
+    GroupNotRequested,
+    GroupChecked {
+        server_id_present: bool,
+        group_address_present: bool,
+        static_hint: bool,
+    },
     DirectRejected(crate::protocol::messages::upgrade::DirectRejection),
     DirectUnavailable,
     DirectOfferMissing,

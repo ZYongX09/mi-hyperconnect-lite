@@ -75,7 +75,7 @@ impl CheckSlot {
             let _ = reply.try_send(Outcome::Busy);
             return;
         }
-        self.direct = check.allows_direct();
+        self.direct = check.reserves_transfer();
         let session = phone.session.clone();
         let (cancel, cancelled) = oneshot::channel();
         let task = tokio::spawn(async move {
@@ -89,6 +89,7 @@ impl CheckSlot {
                 Check::View => desktop::view(&session, stop).await,
                 Check::Probe => desktop::probe(&session, stop).await,
                 Check::Inspect => desktop::inspect(&session, stop).await,
+                Check::InspectGroup => desktop::inspect_group(&session, stop).await,
                 Check::Listen | Check::Receive => {
                     desktop::receive(&session, stop, check == Check::Receive).await
                 }
@@ -165,6 +166,7 @@ mod tests {
             Check::View,
             Check::Listen,
             Check::Receive,
+            Check::InspectGroup,
             Check::ListenDirect,
             Check::ReceiveDirect,
         ] {

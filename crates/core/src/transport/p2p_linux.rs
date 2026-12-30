@@ -550,6 +550,12 @@ async fn attach(
     let socket = net_bypass::bind_udp_to_local(local).await?;
     let tunnel_port = Some(socket.local_addr()?.port());
     let peer = offer.wifi.kcp_ip;
+    let device = session.account().short_id();
+    let introduction = if cast.is_some() {
+        upgrade::desktop_introduction(device.as_bytes(), &offer.server_id, mac)
+    } else {
+        upgrade::introduction(device.as_bytes(), &offer.server_id, mac, offer.medium)
+    };
     session
         .upgrade_physical(UpgradePhysicalParams {
             io: PhysicalIo {
@@ -560,12 +566,7 @@ async fn attach(
             medium: MEDIUM_P2P,
             full,
             cast,
-            introduction: upgrade::introduction(
-                session.account().short_id().as_bytes(),
-                &offer.server_id,
-                mac,
-                offer.medium,
-            ),
+            introduction,
             tunnel_port,
             local,
             peer,

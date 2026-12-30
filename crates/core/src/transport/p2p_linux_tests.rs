@@ -84,16 +84,21 @@ fn invalid_desktop_group_stops_before_claiming_the_radio() {
     };
     assert!(cast::check_offer(&offer).is_ok());
     offer.server_id.clear();
-    assert!(cast::check_offer(&offer).is_err());
-    offer.server_id.push(1);
     offer.wifi.server_mac.clear();
+    assert!(cast::check_offer(&offer).is_ok());
+    offer.wifi.server_mac = "not-an-address".into();
     assert_eq!(
         cast::check_offer(&offer),
-        Err(Outcome::DirectRejected(upgrade::DirectRejection::GroupInfo))
+        Err(Outcome::DirectRejected(
+            upgrade::DirectRejection::ServerAddress
+        ))
     );
     offer.wifi = go();
     offer.wifi.ssid = "ordinary-network".into();
-    assert!(cast::check_offer(&offer).is_err());
+    assert_eq!(
+        cast::check_offer(&offer),
+        Err(Outcome::DirectRejected(upgrade::DirectRejection::GroupName))
+    );
 }
 
 #[test]
