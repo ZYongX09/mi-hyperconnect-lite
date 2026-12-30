@@ -25,6 +25,8 @@ mod incoming;
 pub use incoming::{inspect_group, receive, receive_direct};
 #[cfg(target_os = "linux")]
 mod player;
+mod report;
+pub use report::{DeviceSync, Reception, Report, Retirement, ScreenClose};
 #[cfg(any(target_os = "linux", test))]
 mod rtp;
 mod rtsp;
@@ -130,6 +132,8 @@ pub enum Outcome {
     OtherScreen,
     PrepareOnly,
     NoResponse,
+    HandshakeOnly,
+    ControlOnly,
     WaitingPermission,
     PermissionDenied,
     Locked,
@@ -188,6 +192,8 @@ struct Control {
     created: bool,
     incoming: bool,
     prepared: bool,
+    handshake: bool,
+    other_control: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -199,7 +205,27 @@ enum Step {
 }
 
 impl Control {
+    fn timed_out(&self, incomplete: bool) -> Outcome {
+        if self.waiting {
+            Outcome::WaitingPermission
+        } else if incomplete {
+            Outcome::InvalidResponse
+        } else if self.prepared {
+            Outcome::PrepareOnly
+        } else if self.other_control {
+            Outcome::ControlOnly
+        } else if self.handshake {
+            Outcome::HandshakeOnly
+        } else {
+            Outcome::NoResponse
+        }
+    }
+
     fn apply(&mut self, event: Event) -> Step {
+        match event {
+            Event::Handshake => self.handshake = true,
+            _ => self.other_control = true,
+        }
         match event {
             Event::Permission(4 | 5) => Step::End(Outcome::PermissionDenied),
             Event::Permission(1 | 1000) => {
@@ -371,11 +397,7 @@ where
         let incomplete = decoder.has_partial_frame();
         let packet = tokio::select! {
             biased;
-            _ = &mut deadline, if !control.created => {
-                return if control.waiting { Outcome::WaitingPermission }
-                    else if control.prepared { Outcome::PrepareOnly }
-                    else { Outcome::NoResponse };
-            }
+            _ = &mut deadline, if !control.created => return control.timed_out(incomplete),
             _ = &mut partial, if incomplete => return Outcome::InvalidResponse,
             packet = incoming.recv() => packet,
             result = async {
@@ -432,7 +454,7 @@ where
 
 /// Runs only on an existing authenticated phone session. The caller owns the
 /// cancellation signal; changing account or losing the IPC client ends the probe.
-pub async fn probe(session: &Session, cancelled: impl Future<Output = ()>) -> Outcome {
+pub async fn probe(session: &Session, cancelled: impl Future<Output = ()>) -> Report {
     run(
         session,
         async {
@@ -446,7 +468,7 @@ pub async fn probe(session: &Session, cancelled: impl Future<Output = ()>) -> Ou
 
 /// Stop at the source's first query, or read only its greeting for opaque media configurations.
 #[cfg(target_os = "linux")]
-pub async fn inspect(session: &Session, cancelled: impl Future<Output = ()>) -> Outcome {
+pub async fn inspect(session: &Session, cancelled: impl Future<Output = ()>) -> Report {
     run(
         session,
         async {
@@ -459,7 +481,7 @@ pub async fn inspect(session: &Session, cancelled: impl Future<Output = ()>) -> 
 }
 
 #[cfg(target_os = "linux")]
-pub async fn view(session: &Session, cancelled: impl Future<Output = ()>) -> Outcome {
+pub async fn view(session: &Session, cancelled: impl Future<Output = ()>) -> Report {
     show(session, cancelled, None).await
 }
 
@@ -468,18 +490,18 @@ async fn show(
     session: &Session,
     cancelled: impl Future<Output = ()>,
     incoming: Option<incoming::Policy>,
-) -> Outcome {
+) -> Report {
     let available = status(session);
     if available != Availability::Ready {
-        return Outcome::Capability(available);
+        return Outcome::Capability(available).into();
     }
     tokio::pin!(cancelled);
     let (mut child, player) = tokio::select! {
         biased;
-        _ = &mut cancelled => return Outcome::ChannelClosed,
+        _ = &mut cancelled => return Outcome::ChannelClosed.into(),
         ready = player::Player::prepare() => match ready {
             Ok(prepared) => prepared,
-            Err(e) => return e,
+            Err(e) => return e.into(),
         },
     };
     let displayed = player.displayed();
@@ -507,23 +529,42 @@ async fn show(
 #[derive(Default)]
 struct DesktopGate(tokio::sync::Mutex<()>);
 
-async fn run(session: &Session, cancelled: impl Future<Output = Outcome>, mode: Mode) -> Outcome {
+async fn close_screen(channel: Option<&crate::session::Channel>, required: bool) -> ScreenClose {
+    if !required {
+        return ScreenClose::NotRequired;
+    }
+    let Some(channel) = channel.filter(|ch| !ch.is_closed()) else {
+        return ScreenClose::ChannelClosed;
+    };
+    match timeout(
+        Duration::from_secs(1),
+        channel.send(&desktop::close(epoch_ms())),
+    )
+    .await
+    {
+        Ok(Ok(())) => ScreenClose::Sent,
+        Ok(Err(_)) => ScreenClose::Failed,
+        Err(_) => ScreenClose::TimedOut,
+    }
+}
+
+async fn run(session: &Session, cancelled: impl Future<Output = Outcome>, mode: Mode) -> Report {
     let gate = session.extension::<DesktopGate>();
     let Ok(_owner) = gate.0.try_lock() else {
-        return Outcome::Busy;
+        return Outcome::Busy.into();
     };
     let available = status(session);
     if available != Availability::Ready {
-        return Outcome::Capability(available);
+        return Outcome::Capability(available).into();
     }
     let local = session.local_ip();
     let peer = session.peer_ip();
     if !same_lan(local, peer) {
-        return Outcome::MediaUnreachable;
+        return Outcome::MediaUnreachable.into();
     }
     let mut updates = session.desktop_availability();
     if *updates.borrow_and_update() != Availability::Ready {
-        return Outcome::ChannelClosed;
+        return Outcome::ChannelClosed.into();
     }
     let mut events = session.events();
     let mut stop = Box::pin(async move {
@@ -553,10 +594,10 @@ async fn run(session: &Session, cancelled: impl Future<Output = Outcome>, mode: 
     });
     let channel = tokio::select! {
         biased;
-        result = &mut stop => return result,
+        result = &mut stop => return result.into(),
         result = timeout(Duration::from_secs(12), session.open_cast()) => match result {
             Ok(Ok(c)) => c,
-            _ => return Outcome::ChannelFailed,
+            _ => return Outcome::ChannelFailed.into(),
         },
     };
     let mut incoming = channel.subscribe();
@@ -591,23 +632,20 @@ async fn run(session: &Session, cancelled: impl Future<Output = Outcome>, mode: 
     // The stop future owns the child. End rendering before any network cleanup.
     drop(stop);
     drop(incoming);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let close = close_screen(Some(&channel), requested).await;
     let cleanup = async {
-        let sent = !requested
-            || (!channel.is_closed()
-                && matches!(
-                    timeout(
-                        Duration::from_secs(1),
-                        channel.send(&desktop::close(epoch_ms()))
-                    )
-                    .await,
-                    Ok(Ok(()))
-                ));
         channel.close().await?;
-        session.retire_idle_cast(&channel).await?;
-        Ok::<_, crate::Error>(sent)
+        session.retire_idle_cast(&channel).await
     };
-    if !matches!(timeout(Duration::from_secs(4), cleanup).await, Ok(Ok(true))) {
-        return Outcome::CleanupUnconfirmed;
+    let retirement = match tokio::time::timeout_at(deadline, cleanup).await {
+        Ok(Ok(())) => Retirement::Confirmed,
+        Ok(Err(_)) => Retirement::ReleaseFailed,
+        Err(_) => Retirement::ReleaseTimeout,
+    };
+    Report {
+        close,
+        retirement,
+        ..Report::from(result)
     }
-    result
 }

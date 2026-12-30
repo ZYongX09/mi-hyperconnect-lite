@@ -2,7 +2,7 @@
 use super::{LogicalConnection, PhysicalActor, command::close_frame, logical::network_transport};
 use crate::{
     LinkKind, Result,
-    features::desktop::{self, Availability},
+    features::desktop::{self, Availability, DeviceSync},
     protocol::messages::{
         data::NetworkingPayload,
         device::{
@@ -123,6 +123,7 @@ impl PhysicalActor {
             return None;
         }
         let (ticket, _) = self.direct_cast()?;
+        ticket.record_sync(DeviceSync::Requested);
         Some(ticket.clone())
     }
 
@@ -169,7 +170,15 @@ impl PhysicalActor {
         request: &ServiceRequest,
         query: Option<&[u8]>,
     ) -> bool {
-        self.cast_sync_authenticated(c) && valid_request(request, query)
+        let accepted = self.cast_sync_authenticated(c) && valid_request(request, query);
+        if let Some(owner) = &c.cast_sync {
+            owner.record_sync(if accepted {
+                DeviceSync::Accepted
+            } else {
+                DeviceSync::Rejected
+            });
+        }
+        accepted
     }
 
     pub(super) fn start_cast_sync(&mut self, c: &mut LogicalConnection) -> Result<()> {
@@ -177,7 +186,9 @@ impl PhysicalActor {
             let sync = encode_networking_sync(1, &direct_device(&self.own_device));
             self.queue_on(c.physical, &network_transport(c, 0, &sync)?)?;
             c.phase = 3;
-            tracing::info!(target: "session", "[desktop] Direct device sync requested");
+            if let Some(owner) = &c.cast_sync {
+                owner.record_sync(DeviceSync::Sent);
+            }
         }
         Ok(())
     }
@@ -191,7 +202,7 @@ impl PhysicalActor {
         if !encrypted || !c.service_responded || !self.cast_sync_authenticated(c) {
             return Ok(());
         }
-        let Some(id) = self.session.peer_device_id() else {
+        let (Some(id), Some(owner)) = (self.session.peer_device_id(), c.cast_sync.as_ref()) else {
             return Ok(());
         };
         // Do not publish Networking events or update LAN identity, services, region or routing.
@@ -204,12 +215,11 @@ impl PhysicalActor {
             Exchange::Reply => {
                 let reply = encode_networking_reply(0, 1, &direct_device(&self.own_device));
                 self.queue_on(c.physical, &network_transport(c, 0, &reply)?)?;
-                tracing::info!(target: "session", "[desktop] Direct device sync reply queued");
+                owner.record_sync(DeviceSync::Replied);
             }
-            Exchange::Confirmed => {
-                tracing::info!(target: "session", "[desktop] Direct device sync confirmed")
-            }
+            Exchange::Confirmed => owner.record_sync(DeviceSync::Confirmed),
             Exchange::Stop => {
+                owner.record_sync(DeviceSync::Rejected);
                 tracing::warn!(target: "session", "[desktop] Direct device sync not confirmed; stopping CAST");
                 self.stop_unverified_cast();
             }

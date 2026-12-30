@@ -38,7 +38,7 @@ impl CheckSlot {
     pub(super) fn start(
         &mut self,
         check: Check,
-        reply: tmpsc::Sender<Outcome>,
+        reply: tmpsc::Sender<desktop::Report>,
         sessions: &BTreeMap<PeerKey, ConnectedPeer>,
         active: Option<&(AccountRecord, Account)>,
         running: bool,
@@ -47,7 +47,7 @@ impl CheckSlot {
             return;
         }
         let Some((record, _)) = active.filter(|_| running) else {
-            let _ = reply.try_send(Outcome::NoPhone);
+            let _ = reply.try_send(Outcome::NoPhone.into());
             return;
         };
         let selected = unique_phone(sessions.values().filter(|p| {
@@ -59,12 +59,12 @@ impl CheckSlot {
         let phone = match selected {
             Ok(phone) => phone,
             Err(outcome) => {
-                let _ = reply.try_send(outcome);
+                let _ = reply.try_send(outcome.into());
                 return;
             }
         };
         if check == Check::Status {
-            let _ = reply.try_send(Outcome::Capability(desktop::status(&phone.session)));
+            let _ = reply.try_send(Outcome::Capability(desktop::status(&phone.session)).into());
             return;
         }
         if self
@@ -72,7 +72,7 @@ impl CheckSlot {
             .as_ref()
             .is_some_and(|(_, task)| !task.is_finished())
         {
-            let _ = reply.try_send(Outcome::Busy);
+            let _ = reply.try_send(Outcome::Busy.into());
             return;
         }
         self.direct = check.reserves_transfer();
@@ -98,6 +98,16 @@ impl CheckSlot {
                 }
                 Check::Status => unreachable!(),
             };
+            if let Some(reception) = result.reception {
+                tracing::info!(
+                    "[desktop] receive: {reception:?}, sync={:?}, result={:?}, close={:?}, retirement={:?}, restore_unconfirmed={}",
+                    result.sync,
+                    result.outcome,
+                    result.close,
+                    result.retirement,
+                    result.restore_unconfirmed
+                );
+            }
             let _ = reply.try_send(result);
         });
         self.task = Some((cancel, task));
@@ -172,7 +182,7 @@ mod tests {
         ] {
             let (tx, mut rx) = tmpsc::channel(1);
             slot.start(mode, tx, &BTreeMap::new(), None, false);
-            assert_eq!(rx.recv().await, Some(Outcome::NoPhone));
+            assert_eq!(rx.recv().await, Some(Outcome::NoPhone.into()));
             assert!(slot.task.is_none());
         }
     }

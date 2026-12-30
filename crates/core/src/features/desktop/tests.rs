@@ -127,6 +127,30 @@ async fn opaque_inspection_reads_only_one_greeting_and_sends_nothing() {
     }
 }
 
+#[tokio::test]
+async fn a_missing_channel_only_needs_a_close_warning_if_a_screen_was_requested() {
+    assert_eq!(close_screen(None, false).await, ScreenClose::NotRequired);
+    assert_eq!(close_screen(None, true).await, ScreenClose::ChannelClosed);
+}
+
+#[test]
+fn deadline_distinguishes_silence_from_handshakes_and_other_control() {
+    let mut control = Control::default();
+    assert_eq!(control.timed_out(false), Outcome::NoResponse);
+    for _ in 0..2 {
+        assert_eq!(control.apply(Event::Handshake), Step::Wait);
+        assert_eq!(control.timed_out(false), Outcome::HandshakeOnly);
+    }
+    assert_eq!(control.apply(Event::Other), Step::Wait);
+    assert_eq!(control.timed_out(false), Outcome::ControlOnly);
+    assert_eq!(control.apply(Event::Prepare), Step::Wait);
+    assert_eq!(control.timed_out(false), Outcome::PrepareOnly);
+    assert_eq!(control.timed_out(true), Outcome::InvalidResponse);
+    assert_eq!(control.apply(Event::Permission(1)), Step::Wait);
+    assert_eq!(control.timed_out(false), Outcome::WaitingPermission);
+    assert!(!control.created);
+}
+
 #[test]
 fn permission_is_never_inferred_from_a_status_or_handshake() {
     for state in [0, 1, 2, 3, 4, 5, 1000, u32::MAX] {

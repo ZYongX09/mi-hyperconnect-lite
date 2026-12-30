@@ -1,7 +1,7 @@
 //! Phone-initiated screens never send a local OPEN or claim an old SDK channel.
 use super::{
-    Availability, Control, DesktopGate, Mode, Outcome, connect_media, desktop, epoch_ms, negotiate,
-    same_lan, show, status,
+    Availability, Control, DesktopGate, Mode, Outcome, Reception, Report, ScreenClose,
+    close_screen, connect_media, desktop, negotiate, same_lan, show, status,
 };
 use crate::{
     LinkKind, Session,
@@ -18,7 +18,7 @@ use tokio::time::timeout;
 pub(super) use crate::session::incoming_cast::Policy;
 
 /// Negotiate one group offer on the current authenticated LAN without joining it.
-pub async fn inspect_group(session: &Session, cancelled: impl Future<Output = ()>) -> Outcome {
+pub async fn inspect_group(session: &Session, cancelled: impl Future<Output = ()>) -> Report {
     receive_once(session, cancelled, false, Policy::InspectGroup).await
 }
 
@@ -26,7 +26,7 @@ pub async fn receive(
     session: &Session,
     cancelled: impl Future<Output = ()>,
     display: bool,
-) -> Outcome {
+) -> Report {
     receive_once(session, cancelled, display, Policy::Lan).await
 }
 
@@ -35,7 +35,7 @@ pub async fn receive_direct(
     session: &Session,
     cancelled: impl Future<Output = ()>,
     display: bool,
-) -> Outcome {
+) -> Report {
     receive_once(session, cancelled, display, Policy::AllowDirect).await
 }
 
@@ -44,7 +44,7 @@ async fn receive_once(
     cancelled: impl Future<Output = ()>,
     display: bool,
     policy: Policy,
-) -> Outcome {
+) -> Report {
     if display {
         return show(session, cancelled, Some(policy)).await;
     }
@@ -65,6 +65,7 @@ struct Receiver {
     exclusive: Option<Arc<File>>,
     link: Option<CastLink>,
     route: Option<CastRoute>,
+    reception: Reception,
 }
 
 impl Receiver {
@@ -89,6 +90,11 @@ impl Receiver {
             Ok(Some(Notice::Accepted(kind))) => kind,
             _ => return Err(Outcome::ChannelClosed),
         };
+        self.reception = match kind {
+            LinkKind::Direct => Reception::DirectAccepted,
+            LinkKind::Lan => Reception::LanAccepted,
+            LinkKind::Ble => return Err(Outcome::InvalidResponse),
+        };
         if kind == LinkKind::Direct {
             let (direct, offer) = match timeout(Duration::from_secs(10), listener.next()).await {
                 Ok(Some(Notice::GroupChecked {
@@ -111,6 +117,7 @@ impl Receiver {
                 return Err(Outcome::ChannelClosed);
             }
             let exclusive = self.exclusive.clone().ok_or(Outcome::DirectRequired)?;
+            self.reception = Reception::DirectJoining;
             let link =
                 self.link
                     .insert(CastLink::start(session.clone(), direct, *offer, exclusive));
@@ -119,6 +126,7 @@ impl Receiver {
                     .await
                     .map_err(|_| Outcome::DirectFailed)??,
             );
+            self.reception = Reception::DirectAttached;
         }
         match timeout(Duration::from_secs(15), listener.next()).await {
             Ok(Some(Notice::Ready(channel))) if channel.link_kind() == kind => Ok(channel),
@@ -132,19 +140,22 @@ impl Receiver {
         self,
         session: &Session,
         listener: Listener,
-        sent: bool,
-        result: Outcome,
-    ) -> Outcome {
-        let retired = listener.finish(session).await;
-        if let Some(link) = self.link
-            && !link.finish().await
-        {
-            return Outcome::RestoreUnconfirmed;
+        close: ScreenClose,
+        outcome: Outcome,
+    ) -> Report {
+        let (retirement, sync) = listener.finish(session).await;
+        let restore_unconfirmed = match self.link {
+            Some(link) => !link.finish().await,
+            None => false,
+        };
+        Report {
+            outcome,
+            reception: Some(self.reception),
+            sync,
+            close,
+            retirement,
+            restore_unconfirmed,
         }
-        if !retired || !sent {
-            return Outcome::CleanupUnconfirmed;
-        }
-        result
     }
 }
 
@@ -166,22 +177,22 @@ pub(super) async fn run(
     cancelled: impl Future<Output = Outcome>,
     mode: Mode,
     policy: Policy,
-) -> Outcome {
+) -> Report {
     let gate = session.extension::<DesktopGate>();
     let Ok(_owner) = gate.0.try_lock() else {
-        return Outcome::Busy;
+        return Outcome::Busy.into();
     };
     let mut updates = session.desktop_availability();
     let mut events = session.events();
     let available = status(session);
     if available != Availability::Ready {
-        return Outcome::Capability(available);
+        return Outcome::Capability(available).into();
     }
     let allow_direct = matches!(policy, Policy::AllowDirect);
     let reservation = if policy != Policy::Lan {
         match desktop_lease() {
             Ok(lease) => Some(Arc::new(lease)),
-            Err(e) => return e,
+            Err(e) => return e.into(),
         }
     } else {
         None
@@ -196,9 +207,10 @@ pub(super) async fn run(
         },
         link: None,
         route: None,
+        reception: Reception::Listening,
     };
     if !receiver.valid(session) {
-        return Outcome::MediaUnreachable;
+        return Outcome::MediaUnreachable.into();
     }
     let mut stop = Box::pin(async move {
         tokio::pin!(cancelled);
@@ -218,10 +230,10 @@ pub(super) async fn run(
     });
     let mut listener = tokio::select! {
         biased;
-        result = &mut stop => return result,
+        result = &mut stop => return result.into(),
         armed = Listener::arm(session, policy) => match armed {
             Ok(listener) => listener,
-            Err(e) => return e,
+            Err(e) => return e.into(),
         },
     };
     let mut control = Control {
@@ -244,6 +256,11 @@ pub(super) async fn run(
                 || peer != session.peer_ip() || !receiver.valid(session) {
                 return Outcome::ChannelClosed;
             }
+            receiver.reception = if channel.link_kind() == LinkKind::Direct {
+                Reception::DirectReady
+            } else {
+                Reception::LanReady
+            };
             let channel = &*active.insert(channel);
             let mut incoming = channel.subscribe();
             let receiver = &receiver;
@@ -262,22 +279,8 @@ pub(super) async fn run(
         } => result,
     };
     drop(stop);
-    let sent = if control.created
-        && let Some(channel) = &active
-        && !channel.is_closed()
-    {
-        matches!(
-            timeout(
-                Duration::from_secs(1),
-                channel.send(&desktop::close(epoch_ms()))
-            )
-            .await,
-            Ok(Ok(()))
-        )
-    } else {
-        true
-    };
-    receiver.finish(session, listener, sent, result).await
+    let close = close_screen(active.as_ref(), control.created).await;
+    receiver.finish(session, listener, close, result).await
 }
 
 #[cfg(test)]

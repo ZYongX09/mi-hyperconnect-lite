@@ -137,7 +137,7 @@ pub enum DaemonCommand {
     #[serde(skip)]
     DesktopCheck {
         check: crate::ipc::desktop::Check,
-        reply: tmpsc::Sender<mi_core::features::desktop::Outcome>,
+        reply: tmpsc::Sender<mi_core::features::desktop::Report>,
     },
     ConnectDevice(DeviceEndpoint),
     SendFiles(DeviceEndpoint, Vec<PathBuf>),
@@ -3129,7 +3129,7 @@ where
                                 #[cfg(target_os = "linux")]
                                 DaemonCommand::DesktopCheck { check, reply } => {
                                     if check.reserves_transfer() && active_send_aborts.iter().any(|(_, handle)| !handle.is_finished()) {
-                                        let _ = reply.try_send(mi_core::features::desktop::Outcome::Busy);
+                                        let _ = reply.try_send(mi_core::features::desktop::Outcome::Busy.into());
                                         continue;
                                     }
                                     desktop_check.start(check, reply, &sessions, active_account.as_ref(), service_running);

@@ -653,8 +653,13 @@ impl PhysicalActor {
             return Ok(true);
         }
         #[cfg(target_os = "linux")]
-        if connection.cast_sync.is_some() && !self.cast_sync_authenticated(connection) {
-            return Ok(false);
+        if let Some(owner) = &connection.cast_sync {
+            use crate::features::desktop::DeviceSync;
+            if !self.cast_sync_authenticated(connection) {
+                owner.record_sync(DeviceSync::Rejected);
+                return Ok(false);
+            }
+            owner.record_sync(DeviceSync::Authenticated);
         }
         if let Some(key) = &connection.auth.peer_key {
             self.cached_peer = Some(*key);
@@ -846,8 +851,9 @@ impl PhysicalActor {
         // any non-zero value means rejected by the peer.
         let status = status_code.unwrap_or(0);
         #[cfg(target_os = "linux")]
-        if connection.cast_sync.is_some() {
+        if let Some(owner) = &connection.cast_sync {
             if status != 0 {
+                owner.record_sync(crate::features::desktop::DeviceSync::Rejected);
                 return Ok(false);
             }
             self.start_cast_sync(connection)?;

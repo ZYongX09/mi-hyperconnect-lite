@@ -1,7 +1,15 @@
 //! A fresh inbound CAST belongs to one explicit waiter, never the shared CAST pool.
 use super::{Channel, Command, LinkKind, Session};
-use crate::{features::desktop::Outcome, protocol::messages::upgrade::UpgradeOffer};
-use std::{fs::File, path::Path, sync::Arc, time::Duration};
+use crate::{
+    features::desktop::{DeviceSync, Outcome, Retirement},
+    protocol::messages::upgrade::UpgradeOffer,
+};
+use std::{
+    fs::File,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
@@ -36,11 +44,20 @@ pub(crate) fn desktop_lease() -> Result<File, Outcome> {
 }
 
 #[derive(Clone)]
-pub(crate) struct Ticket(Arc<()>);
+pub(crate) struct Ticket(Arc<Mutex<DeviceSync>>);
 
 impl Ticket {
     pub(super) fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(super) fn record_sync(&self, stage: DeviceSync) {
+        let mut current = crate::common::lock_or_recover(&self.0, "desktop.sync");
+        *current = (*current).max(stage);
+    }
+
+    fn sync(&self) -> DeviceSync {
+        *crate::common::lock_or_recover(&self.0, "desktop.sync")
     }
 }
 
@@ -130,7 +147,7 @@ pub(crate) struct Listener {
 
 pub(super) fn pair(policy: Policy) -> (Request, Listener) {
     let (tx, rx) = mpsc::channel(4);
-    let ticket = Ticket(Arc::new(()));
+    let ticket = Ticket(Arc::new(Mutex::new(DeviceSync::NotSeen)));
     (
         Request {
             ticket: ticket.clone(),
@@ -164,21 +181,38 @@ impl Listener {
         self.notices.recv().await
     }
 
-    pub async fn finish(mut self, session: &Session) -> bool {
+    pub async fn finish(mut self, session: &Session) -> (Retirement, DeviceSync) {
         self.notices.close();
+        let retired = self
+            .stop(&session.inner.commands, Duration::from_secs(3))
+            .await;
+        let retired = match retired {
+            Retirement::QueueClosed | Retirement::AckLost if session.is_closed() => {
+                Retirement::SessionEnded
+            }
+            other => other,
+        };
+        (retired, self.ticket.sync())
+    }
+
+    async fn stop(&self, commands: &mpsc::Sender<Command>, budget: Duration) -> Retirement {
+        use tokio::time::{Instant, timeout_at};
+        let deadline = Instant::now() + budget;
         let (reply, ack) = oneshot::channel();
         let command = Command::StopReceivingCast {
-            ticket: self.ticket,
+            ticket: self.ticket.clone(),
             reply,
         };
-        matches!(
-            timeout(Duration::from_secs(3), async {
-                session.inner.commands.send(command).await.ok()?;
-                ack.await.ok()
-            })
-            .await,
-            Ok(Some(()))
-        )
+        match timeout_at(deadline, commands.send(command)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Retirement::QueueClosed,
+            Err(_) => return Retirement::QueueTimeout,
+        }
+        match timeout_at(deadline, ack).await {
+            Ok(Ok(())) => Retirement::Confirmed,
+            Ok(Err(_)) => Retirement::AckLost,
+            Err(_) => Retirement::AckTimeout,
+        }
     }
 }
 
@@ -239,6 +273,58 @@ mod tests {
                 _ => panic!("wrong notice for {policy:?}"),
             }
         }
+    }
+
+    #[test]
+    fn device_sync_progress_belongs_to_one_ticket_only() {
+        let (request, first) = pair(Policy::AllowDirect);
+        let (_, second) = pair(Policy::AllowDirect);
+        request.ticket.record_sync(DeviceSync::Confirmed);
+        request.ticket.record_sync(DeviceSync::Sent);
+        assert_eq!(first.ticket.sync(), DeviceSync::Confirmed);
+        request.ticket.record_sync(DeviceSync::Rejected);
+        assert_eq!(first.ticket.sync(), DeviceSync::Rejected);
+        assert_eq!(second.ticket.sync(), DeviceSync::NotSeen);
+    }
+
+    #[tokio::test]
+    async fn listener_teardown_distinguishes_queue_from_ack_failures() {
+        let (_, listener) = pair(Policy::AllowDirect);
+        let (tx, mut rx) = mpsc::channel(1);
+        assert_eq!(
+            listener.stop(&tx, Duration::ZERO).await,
+            Retirement::AckTimeout
+        );
+        assert_eq!(
+            listener.stop(&tx, Duration::ZERO).await,
+            Retirement::QueueTimeout
+        );
+        drop(rx.recv().await);
+        for acknowledged in [true, false] {
+            let actor = async {
+                let Some(Command::StopReceivingCast { ticket, reply }) = rx.recv().await else {
+                    panic!()
+                };
+                assert!(ticket.same(&listener.ticket));
+                if acknowledged {
+                    reply.send(()).unwrap();
+                }
+            };
+            let (result, ()) = tokio::join!(listener.stop(&tx, Duration::from_secs(1)), actor);
+            assert_eq!(
+                result,
+                if acknowledged {
+                    Retirement::Confirmed
+                } else {
+                    Retirement::AckLost
+                }
+            );
+        }
+        drop(rx);
+        assert_eq!(
+            listener.stop(&tx, Duration::from_secs(1)).await,
+            Retirement::QueueClosed
+        );
     }
 
     #[tokio::test]

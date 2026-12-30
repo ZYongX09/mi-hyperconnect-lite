@@ -2,7 +2,10 @@
 //! event stream, which also carries account details and clipboard previews.
 use super::*;
 use mi_core::{
-    features::desktop::{Authentication, Availability, Greeting, Outcome},
+    features::desktop::{
+        Authentication, Availability, DeviceSync, Greeting, Outcome, Reception, Report, Retirement,
+        ScreenClose,
+    },
     protocol::messages::{mirror::desktop::MediaParameters, upgrade::DirectRejection},
 };
 
@@ -20,6 +23,61 @@ fn authentication_label(kind: Authentication) -> &'static str {
         Authentication::Rtsp => "检测到 RTSP 认证要求，当前版本没有可用的认证方式",
         Authentication::Mixed => "同时检测到 MiPlay 和 RTSP 认证头，未选择或降级认证方式",
     }
+}
+
+fn reception_label(stage: Reception) -> &'static str {
+    match stage {
+        Reception::Listening => "已监听，未取得通过准入的请求",
+        Reception::LanAccepted => "手机已请求局域网 CAST",
+        Reception::DirectAccepted => "手机已请求 Wi-Fi Direct",
+        Reception::DirectJoining => "已取得建组通知，开始准备直连",
+        Reception::DirectAttached => "Direct 链路已认证，未确认 SDK 就绪",
+        Reception::LanReady => "局域网 CAST 已就绪",
+        Reception::DirectReady => "Direct 链路已认证，CAST 已就绪",
+    }
+}
+
+fn sync_label(sync: DeviceSync) -> &'static str {
+    match sync {
+        DeviceSync::NotSeen => "未收到符合条件的同步请求",
+        DeviceSync::Requested => "收到请求，未完成认证",
+        DeviceSync::Authenticated => "已认证，未通过服务准入",
+        DeviceSync::Accepted => "服务已准入，尚未交换设备信息",
+        DeviceSync::Sent => "已发送设备信息，未收到确认",
+        DeviceSync::Replied => "已核对手机信息并排队回复",
+        DeviceSync::Confirmed => "已收到匹配手机的同步确认",
+        DeviceSync::Rejected => "同步被拒绝或未通过校验",
+    }
+}
+
+fn cleanup_message(report: Report) -> Option<String> {
+    if !report.cleanup_unconfirmed() {
+        return None;
+    }
+    let mut issues = Vec::new();
+    match report.close {
+        ScreenClose::NotRequired | ScreenClose::Sent => {}
+        ScreenClose::ChannelClosed => issues.push("发送关闭请求前通道已断开"),
+        ScreenClose::Failed => issues.push("主屏关闭请求发送失败"),
+        ScreenClose::TimedOut => issues.push("主屏关闭请求发送超时"),
+    }
+    match report.retirement {
+        Retirement::NotRequired | Retirement::Confirmed => {}
+        Retirement::SessionEnded => issues.push("会话已结束，无法确认注销监听"),
+        Retirement::QueueClosed => issues.push("监听命令队列已关闭"),
+        Retirement::QueueTimeout => issues.push("注销监听排队超时"),
+        Retirement::AckLost => issues.push("未取得注销监听回执"),
+        Retirement::AckTimeout => issues.push("等待注销监听回执超时"),
+        Retirement::ReleaseFailed => issues.push("CAST 通道释放失败"),
+        Retirement::ReleaseTimeout => issues.push("CAST 通道释放超时"),
+    }
+    if report.restore_unconfirmed {
+        issues.push("未确认原 Wi-Fi 已恢复，请检查 NetworkManager");
+    }
+    if report.close != ScreenClose::NotRequired {
+        issues.push("请核对手机上的投屏状态");
+    }
+    Some(format!("清理提示：{}。", issues.join("；")))
 }
 
 fn direct_rejection(reason: DirectRejection) -> &'static str {
@@ -131,7 +189,9 @@ pub(super) async fn serve(
     }
 }
 
-fn request(ep: &IpcEndpoint, action: Check) -> Result<Outcome> {
+const MAX_REPORT_BYTES: usize = 512;
+
+fn request(ep: &IpcEndpoint, action: Check) -> Result<Report> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, ep.port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
     stream.set_read_timeout(Some(IPC_AUTH_TIMEOUT))?;
@@ -149,8 +209,11 @@ fn request(ep: &IpcEndpoint, action: Check) -> Result<Outcome> {
     stream.set_read_timeout(Some(Duration::from_secs(seconds)))?;
     writeln!(stream, "{}", serde_json::to_string(&action)?)?;
     stream.flush()?;
-    let line = read_line_sync_limited(&mut reader, 256)?.context("后台未返回妙享桌面检查结果")?;
-    serde_json::from_str(&line).context("后台不支持此版本的妙享桌面检查")
+    let line = read_line_sync_limited(&mut reader, MAX_REPORT_BYTES)?
+        .context("后台未返回妙享桌面检查结果")?;
+    serde_json::from_str::<Report>(&line)
+        .or_else(|_| serde_json::from_str::<Outcome>(&line).map(Report::from))
+        .context("后台不支持此版本的妙享桌面检查")
 }
 
 pub(crate) fn run(action: Check) -> Result<()> {
@@ -202,7 +265,28 @@ pub(crate) fn run(action: Check) -> Result<()> {
             }
         );
     }
-    let result = request(&ep, action)?;
+    let report = request(&ep, action)?;
+    if let Some(reception) = report.reception {
+        println!("接收进度：{}。", reception_label(reception));
+        if matches!(
+            reception,
+            Reception::DirectAttached | Reception::DirectReady
+        ) || report.sync != DeviceSync::NotSeen
+        {
+            println!("直连设备同步：{}。", sync_label(report.sync));
+        }
+    }
+    let result = print_outcome(action, report.outcome);
+    if let Some(cleanup) = cleanup_message(report) {
+        if let Err(error) = result {
+            anyhow::bail!("{error}\n{cleanup}");
+        }
+        anyhow::bail!("{cleanup}");
+    }
+    result
+}
+
+fn print_outcome(action: Check, result: Outcome) -> Result<()> {
     match result {
         Outcome::DirectRequired if action == Check::Listen => {
             println!(
@@ -322,7 +406,9 @@ pub(crate) fn run(action: Check) -> Result<()> {
                     "未确认原 Wi-Fi 已恢复。请检查 NetworkManager 的当前连接和手机投屏状态。",
                 Outcome::OtherScreen => "收到应用、任务或副屏请求，不当作手机主屏处理。",
                 Outcome::PrepareOnly => "仅收到准备通知，未收到手机主屏创建消息。",
-                Outcome::NoResponse => "未在时限内收到有效主屏配置。",
+                Outcome::NoResponse => "CAST 已就绪，25 秒内未收到完整的主屏控制帧。",
+                Outcome::HandshakeOnly => "只收到 CAST 握手，25 秒内未收到主屏创建通知。",
+                Outcome::ControlOnly => "已收到 CAST 控制消息，25 秒内未收到有效主屏创建通知。",
                 Outcome::WaitingPermission =>
                     "手机发送了等待授权通知，本次会话已停止。请核对手机端是否已允许。",
                 Outcome::PermissionDenied => "手机未授予录屏权限，已停止检查。",
@@ -395,6 +481,38 @@ mod tests {
             assert!(bytes.len() < 64);
             assert_eq!(serde_json::from_slice::<Outcome>(&bytes).unwrap(), status);
         }
+    }
+
+    #[test]
+    fn cleanup_does_not_claim_a_screen_was_opened_by_an_idle_listener() {
+        let mut report = Report::from(Outcome::ChannelClosed);
+        report.reception = Some(Reception::Listening);
+        report.retirement = Retirement::SessionEnded;
+        let message = cleanup_message(report).unwrap();
+        assert!(message.contains("注销监听"));
+        assert!(!message.contains("主屏") && !message.contains("投屏"));
+        assert_eq!(report.outcome, Outcome::ChannelClosed);
+        report.retirement = Retirement::Confirmed;
+        assert!(cleanup_message(report).is_none());
+    }
+
+    #[test]
+    fn failed_close_and_restore_are_reported_alongside_the_original_result() {
+        let mut report = Report::from(Outcome::Private);
+        report.reception = Some(Reception::DirectReady);
+        report.sync = DeviceSync::Confirmed;
+        report.close = ScreenClose::ChannelClosed;
+        report.retirement = Retirement::AckTimeout;
+        report.restore_unconfirmed = true;
+        let message = cleanup_message(report).unwrap();
+        assert!(message.contains("通道已断开") && message.contains("回执超时"));
+        assert!(message.contains("Wi-Fi") && message.contains("投屏状态"));
+        assert!(
+            print_outcome(Check::ListenDirect, report.outcome)
+                .unwrap_err()
+                .to_string()
+                .contains("敏感窗口")
+        );
     }
 
     #[test]
@@ -503,8 +621,16 @@ mod tests {
             } else {
                 Outcome::NoPhone
             };
-            reply.send(response).await.unwrap();
-            assert_eq!(result.await.unwrap().unwrap(), response);
+            let mut report = Report::from(response);
+            if mode == Check::ListenDirect {
+                report.reception = Some(Reception::DirectReady);
+                report.sync = DeviceSync::Confirmed;
+                report.close = ScreenClose::Failed;
+                report.retirement = Retirement::AckTimeout;
+                report.restore_unconfirmed = true;
+            }
+            reply.send(report).await.unwrap();
+            assert_eq!(result.await.unwrap().unwrap(), report);
         }
         let detached = tokio::task::spawn_blocking(move || {
             let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, ep.port)).unwrap();
