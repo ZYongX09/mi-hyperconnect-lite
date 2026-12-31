@@ -100,9 +100,11 @@ impl CheckSlot {
             };
             if let Some(reception) = result.reception {
                 tracing::info!(
-                    "[desktop] receive: {reception:?}, sync={:?}, sync_details={:?}, result={:?}, close={:?}, retirement={:?}, restore_unconfirmed={}",
+                    "[desktop] receive: {reception:?}, sync={:?}, sync_details={:?}, first={:?}, controls={:?}, result={:?}, close={:?}, retirement={:?}, restore_unconfirmed={}",
                     result.sync,
                     result.sync_details,
+                    result.controls.first,
+                    result.controls.kinds().collect::<Vec<_>>(),
                     result.outcome,
                     result.close,
                     result.retirement,

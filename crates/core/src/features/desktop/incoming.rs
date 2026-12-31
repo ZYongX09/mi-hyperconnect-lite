@@ -1,7 +1,7 @@
 //! Phone-initiated screens never send a local OPEN or claim an old SDK channel.
 use super::{
-    Availability, Control, DesktopGate, Mode, Outcome, Reception, Report, ScreenClose,
-    close_screen, connect_media, desktop, negotiate, same_lan, show, status,
+    Availability, Control, ControlTrace, DesktopGate, Mode, Outcome, Reception, Report,
+    ScreenClose, close_screen, connect_media, desktop, negotiate, same_lan, show, status,
 };
 use crate::{
     LinkKind, Session,
@@ -142,6 +142,7 @@ impl Receiver {
         listener: Listener,
         close: ScreenClose,
         outcome: Outcome,
+        controls: ControlTrace,
     ) -> Report {
         let (retirement, sync, sync_details) = listener.finish(session).await;
         let restore_unconfirmed = match self.link {
@@ -153,6 +154,7 @@ impl Receiver {
             reception: Some(self.reception),
             sync,
             sync_details,
+            controls,
             close,
             retirement,
             restore_unconfirmed,
@@ -281,7 +283,9 @@ pub(super) async fn run(
     };
     drop(stop);
     let close = close_screen(active.as_ref(), control.created).await;
-    receiver.finish(session, listener, close, result).await
+    receiver
+        .finish(session, listener, close, result, control.trace)
+        .await
 }
 
 #[cfg(test)]

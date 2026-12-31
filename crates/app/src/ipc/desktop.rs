@@ -3,10 +3,13 @@
 use super::*;
 use mi_core::{
     features::desktop::{
-        Authentication, Availability, DeviceSync, Greeting, Outcome, Reception, Report, Retirement,
-        ScreenClose, SyncDetails, SyncMedium, SyncRejection,
+        Authentication, Availability, ControlTrace, DeviceSync, Greeting, Outcome, Reception,
+        Report, Retirement, ScreenClose, SyncDetails, SyncMedium, SyncRejection,
     },
-    protocol::messages::{mirror::desktop::MediaParameters, upgrade::DirectRejection},
+    protocol::messages::{
+        mirror::desktop::{ControlKind, MediaParameters},
+        upgrade::DirectRejection,
+    },
 };
 
 fn parameter_label(parameters: MediaParameters) -> &'static str {
@@ -86,6 +89,54 @@ fn sync_description(stage: DeviceSync, details: SyncDetails) -> String {
         text.push_str(&format!("；请求类型：{label}"));
     }
     text
+}
+
+fn control_label(kind: ControlKind) -> &'static str {
+    use ControlKind::*;
+    match kind {
+        Handshake => "握手",
+        MainScreen => "主屏创建",
+        OtherScreen => "其他屏幕创建",
+        Prepare => "主屏准备",
+        Size => "尺寸变化",
+        Receipt => "主屏配置回执",
+        SubscreenUpdate => "副屏更新",
+        ScreenUpdate => "主屏配置更新",
+        UnknownConfig => "其他主屏配置",
+        Permission => "权限状态",
+        Protection => "屏幕保护",
+        ProtectionOff => "保护解除通知",
+        Disconnect => "手机断开",
+        NetworkState => "手机网络状态",
+        P2pState => "P2P 状态",
+        Status => "其他状态变化",
+        PhoneInfo => "手机信息",
+        Simple => "其他简单事件",
+        PhoneTimeout => "手机超时通知",
+        WifiStatus => "Wi-Fi 连接状态",
+        HandoffPrepare => "接力连接准备",
+        ScreenButton => "屏幕控制按钮事件",
+        ScreenCommand => "屏幕命令",
+        Relay => "接力业务",
+        FunctionStatus => "功能可用性",
+        Broadcast => "广播通知",
+        Other => "未分类消息",
+    }
+}
+
+fn control_description(trace: ControlTrace) -> Option<String> {
+    let first = trace.first?;
+    let mut text = format!("首个 CAST 控制消息：{}", control_label(first));
+    let others = trace
+        .kinds()
+        .filter(|&kind| kind != first)
+        .map(control_label)
+        .collect::<Vec<_>>();
+    if !others.is_empty() {
+        text.push_str("；另见：");
+        text.push_str(&others.join("、"));
+    }
+    Some(text)
 }
 
 fn cleanup_message(report: Report) -> Option<String> {
@@ -317,6 +368,9 @@ pub(crate) fn run(action: Check) -> Result<()> {
             );
         }
     }
+    if let Some(text) = control_description(report.controls) {
+        println!("{text}。");
+    }
     let result = print_outcome(action, report.outcome);
     if let Some(cleanup) = cleanup_message(report) {
         if let Err(error) = result {
@@ -522,6 +576,21 @@ mod tests {
             assert!(bytes.len() < 64);
             assert_eq!(serde_json::from_slice::<Outcome>(&bytes).unwrap(), status);
         }
+    }
+
+    #[test]
+    fn control_summary_deduplicates_the_first_kind_and_hides_unrecognized_values() {
+        assert!(control_description(ControlTrace::default()).is_none());
+        let trace: ControlTrace = serde_json::from_value(serde_json::json!({
+            "first": "PhoneInfo",
+            "seen": (1u32 << ControlKind::PhoneInfo as u8) | (1u32 << ControlKind::HandoffPrepare as u8) | (1u32 << 31)
+        })).unwrap();
+        let text = control_description(trace).unwrap();
+        assert_eq!(text, "首个 CAST 控制消息：手机信息；另见：接力连接准备");
+        assert!(
+            serde_json::from_value::<ControlTrace>(serde_json::json!({"first":"bogus","seen":0}))
+                .is_err()
+        );
     }
 
     #[test]

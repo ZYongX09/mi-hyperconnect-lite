@@ -27,7 +27,8 @@ pub use incoming::{inspect_group, receive, receive_direct};
 mod player;
 mod report;
 pub use report::{
-    DeviceSync, Reception, Report, Retirement, ScreenClose, SyncDetails, SyncMedium, SyncRejection,
+    ControlTrace, DeviceSync, Reception, Report, Retirement, ScreenClose, SyncDetails, SyncMedium,
+    SyncRejection,
 };
 #[cfg(any(target_os = "linux", test))]
 mod rtp;
@@ -196,6 +197,7 @@ struct Control {
     prepared: bool,
     handshake: bool,
     other_control: bool,
+    trace: ControlTrace,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -431,9 +433,13 @@ where
         }
         frames_left -= frames.len();
         for frame in frames {
-            let Ok(event) = desktop::decode(frame.message_type, &frame.payload) else {
+            let Ok((event, kind)) = desktop::decode_observed(frame.message_type, &frame.payload)
+            else {
                 return Outcome::InvalidResponse;
             };
+            if !control.created {
+                control.trace.observe(kind);
+            }
             match control.apply(event) {
                 Step::Wait => {}
                 Step::End(result) => return result,
@@ -646,6 +652,7 @@ async fn run(session: &Session, cancelled: impl Future<Output = Outcome>, mode: 
         Err(_) => Retirement::ReleaseTimeout,
     };
     Report {
+        controls: control.trace,
         close,
         retirement,
         ..Report::from(result)

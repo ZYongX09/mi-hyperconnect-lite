@@ -1,6 +1,65 @@
 //! Fixed categories only. A teardown problem must not replace the negotiation result.
 use super::Outcome;
+use crate::protocol::messages::mirror::desktop::ControlKind;
 use serde::{Deserialize, Serialize};
+
+/// Only pre-creation categories cross IPC, never payloads or peer-supplied numbers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlTrace {
+    pub first: Option<ControlKind>,
+    seen: u32,
+}
+
+impl ControlTrace {
+    pub(super) fn observe(&mut self, kind: ControlKind) {
+        self.first.get_or_insert(kind);
+        self.seen |= 1 << (kind as u8);
+    }
+
+    pub fn contains(self, kind: ControlKind) -> bool {
+        self.seen & (1 << (kind as u8)) != 0
+    }
+
+    pub fn kinds(self) -> impl Iterator<Item = ControlKind> {
+        use ControlKind::*;
+        let categories = [
+            Handshake,
+            MainScreen,
+            OtherScreen,
+            Prepare,
+            Size,
+            Receipt,
+            SubscreenUpdate,
+            ScreenUpdate,
+            UnknownConfig,
+            Permission,
+            Protection,
+            ProtectionOff,
+            Disconnect,
+            NetworkState,
+            P2pState,
+            Status,
+            PhoneInfo,
+            Simple,
+            PhoneTimeout,
+            WifiStatus,
+            HandoffPrepare,
+            ScreenButton,
+            ScreenCommand,
+            Relay,
+            FunctionStatus,
+            Broadcast,
+            Other,
+        ];
+        const {
+            assert!((Other as u8) < 32);
+        }
+        categories
+            .into_iter()
+            .filter(move |&kind| self.contains(kind))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reception {
@@ -88,6 +147,8 @@ pub struct Report {
     pub sync: DeviceSync,
     #[serde(default)]
     pub sync_details: SyncDetails,
+    #[serde(default)]
+    pub controls: ControlTrace,
     pub close: ScreenClose,
     pub retirement: Retirement,
     pub restore_unconfirmed: bool,
@@ -100,6 +161,7 @@ impl From<Outcome> for Report {
             reception: None,
             sync: DeviceSync::NotSeen,
             sync_details: SyncDetails::default(),
+            controls: ControlTrace::default(),
             close: ScreenClose::NotRequired,
             retirement: Retirement::NotRequired,
             restore_unconfirmed: false,
@@ -145,6 +207,8 @@ mod tests {
                 medium: Some(SyncMedium::Omitted),
                 rejection: Some(SyncRejection::InvalidDeviceMessage),
             };
+            report.controls.observe(ControlKind::SubscreenUpdate);
+            report.controls.observe(ControlKind::Other);
             report.close = ScreenClose::ChannelClosed;
             assert!(report.cleanup_unconfirmed());
             report.retirement = Retirement::ReleaseTimeout;

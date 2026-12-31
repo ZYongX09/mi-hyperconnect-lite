@@ -96,32 +96,103 @@ fn classify_parameters(mut bytes: &[u8]) -> Result<MediaParameters> {
     Ok(result)
 }
 
+/// Coarse observations only. These categories never select an action or grant permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
+pub enum ControlKind {
+    Handshake,
+    MainScreen,
+    OtherScreen,
+    Prepare,
+    Size,
+    Receipt,
+    SubscreenUpdate,
+    ScreenUpdate,
+    UnknownConfig,
+    Permission,
+    Protection,
+    ProtectionOff,
+    Disconnect,
+    NetworkState,
+    P2pState,
+    Status,
+    PhoneInfo,
+    Simple,
+    PhoneTimeout,
+    WifiStatus,
+    HandoffPrepare,
+    ScreenButton,
+    ScreenCommand,
+    Relay,
+    FunctionStatus,
+    Broadcast,
+    Other,
+}
+
+fn passive_kind(kind: u8, payload: &[u8]) -> ControlKind {
+    use super::{
+        TYPE_RELAY_APP, TYPE_RELAY_APP_INTENT, TYPE_RELAY_BROWSER, TYPE_RELAY_OFFICE,
+        TYPE_SIMPLE_EVENT,
+    };
+    match kind {
+        TYPE_SCREEN_COMMAND => ControlKind::ScreenCommand,
+        16 => ControlKind::PhoneInfo,
+        TYPE_SIMPLE_EVENT => match pb::DesktopSimpleEvent::decode(payload)
+            .ok()
+            .and_then(|msg| msg.event)
+        {
+            Some(11) => ControlKind::PhoneTimeout,
+            Some(13) => ControlKind::WifiStatus,
+            Some(16) => ControlKind::HandoffPrepare,
+            Some(36) => ControlKind::ScreenButton,
+            _ => ControlKind::Simple,
+        },
+        TYPE_RELAY_APP
+        | TYPE_RELAY_APP_INTENT
+        | TYPE_RELAY_BROWSER
+        | TYPE_RELAY_OFFICE
+        | 21
+        | 27 => ControlKind::Relay,
+        38 => ControlKind::Broadcast,
+        64 => ControlKind::FunctionStatus,
+        _ => ControlKind::Other,
+    }
+}
+
 pub fn decode(kind: u8, payload: &[u8]) -> Result<Event> {
+    decode_observed(kind, payload).map(|(event, _)| event)
+}
+
+pub fn decode_observed(kind: u8, payload: &[u8]) -> Result<(Event, ControlKind)> {
+    use ControlKind as Kind;
     Ok(match kind {
         HANDSHAKE => {
             pb::DesktopHandshake::decode(payload)?;
-            Event::Handshake
+            (Event::Handshake, Kind::Handshake)
         }
         TYPE_SCREEN => {
             let msg = pb::DesktopConfiguration::decode(payload)?;
             if msg.screen_id() != 0 {
                 return Ok(if msg.configuration() == 0 && !msg.acknowledged() {
-                    Event::OtherScreen
+                    (Event::OtherScreen, Kind::OtherScreen)
                 } else {
-                    Event::Other
+                    (Event::Other, Kind::SubscreenUpdate)
                 });
             }
             let media_parameters = classify_parameters(payload)?;
             match msg.configuration() {
-                3 => Event::Hidden,
+                3 => (Event::Hidden, Kind::ScreenUpdate),
                 _ if media_parameters != MediaParameters::Absent
                     && (msg.acknowledged() || msg.configuration() != 0) =>
                 {
-                    Event::MediaParametersChanged(media_parameters)
+                    (
+                        Event::MediaParametersChanged(media_parameters),
+                        Kind::ScreenUpdate,
+                    )
                 }
-                _ if msg.acknowledged() => Event::Other,
-                12 => Event::Prepare,
-                0 if msg.create_from() != 0 => Event::OtherScreen,
+                _ if msg.acknowledged() => (Event::Other, Kind::Receipt),
+                12 => (Event::Prepare, Kind::Prepare),
+                0 if msg.create_from() != 0 => (Event::OtherScreen, Kind::OtherScreen),
                 0 => {
                     let port = u16::try_from(msg.port())?;
                     ensure!(port >= 1024, "missing or reserved media port");
@@ -130,28 +201,38 @@ pub fn decode(kind: u8, payload: &[u8]) -> Result<Event> {
                         (1..=16384).contains(&width) && (1..=16384).contains(&height),
                         "invalid screen dimensions"
                     );
-                    Event::Created {
-                        port,
-                        width,
-                        height,
-                        media_parameters,
-                    }
+                    (
+                        Event::Created {
+                            port,
+                            width,
+                            height,
+                            media_parameters,
+                        },
+                        Kind::MainScreen,
+                    )
                 }
-                1 => Event::SizeChanged,
-                _ => Event::Other,
+                1 => (Event::SizeChanged, Kind::Size),
+                2 | 4..=11 | 13 | 14 => (Event::Other, Kind::ScreenUpdate),
+                _ => (Event::Other, Kind::UnknownConfig),
             }
         }
-        PERMISSION => Event::Permission(pb::ScreenPermission::decode(payload)?.state()),
+        PERMISSION => (
+            Event::Permission(pb::ScreenPermission::decode(payload)?.state()),
+            Kind::Permission,
+        ),
         VALUE_CHANGED => {
             let msg = pb::DesktopValue::decode(payload)?;
             match msg.kind() {
-                2 | 6 if msg.enabled != Some(false) => Event::Locked,
-                4 if msg.enabled != Some(false) => Event::Private,
-                5 => Event::Disconnected,
-                _ => Event::Other,
+                2 | 6 if msg.enabled != Some(false) => (Event::Locked, Kind::Protection),
+                4 if msg.enabled != Some(false) => (Event::Private, Kind::Protection),
+                2 | 4 | 6 => (Event::Other, Kind::ProtectionOff),
+                5 => (Event::Disconnected, Kind::Disconnect),
+                7 => (Event::Other, Kind::NetworkState),
+                12 => (Event::Other, Kind::P2pState),
+                _ => (Event::Other, Kind::Status),
             }
         }
-        _ => Event::Other,
+        _ => (Event::Other, passive_kind(kind, payload)),
     })
 }
 
@@ -166,6 +247,76 @@ mod tests {
         assert_eq!(close(301), [12, 3, 0, 0, 0, 8, 0xad, 2]);
         assert_eq!(size_receipt(), [5, 4, 0, 0, 0, 24, 1, 32, 1]);
         assert_eq!(decode(5, &size_receipt()[5..]).unwrap(), Event::Other);
+    }
+
+    #[test]
+    fn classify_passive_events_without_acting_on_values_or_unknown_codes() {
+        use ControlKind as Kind;
+        for (event, category) in [
+            (11, Kind::PhoneTimeout),
+            (13, Kind::WifiStatus),
+            (16, Kind::HandoffPrepare),
+            (36, Kind::ScreenButton),
+            (99, Kind::Simple),
+        ] {
+            let payload = [8, 42, 16, event, 26, 3, b'a', b'b', b'c'];
+            assert_eq!(
+                decode_observed(18, &payload).unwrap(),
+                (Event::Other, category)
+            );
+            assert_eq!(decode(18, &payload).unwrap(), Event::Other);
+        }
+        for (kind, category) in [
+            (16, Kind::PhoneInfo),
+            (18, Kind::Simple),
+            (22, Kind::Relay),
+            (38, Kind::Broadcast),
+            (64, Kind::FunctionStatus),
+            (255, Kind::Other),
+        ] {
+            assert_eq!(
+                decode_observed(kind, &[0xff]).unwrap(),
+                (Event::Other, category)
+            );
+        }
+        assert_eq!(
+            decode_observed(15, &[8, 7]).unwrap(),
+            (Event::Other, Kind::NetworkState)
+        );
+        assert_eq!(
+            decode_observed(15, &[8, 12]).unwrap(),
+            (Event::Other, Kind::P2pState)
+        );
+        assert_eq!(
+            decode_observed(15, &[8, 4, 48, 0]).unwrap(),
+            (Event::Other, Kind::ProtectionOff)
+        );
+        assert_eq!(
+            decode_observed(15, &[8, 4]).unwrap(),
+            (Event::Private, Kind::Protection)
+        );
+    }
+
+    #[test]
+    fn configuration_categories_keep_screen_and_parameter_precedence() {
+        use ControlKind as Kind;
+        for (data, category) in [
+            (&[32, 1][..], Kind::Receipt),
+            (&[16, 1, 24, 1], Kind::SubscreenUpdate),
+            (&[24, 4], Kind::ScreenUpdate),
+            (&[24, 99], Kind::UnknownConfig),
+        ] {
+            assert_eq!(decode_observed(5, data).unwrap(), (Event::Other, category));
+        }
+        assert_eq!(
+            decode_observed(5, &[32, 1, 0xd2, 1, 0]).unwrap().0,
+            Event::MediaParametersChanged(MediaParameters::Empty)
+        );
+        assert_eq!(
+            decode_observed(5, &[24, 3, 32, 1]).unwrap().0,
+            Event::Hidden
+        );
+        assert!(decode_observed(5, &[32, 1, 0xd2, 1, 3]).is_err());
     }
 
     #[test]

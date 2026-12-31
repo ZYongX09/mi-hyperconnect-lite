@@ -192,6 +192,50 @@ fn screen_is_bound_once_and_privacy_stops_it() {
 }
 
 #[tokio::test]
+async fn passive_controls_never_open_or_reply_and_only_precreation_categories_are_kept() {
+    use crate::protocol::messages::mirror::desktop::ControlKind as Kind;
+    let (tx, mut rx) = broadcast::channel(12);
+    let mut bytes = frame(16, b"synthetic-phone-info");
+    bytes.extend(frame(18, &[16, 16, 32, 1]));
+    bytes.extend(frame(15, &[8, 12]));
+    bytes.extend(frame(15, &[8, 12]));
+    bytes.extend(frame(5, &[32, 1]));
+    bytes.extend(frame(56, &[24, 2]));
+    bytes.extend(frame(5, &[40, 0xc4, 0x38, 48, 1, 56, 2]));
+    bytes.extend(frame(15, &[8, 4]));
+    for chunk in bytes.chunks(11) {
+        tx.send(ChannelEvent::Data(chunk.to_vec())).unwrap();
+    }
+    let mut control = Control {
+        incoming: true,
+        ..Control::default()
+    };
+    let result = negotiate(
+        &mut rx,
+        |_, _| async { panic!("the following protection notice must win") },
+        || panic!("no size receipt expected"),
+        &mut control,
+    )
+    .await;
+    assert_eq!(result, Outcome::Private);
+    assert_eq!(control.trace.first, Some(Kind::PhoneInfo));
+    assert_eq!(control.trace.kinds().count(), 6);
+    for kind in [
+        Kind::PhoneInfo,
+        Kind::HandoffPrepare,
+        Kind::P2pState,
+        Kind::Receipt,
+        Kind::Permission,
+        Kind::MainScreen,
+    ] {
+        assert!(control.trace.contains(kind));
+    }
+    assert!(!control.trace.contains(Kind::Protection));
+    let serialized = serde_json::to_string(&control.trace).unwrap();
+    assert!(!serialized.contains("synthetic"));
+}
+
+#[tokio::test]
 async fn same_packet_revocation_wins_before_opening_any_socket() {
     let create = frame(5, &[40, 0xc4, 0x38, 48, 1, 56, 2]);
     for (ending, expected) in [
