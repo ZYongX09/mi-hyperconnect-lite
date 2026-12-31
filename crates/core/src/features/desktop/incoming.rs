@@ -143,7 +143,7 @@ impl Receiver {
         close: ScreenClose,
         outcome: Outcome,
     ) -> Report {
-        let (retirement, sync) = listener.finish(session).await;
+        let (retirement, sync, sync_details) = listener.finish(session).await;
         let restore_unconfirmed = match self.link {
             Some(link) => !link.finish().await,
             None => false,
@@ -152,6 +152,7 @@ impl Receiver {
             outcome,
             reception: Some(self.reception),
             sync,
+            sync_details,
             close,
             retirement,
             restore_unconfirmed,

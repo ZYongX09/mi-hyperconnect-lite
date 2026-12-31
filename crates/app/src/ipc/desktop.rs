@@ -4,7 +4,7 @@ use super::*;
 use mi_core::{
     features::desktop::{
         Authentication, Availability, DeviceSync, Greeting, Outcome, Reception, Report, Retirement,
-        ScreenClose,
+        ScreenClose, SyncDetails, SyncMedium, SyncRejection,
     },
     protocol::messages::{mirror::desktop::MediaParameters, upgrade::DirectRejection},
 };
@@ -48,6 +48,44 @@ fn sync_label(sync: DeviceSync) -> &'static str {
         DeviceSync::Confirmed => "已收到匹配手机的同步确认",
         DeviceSync::Rejected => "同步被拒绝或未通过校验",
     }
+}
+
+fn sync_rejection(reason: SyncRejection) -> &'static str {
+    match reason {
+        SyncRejection::Binding => "同步连接与当前已认证的 CAST 会话不匹配",
+        SyncRejection::Service => "同步服务名与初始请求不一致",
+        SyncRejection::MissingTrust => "同步请求未提供配对信任等级",
+        SyncRejection::TrustMismatch => "同步请求的信任等级与已认证连接不匹配",
+        SyncRejection::Medium => "同步请求的连接类型不受支持",
+        SyncRejection::EmptyUpgrade => "同步请求附带了空的链路升级字段",
+        SyncRejection::Upgrade => "同步请求附带了额外的链路升级数据",
+        SyncRejection::PeerAck => "手机未接受同步服务应答",
+        SyncRejection::InvalidDeviceMessage => "设备同步消息格式异常或缺少设备信息",
+        SyncRejection::PeerStatus => "手机返回设备同步失败状态",
+        SyncRejection::DeviceIdentity => "同步设备与已认证手机不匹配",
+        SyncRejection::DeviceCapability => "未能复核手机的账号或妙享能力",
+    }
+}
+
+fn sync_description(stage: DeviceSync, details: SyncDetails) -> String {
+    let mut text = details
+        .rejection
+        .map(sync_rejection)
+        .unwrap_or_else(|| sync_label(stage))
+        .to_owned();
+    if details.attempts > 1 {
+        text.push_str(&format!("；第 {} 次同步", details.attempts));
+    }
+    if let Some(medium) = details.medium {
+        let label = match medium {
+            SyncMedium::Omitted => "未指定",
+            SyncMedium::Direct => "P2P",
+            SyncMedium::Wlan => "WLAN",
+            SyncMedium::Other => "其他",
+        };
+        text.push_str(&format!("；请求类型：{label}"));
+    }
+    text
 }
 
 fn cleanup_message(report: Report) -> Option<String> {
@@ -273,7 +311,10 @@ pub(crate) fn run(action: Check) -> Result<()> {
             Reception::DirectAttached | Reception::DirectReady
         ) || report.sync != DeviceSync::NotSeen
         {
-            println!("直连设备同步：{}。", sync_label(report.sync));
+            println!(
+                "直连设备同步：{}。",
+                sync_description(report.sync, report.sync_details)
+            );
         }
     }
     let result = print_outcome(action, report.outcome);
@@ -481,6 +522,39 @@ mod tests {
             assert!(bytes.len() < 64);
             assert_eq!(serde_json::from_slice::<Outcome>(&bytes).unwrap(), status);
         }
+    }
+
+    #[test]
+    fn direct_sync_distinguishes_request_shape_from_peer_and_device_rejection() {
+        use SyncRejection::*;
+        let mut labels = std::collections::BTreeSet::new();
+        for reason in [
+            Binding,
+            Service,
+            MissingTrust,
+            TrustMismatch,
+            Medium,
+            EmptyUpgrade,
+            Upgrade,
+            PeerAck,
+            InvalidDeviceMessage,
+            PeerStatus,
+            DeviceIdentity,
+            DeviceCapability,
+        ] {
+            let details = SyncDetails {
+                attempts: 6,
+                medium: Some(SyncMedium::Wlan),
+                rejection: Some(reason),
+            };
+            let label = sync_description(DeviceSync::Rejected, details);
+            assert!(label.contains("第 6 次同步") && label.contains("WLAN"));
+            assert!(labels.insert(label));
+        }
+        assert_eq!(
+            sync_description(DeviceSync::Confirmed, SyncDetails::default()),
+            sync_label(DeviceSync::Confirmed)
+        );
     }
 
     #[test]

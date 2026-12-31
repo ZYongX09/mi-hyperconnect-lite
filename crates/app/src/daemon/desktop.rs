@@ -100,8 +100,9 @@ impl CheckSlot {
             };
             if let Some(reception) = result.reception {
                 tracing::info!(
-                    "[desktop] receive: {reception:?}, sync={:?}, result={:?}, close={:?}, retirement={:?}, restore_unconfirmed={}",
+                    "[desktop] receive: {reception:?}, sync={:?}, sync_details={:?}, result={:?}, close={:?}, retirement={:?}, restore_unconfirmed={}",
                     result.sync,
+                    result.sync_details,
                     result.outcome,
                     result.close,
                     result.retirement,

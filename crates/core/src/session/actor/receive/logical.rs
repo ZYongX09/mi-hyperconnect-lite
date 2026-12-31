@@ -654,9 +654,9 @@ impl PhysicalActor {
         }
         #[cfg(target_os = "linux")]
         if let Some(owner) = &connection.cast_sync {
-            use crate::features::desktop::DeviceSync;
+            use crate::features::desktop::{DeviceSync, SyncRejection};
             if !self.cast_sync_authenticated(connection) {
-                owner.record_sync(DeviceSync::Rejected);
+                owner.reject_sync(SyncRejection::Binding);
                 return Ok(false);
             }
             owner.record_sync(DeviceSync::Authenticated);
@@ -853,7 +853,7 @@ impl PhysicalActor {
         #[cfg(target_os = "linux")]
         if let Some(owner) = &connection.cast_sync {
             if status != 0 {
-                owner.record_sync(crate::features::desktop::DeviceSync::Rejected);
+                owner.reject_sync(crate::features::desktop::SyncRejection::PeerAck);
                 return Ok(false);
             }
             self.start_cast_sync(connection)?;

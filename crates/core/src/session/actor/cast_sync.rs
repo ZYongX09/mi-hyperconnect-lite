@@ -2,7 +2,7 @@
 use super::{LogicalConnection, PhysicalActor, command::close_frame, logical::network_transport};
 use crate::{
     LinkKind, Result,
-    features::desktop::{self, Availability, DeviceSync},
+    features::desktop::{self, Availability, DeviceSync, SyncMedium, SyncRejection},
     protocol::messages::{
         data::NetworkingPayload,
         device::{
@@ -20,11 +20,34 @@ fn eligible(service: &str, trust: u32, full: u32, cached: Option<u64>) -> bool {
     service == NETWORKING && trust == TRUST_PAIR && full != 0 && matches!(cached, None | Some(6))
 }
 
-fn valid_request(request: &ServiceRequest, query: Option<&[u8]>) -> bool {
-    request.service() == NETWORKING
-        && request.trust() == TRUST_PAIR
-        && matches!(request.medium, None | Some(MEDIUM_P2P))
-        && query.is_none()
+// The logical request type can be WLAN even on an authenticated P2P carrier.
+// Only the parent CAST selects the route, never this field.
+fn sync_medium(request: &ServiceRequest) -> SyncMedium {
+    match request.medium {
+        None => SyncMedium::Omitted,
+        Some(MEDIUM_P2P) => SyncMedium::Direct,
+        Some(crate::session::MEDIUM_LAN) => SyncMedium::Wlan,
+        Some(_) => SyncMedium::Other,
+    }
+}
+
+fn check_request(request: &ServiceRequest, query: Option<&[u8]>) -> Result<(), SyncRejection> {
+    if request.service() != NETWORKING {
+        return Err(SyncRejection::Service);
+    }
+    match request.trust {
+        None => return Err(SyncRejection::MissingTrust),
+        Some(TRUST_PAIR) => {}
+        Some(_) => return Err(SyncRejection::TrustMismatch),
+    }
+    if sync_medium(request) == SyncMedium::Other {
+        return Err(SyncRejection::Medium);
+    }
+    match query {
+        None => Ok(()),
+        Some([]) => Err(SyncRejection::EmptyUpgrade),
+        Some(_) => Err(SyncRejection::Upgrade),
+    }
 }
 
 fn direct_device(own: &NetworkDevice) -> NetworkDevice {
@@ -43,37 +66,40 @@ fn direct_device(own: &NetworkDevice) -> NetworkDevice {
 enum Exchange {
     Reply,
     Confirmed,
-    Stop,
+    Stop(SyncRejection),
     Ignore,
 }
 
 fn exchange(clear: &[u8], id: &str, short: &str, account: &str) -> Exchange {
     let Ok(payload) = NetworkingPayload::decode(clear) else {
-        return Exchange::Ignore;
+        return Exchange::Stop(SyncRejection::InvalidDeviceMessage);
     };
     if payload.module != 0 {
         return Exchange::Ignore;
     }
     let Ok(envelope) = NetworkingEnvelope::decode(payload.body.as_slice()) else {
-        return Exchange::Stop;
+        return Exchange::Stop(SyncRejection::InvalidDeviceMessage);
     };
     let (device, action) = match (envelope.kind(), envelope.sync, envelope.reply) {
         (1, Some(sync), None) => (sync.device, Exchange::Reply),
         (2, None, Some(reply)) if reply.status() == 0 => (reply.device, Exchange::Confirmed),
-        (1 | 2, _, _) => return Exchange::Stop,
+        (2, None, Some(_)) => return Exchange::Stop(SyncRejection::PeerStatus),
+        (1 | 2, _, _) => return Exchange::Stop(SyncRejection::InvalidDeviceMessage),
         _ => return Exchange::Ignore,
     };
     let Some(device) = device else {
-        return Exchange::Stop;
+        return Exchange::Stop(SyncRejection::InvalidDeviceMessage);
     };
     if device.full_id() != id.as_bytes()
         || device
             .short_id
             .as_deref()
             .is_some_and(|s| !s.eq_ignore_ascii_case(short))
-        || desktop::availability(&device, 1, short, account) != Availability::Ready
     {
-        return Exchange::Stop;
+        return Exchange::Stop(SyncRejection::DeviceIdentity);
+    }
+    if desktop::availability(&device, 1, short, account) != Availability::Ready {
+        return Exchange::Stop(SyncRejection::DeviceCapability);
     }
     action
 }
@@ -123,7 +149,7 @@ impl PhysicalActor {
             return None;
         }
         let (ticket, _) = self.direct_cast()?;
-        ticket.record_sync(DeviceSync::Requested);
+        ticket.begin_sync();
         Some(ticket.clone())
     }
 
@@ -170,15 +196,20 @@ impl PhysicalActor {
         request: &ServiceRequest,
         query: Option<&[u8]>,
     ) -> bool {
-        let accepted = self.cast_sync_authenticated(c) && valid_request(request, query);
-        if let Some(owner) = &c.cast_sync {
-            owner.record_sync(if accepted {
-                DeviceSync::Accepted
-            } else {
-                DeviceSync::Rejected
-            });
+        let Some(owner) = &c.cast_sync else {
+            return false;
+        };
+        if !self.cast_sync_authenticated(c) {
+            owner.reject_sync(SyncRejection::Binding);
+            return false;
         }
-        accepted
+        owner.record_medium(sync_medium(request));
+        if let Err(reason) = check_request(request, query) {
+            owner.reject_sync(reason);
+            return false;
+        }
+        owner.record_sync(DeviceSync::Accepted);
+        true
     }
 
     pub(super) fn start_cast_sync(&mut self, c: &mut LogicalConnection) -> Result<()> {
@@ -218,8 +249,8 @@ impl PhysicalActor {
                 owner.record_sync(DeviceSync::Replied);
             }
             Exchange::Confirmed => owner.record_sync(DeviceSync::Confirmed),
-            Exchange::Stop => {
-                owner.record_sync(DeviceSync::Rejected);
+            Exchange::Stop(reason) => {
+                owner.reject_sync(reason);
                 tracing::warn!(target: "session", "[desktop] Direct device sync not confirmed; stopping CAST");
                 self.stop_unverified_cast();
             }
@@ -280,16 +311,62 @@ mod tests {
         for cached in [None, Some(6)] {
             assert!(eligible(NETWORKING, TRUST_PAIR, 12, cached));
         }
+    }
+
+    #[test]
+    fn wlan_request_is_logical_and_never_an_upgrade_or_an_identity_grant() {
+        use crate::protocol::messages::lyra::LogicalBody;
+        use crate::session::MEDIUM_LAN;
         let mut request = make_service_request(NETWORKING.into(), vec![], TRUST_PAIR, 10000, None);
-        assert!(valid_request(&request, None));
-        request.medium = Some(MEDIUM_P2P);
-        assert!(valid_request(&request, None));
-        assert!(!valid_request(&request, Some(&[])));
-        request.medium = Some(crate::session::MEDIUM_LAN);
-        assert!(!valid_request(&request, None));
-        request.medium = None;
-        request.trust = Some(48);
-        assert!(!valid_request(&request, None));
+        for (medium, category) in [
+            (None, SyncMedium::Omitted),
+            (Some(MEDIUM_P2P), SyncMedium::Direct),
+            (Some(MEDIUM_LAN), SyncMedium::Wlan),
+        ] {
+            request.medium = medium;
+            let encoded = LogicalBody::ServiceRequest {
+                request: request.clone(),
+                upgrade_query: None,
+            }
+            .encode_inner();
+            let LogicalBody::ServiceRequest {
+                request,
+                upgrade_query,
+            } = LogicalBody::decode_inner(&encoded).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(sync_medium(&request), category);
+            assert_eq!(check_request(&request, upgrade_query.as_deref()), Ok(()));
+            assert_eq!(
+                check_request(&request, Some(&[])),
+                Err(SyncRejection::EmptyUpgrade)
+            );
+            assert_eq!(
+                check_request(&request, Some(&[1])),
+                Err(SyncRejection::Upgrade)
+            );
+        }
+        for medium in [0, 2, 0x100, 0x4000, MEDIUM_LAN | MEDIUM_P2P, u64::MAX] {
+            request.medium = Some(medium);
+            assert_eq!(check_request(&request, None), Err(SyncRejection::Medium));
+        }
+        request.medium = Some(MEDIUM_LAN);
+        request.trust = None;
+        assert_eq!(
+            check_request(&request, None),
+            Err(SyncRejection::MissingTrust)
+        );
+        for trust in [0, 48, u32::MAX] {
+            request.trust = Some(trust);
+            assert_eq!(
+                check_request(&request, None),
+                Err(SyncRejection::TrustMismatch)
+            );
+        }
+        request.trust = Some(TRUST_PAIR);
+        request.service = Some(CAST_SERVICE.into());
+        assert_eq!(check_request(&request, None), Err(SyncRejection::Service));
     }
 
     #[test]
@@ -331,23 +408,35 @@ mod tests {
         );
         assert_eq!(
             check(0, encode_networking_reply(1, 1, &device)),
-            Exchange::Stop
+            Exchange::Stop(SyncRejection::PeerStatus)
         );
-        assert_eq!(check(0, vec![0xff]), Exchange::Stop);
+        assert_eq!(
+            check(0, vec![0xff]),
+            Exchange::Stop(SyncRejection::InvalidDeviceMessage)
+        );
         let mut both =
             NetworkingEnvelope::decode(encode_networking_sync(1, &device).as_slice()).unwrap();
         both.reply = Some(Default::default());
-        assert_eq!(check(0, both.encode_to_vec()), Exchange::Stop);
+        assert_eq!(
+            check(0, both.encode_to_vec()),
+            Exchange::Stop(SyncRejection::InvalidDeviceMessage)
+        );
         device.full_id.as_mut().unwrap()[63] = b'B';
-        assert_eq!(check(0, encode_networking_sync(1, &device)), Exchange::Stop);
+        assert_eq!(
+            check(0, encode_networking_sync(1, &device)),
+            Exchange::Stop(SyncRejection::DeviceIdentity)
+        );
         let mut changed = phone();
         changed.account_id = None;
         assert_eq!(
             check(0, encode_networking_reply(0, 1, &changed)),
-            Exchange::Stop
+            Exchange::Stop(SyncRejection::DeviceCapability)
         );
         let mut off = phone();
         off.services[0].data.as_mut().unwrap()[1] = 0x0c;
-        assert_eq!(check(0, encode_networking_sync(1, &off)), Exchange::Stop);
+        assert_eq!(
+            check(0, encode_networking_sync(1, &off)),
+            Exchange::Stop(SyncRejection::DeviceCapability)
+        );
     }
 }

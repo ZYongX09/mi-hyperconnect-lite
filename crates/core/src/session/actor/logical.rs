@@ -282,6 +282,13 @@ impl PhysicalActor {
             c.auth.complete(),
             "rejected service request before authentication completed"
         );
+        #[cfg(target_os = "linux")]
+        if request.service() != c.service
+            && let Some(owner) = &c.cast_sync
+        {
+            owner.reject_sync(crate::features::desktop::SyncRejection::Service);
+            return Ok(false);
+        }
         ensure!(
             request.service() == c.service,
             "logical service name changed"

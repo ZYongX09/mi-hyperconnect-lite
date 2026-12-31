@@ -27,6 +27,38 @@ pub enum DeviceSync {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncMedium {
+    Omitted,
+    Direct,
+    Wlan,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncRejection {
+    Binding,
+    Service,
+    MissingTrust,
+    TrustMismatch,
+    Medium,
+    EmptyUpgrade,
+    Upgrade,
+    PeerAck,
+    InvalidDeviceMessage,
+    PeerStatus,
+    DeviceIdentity,
+    DeviceCapability,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncDetails {
+    pub attempts: u8,
+    pub medium: Option<SyncMedium>,
+    pub rejection: Option<SyncRejection>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScreenClose {
     NotRequired,
     Sent,
@@ -54,6 +86,8 @@ pub struct Report {
     pub outcome: Outcome,
     pub reception: Option<Reception>,
     pub sync: DeviceSync,
+    #[serde(default)]
+    pub sync_details: SyncDetails,
     pub close: ScreenClose,
     pub retirement: Retirement,
     pub restore_unconfirmed: bool,
@@ -65,6 +99,7 @@ impl From<Outcome> for Report {
             outcome,
             reception: None,
             sync: DeviceSync::NotSeen,
+            sync_details: SyncDetails::default(),
             close: ScreenClose::NotRequired,
             retirement: Retirement::NotRequired,
             restore_unconfirmed: false,
@@ -104,7 +139,12 @@ mod tests {
             let mut report = Report::from(outcome);
             assert!(!report.cleanup_unconfirmed());
             report.reception = Some(Reception::DirectReady);
-            report.sync = DeviceSync::Authenticated;
+            report.sync = DeviceSync::Rejected;
+            report.sync_details = SyncDetails {
+                attempts: u8::MAX,
+                medium: Some(SyncMedium::Omitted),
+                rejection: Some(SyncRejection::InvalidDeviceMessage),
+            };
             report.close = ScreenClose::ChannelClosed;
             assert!(report.cleanup_unconfirmed());
             report.retirement = Retirement::ReleaseTimeout;

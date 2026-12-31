@@ -26,7 +26,9 @@ pub use incoming::{inspect_group, receive, receive_direct};
 #[cfg(target_os = "linux")]
 mod player;
 mod report;
-pub use report::{DeviceSync, Reception, Report, Retirement, ScreenClose};
+pub use report::{
+    DeviceSync, Reception, Report, Retirement, ScreenClose, SyncDetails, SyncMedium, SyncRejection,
+};
 #[cfg(any(target_os = "linux", test))]
 mod rtp;
 mod rtsp;

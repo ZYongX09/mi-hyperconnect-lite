@@ -1,7 +1,7 @@
 //! A fresh inbound CAST belongs to one explicit waiter, never the shared CAST pool.
 use super::{Channel, Command, LinkKind, Session};
 use crate::{
-    features::desktop::{DeviceSync, Outcome, Retirement},
+    features::desktop::{DeviceSync, Outcome, Retirement, SyncDetails, SyncMedium, SyncRejection},
     protocol::messages::upgrade::UpgradeOffer,
 };
 use std::{
@@ -44,19 +44,44 @@ pub(crate) fn desktop_lease() -> Result<File, Outcome> {
 }
 
 #[derive(Clone)]
-pub(crate) struct Ticket(Arc<Mutex<DeviceSync>>);
+pub(crate) struct Ticket(Arc<Mutex<(DeviceSync, SyncDetails)>>);
 
 impl Ticket {
     pub(super) fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    pub(super) fn record_sync(&self, stage: DeviceSync) {
-        let mut current = crate::common::lock_or_recover(&self.0, "desktop.sync");
-        *current = (*current).max(stage);
+    pub(super) fn begin_sync(&self) {
+        let mut state = crate::common::lock_or_recover(&self.0, "desktop.sync");
+        let attempts = state.1.attempts.saturating_add(1);
+        // A new logical connection starts a new attempt, not a continuation of a rejection.
+        *state = (
+            DeviceSync::Requested,
+            SyncDetails {
+                attempts,
+                ..Default::default()
+            },
+        );
     }
 
-    fn sync(&self) -> DeviceSync {
+    pub(super) fn record_sync(&self, stage: DeviceSync) {
+        let mut state = crate::common::lock_or_recover(&self.0, "desktop.sync");
+        state.0 = state.0.max(stage);
+    }
+
+    pub(super) fn record_medium(&self, medium: SyncMedium) {
+        crate::common::lock_or_recover(&self.0, "desktop.sync")
+            .1
+            .medium = Some(medium);
+    }
+
+    pub(super) fn reject_sync(&self, reason: SyncRejection) {
+        let mut state = crate::common::lock_or_recover(&self.0, "desktop.sync");
+        state.0 = DeviceSync::Rejected;
+        state.1.rejection = Some(reason);
+    }
+
+    fn sync(&self) -> (DeviceSync, SyncDetails) {
         *crate::common::lock_or_recover(&self.0, "desktop.sync")
     }
 }
@@ -147,7 +172,7 @@ pub(crate) struct Listener {
 
 pub(super) fn pair(policy: Policy) -> (Request, Listener) {
     let (tx, rx) = mpsc::channel(4);
-    let ticket = Ticket(Arc::new(Mutex::new(DeviceSync::NotSeen)));
+    let ticket = Ticket(Arc::default());
     (
         Request {
             ticket: ticket.clone(),
@@ -181,7 +206,7 @@ impl Listener {
         self.notices.recv().await
     }
 
-    pub async fn finish(mut self, session: &Session) -> (Retirement, DeviceSync) {
+    pub async fn finish(mut self, session: &Session) -> (Retirement, DeviceSync, SyncDetails) {
         self.notices.close();
         let retired = self
             .stop(&session.inner.commands, Duration::from_secs(3))
@@ -192,7 +217,8 @@ impl Listener {
             }
             other => other,
         };
-        (retired, self.ticket.sync())
+        let (stage, details) = self.ticket.sync();
+        (retired, stage, details)
     }
 
     async fn stop(&self, commands: &mpsc::Sender<Command>, budget: Duration) -> Retirement {
@@ -279,12 +305,31 @@ mod tests {
     fn device_sync_progress_belongs_to_one_ticket_only() {
         let (request, first) = pair(Policy::AllowDirect);
         let (_, second) = pair(Policy::AllowDirect);
+        for attempt in 1..=6 {
+            request.ticket.begin_sync();
+            request.ticket.record_medium(SyncMedium::Other);
+            request.ticket.reject_sync(SyncRejection::Medium);
+            let (stage, details) = first.ticket.sync();
+            assert_eq!(stage, DeviceSync::Rejected);
+            assert_eq!(details.attempts, attempt);
+            assert_eq!(details.rejection, Some(SyncRejection::Medium));
+        }
+        request.ticket.begin_sync();
+        let (stage, details) = first.ticket.sync();
+        assert_eq!(stage, DeviceSync::Requested);
+        assert_eq!(details.medium, None);
+        assert_eq!(details.rejection, None);
+        request.ticket.record_medium(SyncMedium::Wlan);
         request.ticket.record_sync(DeviceSync::Confirmed);
         request.ticket.record_sync(DeviceSync::Sent);
-        assert_eq!(first.ticket.sync(), DeviceSync::Confirmed);
-        request.ticket.record_sync(DeviceSync::Rejected);
-        assert_eq!(first.ticket.sync(), DeviceSync::Rejected);
-        assert_eq!(second.ticket.sync(), DeviceSync::NotSeen);
+        let (stage, details) = first.ticket.sync();
+        assert_eq!(stage, DeviceSync::Confirmed);
+        assert_eq!(details.attempts, 7);
+        assert_eq!(details.medium, Some(SyncMedium::Wlan));
+        assert_eq!(
+            second.ticket.sync(),
+            (DeviceSync::NotSeen, SyncDetails::default())
+        );
     }
 
     #[tokio::test]
