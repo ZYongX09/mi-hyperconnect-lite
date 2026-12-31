@@ -96,6 +96,50 @@ fn classify_parameters(mut bytes: &[u8]) -> Result<MediaParameters> {
     Ok(result)
 }
 
+/// An app relay must echo the initiating session, never a local clock or a previous request.
+pub struct AppRelay(std::num::NonZeroU64);
+
+impl AppRelay {
+    pub fn acknowledgement(&self) -> Vec<u8> {
+        super::simple_event(self.0.get(), 17, 1)
+    }
+}
+
+pub enum RelayPrepare {
+    App(AppRelay),
+    MissingType,
+    OtherType,
+    MissingSession,
+}
+
+/// The simple event's value is a oneof. Reject duplicates and conflicting arms
+/// before treating field 4 as an app relay; do not project strings or payloads.
+pub fn relay_prepare(mut bytes: &[u8]) -> Result<RelayPrepare> {
+    use prost::encoding::{WireType, decode_key, decode_varint};
+    let (mut session, mut event, mut relay) = (None, None, None);
+    while !bytes.is_empty() {
+        let (tag, wire) = decode_key(&mut bytes)?;
+        ensure!(wire == WireType::Varint, "invalid relay value");
+        let field = match tag {
+            1 => &mut session,
+            2 => &mut event,
+            4 => &mut relay,
+            _ => anyhow::bail!("unsupported relay field"),
+        };
+        ensure!(field.is_none(), "duplicate relay field");
+        *field = Some(decode_varint(&mut bytes)?);
+    }
+    ensure!(event == Some(16), "not a relay prepare event");
+    Ok(match relay {
+        None => RelayPrepare::MissingType,
+        Some(1) => match session.and_then(std::num::NonZeroU64::new) {
+            Some(id) => RelayPrepare::App(AppRelay(id)),
+            None => RelayPrepare::MissingSession,
+        },
+        Some(_) => RelayPrepare::OtherType,
+    })
+}
+
 /// Coarse observations only. These categories never select an action or grant permission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
@@ -127,6 +171,7 @@ pub enum ControlKind {
     FunctionStatus,
     Broadcast,
     Other,
+    AppLocked,
 }
 
 fn passive_kind(kind: u8, payload: &[u8]) -> ControlKind {
@@ -141,6 +186,7 @@ fn passive_kind(kind: u8, payload: &[u8]) -> ControlKind {
             .ok()
             .and_then(|msg| msg.event)
         {
+            Some(8) => ControlKind::AppLocked,
             Some(11) => ControlKind::PhoneTimeout,
             Some(13) => ControlKind::WifiStatus,
             Some(16) => ControlKind::HandoffPrepare,
@@ -247,6 +293,65 @@ mod tests {
         assert_eq!(close(301), [12, 3, 0, 0, 0, 8, 0xad, 2]);
         assert_eq!(size_receipt(), [5, 4, 0, 0, 0, 24, 1, 32, 1]);
         assert_eq!(decode(5, &size_receipt()[5..]).unwrap(), Event::Other);
+    }
+
+    #[test]
+    fn app_relay_echoes_only_the_current_session_in_the_connect_response() {
+        let RelayPrepare::App(app) = relay_prepare(&[8, 0xac, 2, 16, 16, 32, 1]).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            app.acknowledgement(),
+            [18, 7, 0, 0, 0, 8, 0xac, 2, 16, 17, 32, 1]
+        );
+        assert_eq!(
+            super::super::open_mirror_from_send_app(),
+            [12, 4, 0, 0, 0, 24, 4, 56, 6]
+        );
+        assert_eq!(
+            decode_observed(18, &[16, 8]).unwrap().1,
+            ControlKind::AppLocked
+        );
+    }
+
+    #[test]
+    fn incomplete_ambiguous_and_non_app_prepares_cannot_issue_a_reply() {
+        for bytes in [&[16, 16, 32, 1][..], &[8, 0, 16, 16, 32, 1]] {
+            assert!(matches!(
+                relay_prepare(bytes),
+                Ok(RelayPrepare::MissingSession)
+            ));
+        }
+        assert!(matches!(
+            relay_prepare(&[8, 1, 16, 16]),
+            Ok(RelayPrepare::MissingType)
+        ));
+        for kind in [0, 2, 6, 127] {
+            assert!(matches!(
+                relay_prepare(&[8, 1, 16, 16, 32, kind]),
+                Ok(RelayPrepare::OtherType)
+            ));
+        }
+        let prepare = [8, 1, 16, 16, 32, 1];
+        for extra in [
+            &[8, 2][..],
+            &[16, 16],
+            &[16, 17],
+            &[32, 1],
+            &[26, 0],
+            &[40, 2],
+            &[48, 1],
+            &[56, 1],
+            &[32, 0x80],
+        ] {
+            assert!(relay_prepare(&[prepare.as_slice(), extra].concat()).is_err());
+            assert!(relay_prepare(&[extra, prepare.as_slice()].concat()).is_err());
+        }
+        assert!(relay_prepare(&[8, 1, 16, 17, 32, 1]).is_err());
+        assert!(
+            relay_prepare(&[8, 1, 16, 16, 32, 0x81, 0x80, 0x80, 0x80, 0x10])
+                .is_ok_and(|kind| matches!(kind, RelayPrepare::OtherType))
+        );
     }
 
     #[test]

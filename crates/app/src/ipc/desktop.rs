@@ -4,7 +4,8 @@ use super::*;
 use mi_core::{
     features::desktop::{
         Authentication, Availability, ControlTrace, DeviceSync, Greeting, Outcome, Reception,
-        Report, Retirement, ScreenClose, SyncDetails, SyncFrame, SyncMedium, SyncRejection,
+        RelayStatus, Report, Retirement, ScreenClose, SyncDetails, SyncFrame, SyncMedium,
+        SyncRejection,
     },
     protocol::messages::{
         mirror::desktop::{ControlKind, MediaParameters},
@@ -136,6 +137,7 @@ fn control_label(kind: ControlKind) -> &'static str {
         Relay => "接力业务",
         FunctionStatus => "功能可用性",
         Broadcast => "广播通知",
+        AppLocked => "应用已锁定",
         Other => "未分类消息",
     }
 }
@@ -151,6 +153,21 @@ fn control_description(trace: ControlTrace) -> Option<String> {
     if !others.is_empty() {
         text.push_str("；另见：");
         text.push_str(&others.join("、"));
+    }
+    if let Some(relay) = trace.relay {
+        let label = match relay {
+            RelayStatus::App => "应用接力，未启用接力应答",
+            RelayStatus::OtherType => "非应用接力，不应答",
+            RelayStatus::MissingType => "未提供接力类型，不应答",
+            RelayStatus::NoSession => "缺少有效接力会话，不应答",
+            RelayStatus::Invalid => "准备字段有冲突或格式不支持，不应答",
+            RelayStatus::WaitSync => "应用接力，应答前检查已结束，未发送请求",
+            RelayStatus::Blocked => "本次接力不符合应答条件，未应答",
+            RelayStatus::AckQueued => "应用接力应答已排队，未申请镜像",
+            RelayStatus::OpenQueued => "应用接力应答和镜像请求均已排队，未确认手机接受",
+            RelayStatus::SendFailed => "接力应答未能排队，未申请镜像",
+        };
+        text.push_str(&format!("；接力：{label}"));
     }
     Some(text)
 }
@@ -239,11 +256,16 @@ pub(crate) enum Check {
     ListenDirect,
     /// Allow one phone-initiated Wi-Fi Direct handoff and display; may disconnect Wi-Fi.
     ReceiveDirect,
+    /// Reply to one verified Direct app handoff and request its mirror; no playback.
+    RelayDirect,
 }
 
 impl Check {
     pub(crate) fn allows_direct(self) -> bool {
-        matches!(self, Self::ListenDirect | Self::ReceiveDirect)
+        matches!(
+            self,
+            Self::ListenDirect | Self::ReceiveDirect | Self::RelayDirect
+        )
     }
 
     pub(crate) fn reserves_transfer(self) -> bool {
@@ -276,7 +298,7 @@ pub(super) async fn serve(
     let budget = match check {
         Check::View | Check::Receive | Check::ReceiveDirect => 1920,
         Check::InspectGroup => 90,
-        Check::ListenDirect => 180,
+        Check::ListenDirect | Check::RelayDirect => 180,
         Check::Listen => 140,
         Check::Inspect => 65,
         Check::Status | Check::Probe => 55,
@@ -308,7 +330,7 @@ fn request(ep: &IpcEndpoint, action: Check) -> Result<Report> {
         Check::Inspect => 70,
         Check::View | Check::Receive | Check::ReceiveDirect => 1930,
         Check::InspectGroup => 100,
-        Check::ListenDirect => 190,
+        Check::ListenDirect | Check::RelayDirect => 190,
         Check::Listen => 150,
     };
     stream.set_read_timeout(Some(Duration::from_secs(seconds)))?;
@@ -363,10 +385,11 @@ pub(crate) fn run(action: Check) -> Result<()> {
     if action.allows_direct() {
         println!(
             "本次允许手机发起 Wi-Fi Direct，可能暂时断网。{}请在手机上发起一次妙享桌面。结束后请等原 Wi-Fi 恢复，不要强行停止后台。",
-            if action == Check::ListenDirect {
-                "只检查，不播放。"
-            } else {
-                "等播放器准备窗口出现后再操作，按 Esc 退出。"
+            match action {
+                Check::RelayDirect =>
+                    "仅在核对同一手机发起的应用接力后，应答一次并申请镜像。请在手机上确认授权；只检查，不播放。",
+                Check::ListenDirect => "只检查，不播放。",
+                _ => "等播放器准备窗口出现后再操作，按 Esc 退出。",
             }
         );
     }
@@ -425,7 +448,10 @@ fn print_outcome(action: Check, result: Outcome) -> Result<()> {
             greeting,
         } if action == Check::Probe
             || (media_parameters == MediaParameters::NonEmpty
-                && matches!(action, Check::Inspect | Check::Listen | Check::ListenDirect)) =>
+                && matches!(
+                    action,
+                    Check::Inspect | Check::Listen | Check::ListenDirect | Check::RelayDirect
+                )) =>
         {
             let category = match greeting {
                 Greeting::Standard => "未见已知认证头，不代表可以明文播放",
@@ -456,7 +482,11 @@ fn print_outcome(action: Check, result: Outcome) -> Result<()> {
         Outcome::WfdQuery {
             media_parameters,
             offer,
-        } if matches!(action, Check::Inspect | Check::Listen | Check::ListenDirect) => {
+        } if matches!(
+            action,
+            Check::Inspect | Check::Listen | Check::ListenDirect | Check::RelayDirect
+        ) =>
+        {
             println!(
                 "主屏创建时附加媒体参数：{}。",
                 parameter_label(media_parameters)
@@ -520,6 +550,10 @@ fn print_outcome(action: Check, result: Outcome) -> Result<()> {
                 Outcome::NoResponse => "CAST 已就绪，25 秒内未收到完整的主屏控制帧。",
                 Outcome::HandshakeOnly => "只收到 CAST 握手，25 秒内未收到主屏创建通知。",
                 Outcome::ControlOnly => "已收到 CAST 控制消息，25 秒内未收到有效主屏创建通知。",
+                Outcome::RelayEnded => "接力请求超时、重复或设备同步已改变，已停止本次检查。",
+                Outcome::RelayNeedsDirect => "本次没有建立专属 Direct 通道，未应答接力或请求镜像。",
+                Outcome::RelayFailed => "接力发送未完成，已停止检查，不会自动重试。",
+                Outcome::AppLocked => "手机已锁定应用，已停止检查。",
                 Outcome::WaitingPermission =>
                     "手机发送了等待授权通知，本次会话已停止。请核对手机端是否已允许。",
                 Outcome::PermissionDenied => "手机未授予录屏权限，已停止检查。",
@@ -718,6 +752,7 @@ mod tests {
         for (mode, name) in [
             (Check::ListenDirect, "listen-direct"),
             (Check::ReceiveDirect, "receive-direct"),
+            (Check::RelayDirect, "relay-direct"),
         ] {
             assert!(mode.allows_direct());
             assert_eq!(serde_json::to_value(mode).unwrap(), name);
@@ -772,6 +807,7 @@ mod tests {
             Check::InspectGroup,
             Check::ListenDirect,
             Check::ReceiveDirect,
+            Check::RelayDirect,
         ] {
             let client = ep.clone();
             let result = tokio::task::spawn_blocking(move || request(&client, mode));
@@ -790,7 +826,10 @@ mod tests {
                     group_address_present: true,
                     static_hint: false,
                 }
-            } else if matches!(mode, Check::Probe | Check::ListenDirect) {
+            } else if matches!(
+                mode,
+                Check::Probe | Check::ListenDirect | Check::RelayDirect
+            ) {
                 Outcome::WfdOptions {
                     media_parameters: MediaParameters::NonEmpty,
                     greeting: Greeting::Authentication(Authentication::MiPlay),
@@ -808,6 +847,13 @@ mod tests {
                 Outcome::NoPhone
             };
             let mut report = Report::from(response);
+            if mode == Check::RelayDirect {
+                report.reception = Some(Reception::DirectReady);
+                report.sync = DeviceSync::Replied;
+                report.sync_details.frame = Some(SyncFrame::Sdk);
+                report.controls.first = Some(ControlKind::HandoffPrepare);
+                report.controls.relay = Some(RelayStatus::OpenQueued);
+            }
             if mode == Check::ListenDirect {
                 report.reception = Some(Reception::DirectReady);
                 report.sync = DeviceSync::Confirmed;

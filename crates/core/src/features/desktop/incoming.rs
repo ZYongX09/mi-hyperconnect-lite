@@ -1,7 +1,9 @@
-//! Phone-initiated screens never send a local OPEN or claim an old SDK channel.
+//! Phone-initiated screens never claim an old SDK channel. Only the separate
+//! relay probe can respond to an app handoff and request its mirror.
 use super::{
     Availability, Control, ControlTrace, DesktopGate, Mode, Outcome, Reception, Report,
-    ScreenClose, close_screen, connect_media, desktop, negotiate, same_lan, show, status,
+    ScreenClose, close_screen, connect_media, desktop, negotiate_with_relay, relay, same_lan, show,
+    status,
 };
 use crate::{
     LinkKind, Session,
@@ -39,6 +41,21 @@ pub async fn receive_direct(
     receive_once(session, cancelled, display, Policy::AllowDirect).await
 }
 
+/// Explicit, single-use app handoff on the initiating phone's Direct channel.
+pub async fn relay_direct(session: &Session, cancelled: impl Future<Output = ()>) -> Report {
+    run(
+        session,
+        async {
+            cancelled.await;
+            Outcome::ChannelClosed
+        },
+        Mode::Inspect,
+        Policy::AllowDirect,
+        true,
+    )
+    .await
+}
+
 async fn receive_once(
     session: &Session,
     cancelled: impl Future<Output = ()>,
@@ -56,6 +73,7 @@ async fn receive_once(
         },
         Mode::Inspect,
         policy,
+        false,
     )
     .await
 }
@@ -180,6 +198,7 @@ pub(super) async fn run(
     cancelled: impl Future<Output = Outcome>,
     mode: Mode,
     policy: Policy,
+    respond_to_relay: bool,
 ) -> Report {
     let gate = session.extension::<DesktopGate>();
     let Ok(_owner) = gate.0.try_lock() else {
@@ -253,6 +272,9 @@ pub(super) async fn run(
                 Ok(channel) => channel,
                 Err(e) => return e,
             };
+            if respond_to_relay && (channel.link_kind() != LinkKind::Direct || receiver.route.is_none()) {
+                return Outcome::RelayNeedsDirect;
+            }
             let local = channel.local_ip();
             let peer = channel.peer_ip();
             if channel.is_closed() || channel.service() != CAST || local != session.local_ip()
@@ -267,6 +289,18 @@ pub(super) async fn run(
             let channel = &*active.insert(channel);
             let mut incoming = channel.subscribe();
             let receiver = &receiver;
+            let send = |data: &[u8]| {
+                anyhow::ensure!(receiver.valid(session) && !channel.is_closed()
+                    && channel.service() == CAST && channel.link_kind() == LinkKind::Direct
+                    && session.peer_ip() == peer && session.local_ip() == local
+                    && *session.desktop_availability().borrow() == Availability::Ready,
+                    "inactive Direct receiver");
+                channel.try_send_tracked(data)
+            };
+            let target = (respond_to_relay && allow_direct).then(|| relay::Target {
+                updates: listener.sync_updates(),
+                send: &send,
+            });
             tokio::select! {
                 biased;
                 _ = async {
@@ -274,15 +308,15 @@ pub(super) async fn run(
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 } => Outcome::ChannelClosed,
-                result = negotiate(&mut incoming, |port, params| async move {
+                result = negotiate_with_relay(&mut incoming, |port, params| async move {
                     if !receiver.valid(session) { return Outcome::MediaUnreachable; }
                     connect_media(local, peer, port, params, mode).await
-                }, || channel.try_send(&desktop::size_receipt()), &mut control) => result,
+                }, || channel.try_send(&desktop::size_receipt()), &mut control, target) => result,
             }
         } => result,
     };
     drop(stop);
-    let close = close_screen(active.as_ref(), control.created).await;
+    let close = close_screen(active.as_ref(), control.needs_close()).await;
     receiver
         .finish(session, listener, close, result, control.trace)
         .await
@@ -292,7 +326,7 @@ pub(super) async fn run(
 mod tests {
     use super::*;
     use crate::{
-        features::desktop::Greeting,
+        features::desktop::{Greeting, negotiate},
         protocol::messages::mirror::{desktop::MediaParameters, frame},
         session::ChannelEvent,
     };

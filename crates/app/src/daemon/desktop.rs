@@ -90,6 +90,7 @@ impl CheckSlot {
                 Check::Probe => desktop::probe(&session, stop).await,
                 Check::Inspect => desktop::inspect(&session, stop).await,
                 Check::InspectGroup => desktop::inspect_group(&session, stop).await,
+                Check::RelayDirect => desktop::relay_direct(&session, stop).await,
                 Check::Listen | Check::Receive => {
                     desktop::receive(&session, stop, check == Check::Receive).await
                 }
@@ -100,9 +101,10 @@ impl CheckSlot {
             };
             if let Some(reception) = result.reception {
                 tracing::info!(
-                    "[desktop] receive: {reception:?}, sync={:?}, sync_details={:?}, first={:?}, controls={:?}, result={:?}, close={:?}, retirement={:?}, restore_unconfirmed={}",
+                    "[desktop] receive: {reception:?}, sync={:?}, sync_details={:?}, relay={:?}, first={:?}, controls={:?}, result={:?}, close={:?}, retirement={:?}, restore_unconfirmed={}",
                     result.sync,
                     result.sync_details,
+                    result.controls.relay,
                     result.controls.first,
                     result.controls.kinds().collect::<Vec<_>>(),
                     result.outcome,
@@ -182,6 +184,7 @@ mod tests {
             Check::InspectGroup,
             Check::ListenDirect,
             Check::ReceiveDirect,
+            Check::RelayDirect,
         ] {
             let (tx, mut rx) = tmpsc::channel(1);
             slot.start(mode, tx, &BTreeMap::new(), None, false);

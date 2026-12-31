@@ -6,12 +6,7 @@ use crate::{
     },
     protocol::messages::upgrade::UpgradeOffer,
 };
-use std::{
-    fs::File,
-    path::Path,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{fs::File, path::Path, time::Duration};
 use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
@@ -46,51 +41,47 @@ pub(crate) fn desktop_lease() -> Result<File, Outcome> {
 }
 
 #[derive(Clone)]
-pub(crate) struct Ticket(Arc<Mutex<(DeviceSync, SyncDetails)>>);
+pub(crate) struct Ticket(tokio::sync::watch::Sender<(DeviceSync, SyncDetails)>);
 
 impl Ticket {
     pub(super) fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        self.0.same_channel(&other.0)
     }
 
     pub(super) fn begin_sync(&self) {
-        let mut state = crate::common::lock_or_recover(&self.0, "desktop.sync");
-        let attempts = state.1.attempts.saturating_add(1);
-        // A new logical connection starts a new attempt, not a continuation of a rejection.
-        *state = (
-            DeviceSync::Requested,
-            SyncDetails {
-                attempts,
-                ..Default::default()
-            },
-        );
+        self.0.send_modify(|state| {
+            let attempts = state.1.attempts.saturating_add(1);
+            *state = (
+                DeviceSync::Requested,
+                SyncDetails {
+                    attempts,
+                    ..Default::default()
+                },
+            );
+        });
     }
 
     pub(super) fn record_sync(&self, stage: DeviceSync) {
-        let mut state = crate::common::lock_or_recover(&self.0, "desktop.sync");
-        state.0 = state.0.max(stage);
+        self.0.send_modify(|state| state.0 = state.0.max(stage));
     }
 
     pub(super) fn record_medium(&self, medium: SyncMedium) {
-        crate::common::lock_or_recover(&self.0, "desktop.sync")
-            .1
-            .medium = Some(medium);
+        self.0.send_modify(|state| state.1.medium = Some(medium));
     }
 
     pub(super) fn record_frame(&self, frame: SyncFrame) {
-        crate::common::lock_or_recover(&self.0, "desktop.sync")
-            .1
-            .frame = Some(frame);
+        self.0.send_modify(|state| state.1.frame = Some(frame));
     }
 
     pub(super) fn reject_sync(&self, reason: SyncRejection) {
-        let mut state = crate::common::lock_or_recover(&self.0, "desktop.sync");
-        state.0 = DeviceSync::Rejected;
-        state.1.rejection = Some(reason);
+        self.0.send_modify(|state| {
+            state.0 = DeviceSync::Rejected;
+            state.1.rejection = Some(reason);
+        });
     }
 
     fn sync(&self) -> (DeviceSync, SyncDetails) {
-        *crate::common::lock_or_recover(&self.0, "desktop.sync")
+        *self.0.borrow()
     }
 }
 
@@ -180,7 +171,7 @@ pub(crate) struct Listener {
 
 pub(super) fn pair(policy: Policy) -> (Request, Listener) {
     let (tx, rx) = mpsc::channel(4);
-    let ticket = Ticket(Arc::default());
+    let ticket = Ticket(Default::default());
     (
         Request {
             ticket: ticket.clone(),
@@ -208,6 +199,10 @@ impl Listener {
             Ok(Ok(false)) => Err(Outcome::Busy),
             _ => Err(Outcome::ChannelClosed),
         }
+    }
+
+    pub(crate) fn sync_updates(&self) -> tokio::sync::watch::Receiver<(DeviceSync, SyncDetails)> {
+        self.ticket.0.subscribe()
     }
 
     pub async fn next(&mut self) -> Option<Notice> {
@@ -340,6 +335,24 @@ mod tests {
             second.ticket.sync(),
             (DeviceSync::NotSeen, SyncDetails::default())
         );
+    }
+
+    #[tokio::test]
+    async fn relay_observes_only_the_matching_waiters_sync() {
+        let (request, listener) = pair(Policy::AllowDirect);
+        let (unrelated, _) = pair(Policy::AllowDirect);
+        request.ticket.begin_sync();
+        request.ticket.record_sync(DeviceSync::Accepted);
+        let mut updates = listener.sync_updates();
+        assert_eq!(updates.borrow_and_update().0, DeviceSync::Accepted);
+        unrelated.ticket.record_sync(DeviceSync::Confirmed);
+        assert!(!updates.has_changed().unwrap());
+        request.ticket.record_sync(DeviceSync::Replied);
+        updates.changed().await.unwrap();
+        assert_eq!(updates.borrow().0, DeviceSync::Replied);
+        request.ticket.begin_sync();
+        assert_eq!(updates.borrow().0, DeviceSync::Requested);
+        assert_eq!(updates.borrow().1.attempts, 2);
     }
 
     #[tokio::test]

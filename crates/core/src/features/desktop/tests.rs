@@ -219,6 +219,7 @@ async fn passive_controls_never_open_or_reply_and_only_precreation_categories_ar
     .await;
     assert_eq!(result, Outcome::Private);
     assert_eq!(control.trace.first, Some(Kind::PhoneInfo));
+    assert_eq!(control.trace.relay, Some(RelayStatus::NoSession));
     assert_eq!(control.trace.kinds().count(), 6);
     for kind in [
         Kind::PhoneInfo,
@@ -233,6 +234,249 @@ async fn passive_controls_never_open_or_reply_and_only_precreation_categories_ar
     assert!(!control.trace.contains(Kind::Protection));
     let serialized = serde_json::to_string(&control.trace).unwrap();
     assert!(!serialized.contains("synthetic"));
+}
+
+#[tokio::test]
+async fn app_relay_waits_for_device_sync_and_local_ack_before_requesting_once() {
+    use tokio::sync::{mpsc, oneshot, watch};
+    let (tx, mut rx) = broadcast::channel(8);
+    let (sync, updates) = watch::channel((DeviceSync::Accepted, SyncDetails::default()));
+    let (write, mut sent) = mpsc::unbounded_channel();
+    let send = |data: &[u8]| {
+        let (ack, result) = oneshot::channel();
+        write.send((data.to_vec(), ack)).unwrap();
+        Ok(result)
+    };
+    let mut control = Control {
+        incoming: true,
+        ..Default::default()
+    };
+    let target = relay::Target {
+        updates,
+        send: &send,
+    };
+    let prepare = frame(18, &[8, 42, 16, 16, 32, 1]);
+    for chunk in prepare.chunks(4) {
+        tx.send(ChannelEvent::Data(chunk.to_vec())).unwrap();
+    }
+    let run = negotiate_with_relay(
+        &mut rx,
+        |_, _| async { panic!("no screen created") },
+        || panic!("no size reply"),
+        &mut control,
+        Some(target),
+    );
+    let phone = async {
+        tokio::task::yield_now().await;
+        assert!(sent.try_recv().is_err());
+        sync.send((
+            DeviceSync::Replied,
+            SyncDetails {
+                attempts: 1,
+                frame: Some(SyncFrame::Sdk),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        let (reply, ack) = sent.recv().await.unwrap();
+        assert_eq!(reply, frame(18, &[8, 42, 16, 17, 32, 1]));
+        tx.send(ChannelEvent::Data(frame(64, &[]))).unwrap();
+        tokio::task::yield_now().await;
+        assert!(sent.try_recv().is_err());
+        ack.send(Ok(())).unwrap();
+        let (open, _) = sent.recv().await.unwrap();
+        assert_eq!(open, frame(12, &[24, 4, 56, 6]));
+        tx.send(ChannelEvent::Data(prepare)).unwrap();
+    };
+    let (outcome, ()) =
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run, phone) })
+            .await
+            .unwrap();
+    assert_eq!(outcome, Outcome::RelayEnded);
+    assert!(sent.try_recv().is_err());
+    assert_eq!(control.trace.relay, Some(RelayStatus::OpenQueued));
+    assert!(control.needs_close());
+    assert!(!control.created);
+}
+
+#[tokio::test]
+async fn failed_ack_new_sync_or_revocation_cannot_open_a_relay() {
+    use tokio::sync::{mpsc, oneshot, watch};
+    for expected in [
+        Outcome::RelayFailed,
+        Outcome::RelayEnded,
+        Outcome::Locked,
+        Outcome::PermissionDenied,
+    ] {
+        let (tx, mut rx) = broadcast::channel(8);
+        let details = SyncDetails {
+            attempts: 1,
+            frame: Some(SyncFrame::Networking),
+            ..Default::default()
+        };
+        let (sync, updates) = watch::channel((DeviceSync::Replied, details));
+        let (write, mut sent) = mpsc::unbounded_channel();
+        let send = |data: &[u8]| {
+            assert_eq!(data, frame(18, &[8, 42, 16, 17, 32, 1]));
+            let (ack, result) = oneshot::channel();
+            write.send(ack).unwrap();
+            Ok(result)
+        };
+        tx.send(ChannelEvent::Data(frame(18, &[8, 42, 16, 16, 32, 1])))
+            .unwrap();
+        let mut control = Control {
+            incoming: true,
+            ..Default::default()
+        };
+        let target = relay::Target {
+            updates,
+            send: &send,
+        };
+        let run = negotiate_with_relay(
+            &mut rx,
+            |_, _| async { panic!() },
+            || panic!(),
+            &mut control,
+            Some(target),
+        );
+        let phone = async {
+            let ack = sent.recv().await.unwrap();
+            match expected {
+                Outcome::RelayFailed => {
+                    ack.send(Err(anyhow::anyhow!("local failure"))).unwrap();
+                }
+                Outcome::RelayEnded => {
+                    sync.send((
+                        DeviceSync::Confirmed,
+                        SyncDetails {
+                            attempts: 2,
+                            ..details
+                        },
+                    ))
+                    .unwrap();
+                    ack.send(Ok(())).unwrap();
+                }
+                Outcome::Locked => {
+                    tx.send(ChannelEvent::Data(frame(15, &[8, 2]))).unwrap();
+                    ack.send(Ok(())).unwrap();
+                }
+                _ => {
+                    tx.send(ChannelEvent::Data(frame(56, &[24, 4]))).unwrap();
+                    ack.send(Ok(())).unwrap();
+                }
+            }
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run, phone) })
+                .await
+                .unwrap();
+        assert_eq!(result, expected);
+        assert_eq!(control.trace.relay, Some(RelayStatus::AckQueued));
+        assert!(!control.needs_close());
+        assert!(sent.try_recv().is_err());
+    }
+}
+
+#[test]
+fn only_a_fresh_explicit_app_prepare_can_arm_a_response() {
+    use crate::protocol::messages::mirror::desktop::ControlKind;
+    use tokio::sync::watch;
+    for (payload, expected) in [
+        (&[8, 42, 16, 16, 32, 1][..], RelayStatus::WaitSync),
+        (&[8, 42, 16, 16, 32, 2], RelayStatus::OtherType),
+        (&[8, 42, 16, 16], RelayStatus::MissingType),
+        (&[16, 16, 32, 1], RelayStatus::NoSession),
+        (&[8, 42, 16, 16, 32, 1, 32, 1], RelayStatus::Invalid),
+    ] {
+        for active in [false, true] {
+            let (_tx, updates) = watch::channel((DeviceSync::NotSeen, SyncDetails::default()));
+            let target = active.then_some(relay::Target {
+                updates,
+                send: &|_| panic!(),
+            });
+            let mut responder = relay::Responder::new(target);
+            let mut control = Control {
+                incoming: true,
+                ..Default::default()
+            };
+            control.trace.observe(ControlKind::HandoffPrepare);
+            responder
+                .observe(&mut control, ControlKind::HandoffPrepare, payload)
+                .unwrap();
+            assert_eq!(
+                responder.pending(),
+                active && expected == RelayStatus::WaitSync
+            );
+            let status = if !active && expected == RelayStatus::WaitSync {
+                RelayStatus::App
+            } else {
+                expected
+            };
+            assert_eq!(control.trace.relay, Some(status));
+            assert!(!control.needs_close());
+        }
+    }
+}
+
+#[tokio::test]
+async fn queued_or_fragmented_revocation_and_invalid_prepares_block_relay() {
+    use tokio::sync::watch;
+    let prepare = frame(18, &[8, 42, 16, 16, 32, 1]);
+    let locked = frame(15, &[8, 6]);
+    for (packets, expected) in [
+        (
+            vec![[prepare.clone(), frame(56, &[24, 4])].concat()],
+            Outcome::PermissionDenied,
+        ),
+        (vec![prepare.clone(), frame(15, &[8, 4])], Outcome::Private),
+        (
+            vec![
+                [prepare.clone(), locked[..6].to_vec()].concat(),
+                locked[6..].to_vec(),
+            ],
+            Outcome::Locked,
+        ),
+        (
+            vec![prepare.clone(), frame(18, &[16, 8])],
+            Outcome::AppLocked,
+        ),
+        (
+            vec![prepare.clone(), frame(18, &[16, 11])],
+            Outcome::RelayEnded,
+        ),
+        (vec![prepare.clone(), prepare.clone()], Outcome::RelayEnded),
+    ] {
+        let (tx, mut rx) = broadcast::channel(8);
+        let (_sync, updates) = watch::channel((
+            DeviceSync::Confirmed,
+            SyncDetails {
+                attempts: 1,
+                frame: Some(SyncFrame::Networking),
+                ..Default::default()
+            },
+        ));
+        let target = relay::Target {
+            updates,
+            send: &|_| panic!("revocation must win"),
+        };
+        for packet in packets {
+            tx.send(ChannelEvent::Data(packet)).unwrap();
+        }
+        let mut control = Control {
+            incoming: true,
+            ..Default::default()
+        };
+        let result = negotiate_with_relay(
+            &mut rx,
+            |_, _| async { panic!() },
+            || panic!(),
+            &mut control,
+            Some(target),
+        )
+        .await;
+        assert_eq!(result, expected);
+        assert!(!control.needs_close());
+    }
 }
 
 #[tokio::test]

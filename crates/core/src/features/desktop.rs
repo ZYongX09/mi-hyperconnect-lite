@@ -22,13 +22,14 @@ use tokio::{sync::broadcast, time::timeout};
 #[cfg(target_os = "linux")]
 mod incoming;
 #[cfg(target_os = "linux")]
-pub use incoming::{inspect_group, receive, receive_direct};
+pub use incoming::{inspect_group, receive, receive_direct, relay_direct};
 #[cfg(target_os = "linux")]
 mod player;
+mod relay;
 mod report;
 pub use report::{
-    ControlTrace, DeviceSync, Reception, Report, Retirement, ScreenClose, SyncDetails, SyncFrame,
-    SyncMedium, SyncRejection,
+    ControlTrace, DeviceSync, Reception, RelayStatus, Report, Retirement, ScreenClose, SyncDetails,
+    SyncFrame, SyncMedium, SyncRejection,
 };
 #[cfg(any(target_os = "linux", test))]
 mod rtp;
@@ -137,6 +138,10 @@ pub enum Outcome {
     NoResponse,
     HandshakeOnly,
     ControlOnly,
+    RelayEnded,
+    RelayNeedsDirect,
+    RelayFailed,
+    AppLocked,
     WaitingPermission,
     PermissionDenied,
     Locked,
@@ -209,6 +214,11 @@ enum Step {
 }
 
 impl Control {
+    #[cfg(any(target_os = "linux", test))]
+    fn needs_close(&self) -> bool {
+        self.created || self.trace.relay == Some(RelayStatus::OpenQueued)
+    }
+
     fn timed_out(&self, incomplete: bool) -> Outcome {
         if self.waiting {
             Outcome::WaitingPermission
@@ -384,7 +394,22 @@ where
     F: FnOnce(u16, MediaParameters) -> Fut,
     Fut: Future<Output = Outcome>,
 {
+    negotiate_with_relay(incoming, check, acknowledge_size, control, None).await
+}
+
+async fn negotiate_with_relay<F, Fut>(
+    incoming: &mut broadcast::Receiver<ChannelEvent>,
+    check: F,
+    acknowledge_size: impl Fn() -> crate::Result<()>,
+    control: &mut Control,
+    target: Option<relay::Target<'_>>,
+) -> Outcome
+where
+    F: FnOnce(u16, MediaParameters) -> Fut,
+    Fut: Future<Output = Outcome>,
+{
     use tokio::time::{Instant, sleep};
+    let mut responder = relay::Responder::new(target);
     const BYTES: usize = 1024 * 1024;
     const FRAMES: usize = 256;
     let mut decoder = FrameDecoder::default();
@@ -404,6 +429,13 @@ where
             _ = &mut deadline, if !control.created => return control.timed_out(incomplete),
             _ = &mut partial, if incomplete => return Outcome::InvalidResponse,
             packet = incoming.recv() => packet,
+            ready = responder.ready(), if responder.pending() && !incomplete => {
+                if let Err(reason) = ready.and_then(|()| responder.enqueue(control)) {
+                    responder.cancel(control);
+                    return reason;
+                }
+                continue;
+            }
             result = async {
                 match &mut checking {
                     Some(task) => task.await,
@@ -440,9 +472,17 @@ where
             if !control.created {
                 control.trace.observe(kind);
             }
+            if let Err(reason) = responder.observe(control, kind, &frame.payload) {
+                responder.cancel(control);
+                return reason;
+            }
             match control.apply(event) {
+                Step::Wait if control.waiting => responder.cancel(control),
                 Step::Wait => {}
-                Step::End(result) => return result,
+                Step::End(result) => {
+                    responder.cancel(control);
+                    return result;
+                }
                 Step::SizeReceipt => {
                     // A full send queue must not block a queued lock or revocation.
                     if acknowledge_size().is_err() {
@@ -450,6 +490,7 @@ where
                     }
                 }
                 Step::CheckPort(port, parameters) => {
+                    responder.cancel(control);
                     let Some(begin) = start.take() else {
                         return Outcome::InvalidResponse;
                     };
@@ -528,7 +569,7 @@ async fn show(
         }
     };
     if let Some(policy) = incoming {
-        incoming::run(session, stop, Mode::View(player), policy).await
+        incoming::run(session, stop, Mode::View(player), policy, false).await
     } else {
         run(session, stop, Mode::View(player)).await
     }

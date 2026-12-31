@@ -3,11 +3,27 @@ use super::Outcome;
 use crate::protocol::messages::mirror::desktop::ControlKind;
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RelayStatus {
+    App,
+    OtherType,
+    MissingType,
+    NoSession,
+    Invalid,
+    WaitSync,
+    Blocked,
+    AckQueued,
+    OpenQueued,
+    SendFailed,
+}
+
 /// Only pre-creation categories cross IPC, never payloads or peer-supplied numbers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlTrace {
     pub first: Option<ControlKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayStatus>,
     seen: u32,
 }
 
@@ -51,9 +67,10 @@ impl ControlTrace {
             FunctionStatus,
             Broadcast,
             Other,
+            AppLocked,
         ];
         const {
-            assert!((Other as u8) < 32);
+            assert!((AppLocked as u8) < 32);
         }
         categories
             .into_iter()
@@ -217,16 +234,17 @@ mod tests {
         ] {
             let mut report = Report::from(outcome);
             assert!(!report.cleanup_unconfirmed());
-            report.reception = Some(Reception::DirectReady);
-            report.sync = DeviceSync::Rejected;
+            report.reception = Some(Reception::DirectAttached);
+            report.sync = DeviceSync::Authenticated;
             report.sync_details = SyncDetails {
                 attempts: u8::MAX,
                 medium: Some(SyncMedium::Omitted),
                 rejection: Some(SyncRejection::InvalidDeviceMessage),
                 frame: Some(SyncFrame::BadNetworkFrame),
             };
+            report.controls.relay = Some(RelayStatus::MissingType);
             report.controls.observe(ControlKind::SubscreenUpdate);
-            report.controls.observe(ControlKind::Other);
+            report.controls.observe(ControlKind::AppLocked);
             report.close = ScreenClose::ChannelClosed;
             assert!(report.cleanup_unconfirmed());
             report.retirement = Retirement::ReleaseTimeout;

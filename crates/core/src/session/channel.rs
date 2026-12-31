@@ -139,7 +139,14 @@ impl Channel {
     pub(crate) fn try_send(&self, data: &[u8]) -> Result<()> {
         self.try_send_raw(&media::application_data(data))
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_send_tracked(&self, data: &[u8]) -> Result<oneshot::Receiver<Result<()>>> {
+        self.try_queue_raw(&media::application_data(data))
+    }
     pub(crate) fn try_send_raw(&self, data: &[u8]) -> Result<()> {
+        self.try_queue_raw(data).map(drop)
+    }
+    fn try_queue_raw(&self, data: &[u8]) -> Result<oneshot::Receiver<Result<()>>> {
         ensure!(!self.is_closed(), "SDK channel is closed");
         ensure!(
             data.len() <= MAX_SDK_RAW_FRAME_BYTES,
@@ -147,13 +154,13 @@ impl Channel {
             data.len()
         );
         let guard = try_reserve_bytes(&self.inner.pending_bytes, data.len())?;
-        let (reply, _wait) = oneshot::channel();
+        let (reply, wait) = oneshot::channel();
         self.inner
             .commands
             .try_send(MediaCommand::Send(data.to_vec(), guard, reply))
             .map_err(|_| anyhow::anyhow!("SDK channel send queue full or closed"))?;
         self.touch_activity();
-        Ok(())
+        Ok(wait)
     }
     pub async fn close(&self) -> Result<()> {
         if let Some(lease) = &self.lease {
@@ -295,6 +302,30 @@ mod tests {
         assert!(key_rx.has_changed().unwrap());
         let received = key_rx.borrow_and_update().clone().unwrap();
         assert_eq!(received.as_slice(), new_key.as_slice());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tracked_send_distinguishes_local_enqueue_from_transport_acceptance() {
+        let (channel, mut rx) = test_channel(1);
+        let mut receipt = channel.try_send_tracked(b"first").unwrap();
+        assert!(matches!(
+            receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(channel.try_send_tracked(b"second").is_err());
+        let Some(MediaCommand::Send(bytes, guard, reply)) = rx.recv().await else {
+            panic!()
+        };
+        assert_eq!(bytes, media::application_data(b"first"));
+        drop(guard);
+        reply
+            .send(Err(anyhow::anyhow!("transport failed")))
+            .unwrap();
+        assert!(receipt.await.unwrap().is_err());
+        assert_eq!(channel.inner.pending_bytes.load(Ordering::Acquire), 0);
+        channel.notify_closed("closed".into());
+        assert!(channel.try_send_tracked(b"late").is_err());
     }
 
     #[tokio::test]
