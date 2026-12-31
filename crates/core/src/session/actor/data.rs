@@ -159,6 +159,14 @@ impl PhysicalActor {
             .connections
             .iter()
             .find_map(|(full, c)| (c.local == frame.slot).then_some(*full));
+        // A scoped sync slot owns both authenticated payload formats. It must never
+        // fall through to camera matching or the SDK's plaintext port exceptions.
+        #[cfg(target_os = "linux")]
+        if let Some(full) = local_match
+            && self.connections[&full].cast_sync.is_some()
+        {
+            return self.receive_cast_sync(full, physical_id, &frame);
+        }
         let inbound_camera = if frame.kind == DataKind::Sdk {
             self.connections.iter().find_map(|(full, c)| {
                 (!c.outgoing
@@ -190,10 +198,6 @@ impl PhysicalActor {
                 continue;
             };
             if candidate.physical != physical_id {
-                continue;
-            }
-            #[cfg(target_os = "linux")]
-            if candidate.cast_sync.is_some() && frame.kind != DataKind::Networking {
                 continue;
             }
             let clear = if should_accept_data_frame(frame.encrypted, candidate.auth.complete()) {
@@ -305,7 +309,7 @@ impl PhysicalActor {
         }
         #[cfg(target_os = "linux")]
         if c.cast_sync.is_some() {
-            return self.receive_cast_sync(c, clear, from_encrypted_frame);
+            return Ok(());
         }
         if c.service == NETWORKING {
             let payload = match NetworkingPayload::decode(clear) {

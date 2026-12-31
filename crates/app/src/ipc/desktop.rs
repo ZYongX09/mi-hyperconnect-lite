@@ -4,7 +4,7 @@ use super::*;
 use mi_core::{
     features::desktop::{
         Authentication, Availability, ControlTrace, DeviceSync, Greeting, Outcome, Reception,
-        Report, Retirement, ScreenClose, SyncDetails, SyncMedium, SyncRejection,
+        Report, Retirement, ScreenClose, SyncDetails, SyncFrame, SyncMedium, SyncRejection,
     },
     protocol::messages::{
         mirror::desktop::{ControlKind, MediaParameters},
@@ -67,6 +67,7 @@ fn sync_rejection(reason: SyncRejection) -> &'static str {
         SyncRejection::PeerStatus => "手机返回设备同步失败状态",
         SyncRejection::DeviceIdentity => "同步设备与已认证手机不匹配",
         SyncRejection::DeviceCapability => "未能复核手机的账号或妙享能力",
+        SyncRejection::Framing => "手机声明的同步帧格式无效或发生变化",
     }
 }
 
@@ -87,6 +88,21 @@ fn sync_description(stage: DeviceSync, details: SyncDetails) -> String {
             SyncMedium::Other => "其他",
         };
         text.push_str(&format!("；请求类型：{label}"));
+    }
+    if let Some(frame) = details.frame {
+        let label = match frame {
+            SyncFrame::Networking => "Networking（4）已验证",
+            SyncFrame::Sdk => "SDK（5）已验证",
+            SyncFrame::WrongLink => "物理链路不匹配",
+            SyncFrame::NotReady => "服务未就绪或会话已失效",
+            SyncFrame::Plaintext => "未加密，已丢弃",
+            SyncFrame::BadNetworkFrame => "Networking（4）验证失败",
+            SyncFrame::BadSdkFrame => "SDK（5）验证失败",
+            SyncFrame::OtherModule => "非设备同步模块，已忽略",
+            SyncFrame::UnknownMessage => "未识别的同步消息",
+            SyncFrame::SendFailed => "同步消息未能排队发送",
+        };
+        text.push_str(&format!("；最近数据帧：{label}"));
     }
     text
 }
@@ -610,11 +626,13 @@ mod tests {
             PeerStatus,
             DeviceIdentity,
             DeviceCapability,
+            Framing,
         ] {
             let details = SyncDetails {
                 attempts: 6,
                 medium: Some(SyncMedium::Wlan),
                 rejection: Some(reason),
+                frame: None,
             };
             let label = sync_description(DeviceSync::Rejected, details);
             assert!(label.contains("第 6 次同步") && label.contains("WLAN"));
@@ -624,6 +642,31 @@ mod tests {
             sync_description(DeviceSync::Confirmed, SyncDetails::default()),
             sync_label(DeviceSync::Confirmed)
         );
+    }
+
+    #[test]
+    fn sync_diagnostics_distinguish_both_headers_and_failures_without_data() {
+        use SyncFrame::*;
+        let mut labels = std::collections::BTreeSet::new();
+        for frame in [
+            Networking,
+            Sdk,
+            WrongLink,
+            NotReady,
+            Plaintext,
+            BadNetworkFrame,
+            BadSdkFrame,
+            OtherModule,
+            UnknownMessage,
+            SendFailed,
+        ] {
+            let details = SyncDetails {
+                frame: Some(frame),
+                ..Default::default()
+            };
+            let label = sync_description(DeviceSync::Accepted, details);
+            assert!(label.contains("最近数据帧") && labels.insert(label));
+        }
     }
 
     #[test]

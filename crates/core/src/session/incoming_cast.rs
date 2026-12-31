@@ -1,7 +1,9 @@
 //! A fresh inbound CAST belongs to one explicit waiter, never the shared CAST pool.
 use super::{Channel, Command, LinkKind, Session};
 use crate::{
-    features::desktop::{DeviceSync, Outcome, Retirement, SyncDetails, SyncMedium, SyncRejection},
+    features::desktop::{
+        DeviceSync, Outcome, Retirement, SyncDetails, SyncFrame, SyncMedium, SyncRejection,
+    },
     protocol::messages::upgrade::UpgradeOffer,
 };
 use std::{
@@ -73,6 +75,12 @@ impl Ticket {
         crate::common::lock_or_recover(&self.0, "desktop.sync")
             .1
             .medium = Some(medium);
+    }
+
+    pub(super) fn record_frame(&self, frame: SyncFrame) {
+        crate::common::lock_or_recover(&self.0, "desktop.sync")
+            .1
+            .frame = Some(frame);
     }
 
     pub(super) fn reject_sync(&self, reason: SyncRejection) {
@@ -308,6 +316,7 @@ mod tests {
         for attempt in 1..=6 {
             request.ticket.begin_sync();
             request.ticket.record_medium(SyncMedium::Other);
+            request.ticket.record_frame(SyncFrame::WrongLink);
             request.ticket.reject_sync(SyncRejection::Medium);
             let (stage, details) = first.ticket.sync();
             assert_eq!(stage, DeviceSync::Rejected);
@@ -319,6 +328,7 @@ mod tests {
         assert_eq!(stage, DeviceSync::Requested);
         assert_eq!(details.medium, None);
         assert_eq!(details.rejection, None);
+        assert_eq!(details.frame, None);
         request.ticket.record_medium(SyncMedium::Wlan);
         request.ticket.record_sync(DeviceSync::Confirmed);
         request.ticket.record_sync(DeviceSync::Sent);

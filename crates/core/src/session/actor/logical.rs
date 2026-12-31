@@ -923,14 +923,22 @@ impl PhysicalActor {
 }
 
 pub(super) fn network_transport(c: &LogicalConnection, module: u8, data: &[u8]) -> Result<Vec<u8>> {
+    let kind = DataKind::Networking;
+    #[cfg(target_os = "linux")]
+    let kind = if c.cast_sync.is_some() {
+        ensure!(module == 0, "only device sync is allowed on the CAST link");
+        c.sync_reply_kind.context("missing CAST sync framing")?
+    } else {
+        kind
+    };
     let payload = crate::protocol::messages::data::NetworkingPayload {
         module,
         body: data.to_vec(),
     }
     .encode();
     let payload = c.auth.encrypt(&payload)?;
-    crate::protocol::messages::data::DataFrame {
-        kind: crate::protocol::messages::data::DataKind::Networking,
+    DataFrame {
+        kind,
         slot: if c.peer_local != 0 {
             c.peer_local
         } else {

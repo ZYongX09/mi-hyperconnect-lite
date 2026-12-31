@@ -166,6 +166,8 @@ struct LogicalConnection {
     file_lease: Option<std::fs::File>,
     #[cfg(target_os = "linux")]
     cast_sync: Option<super::incoming_cast::Ticket>,
+    #[cfg(target_os = "linux")]
+    sync_reply_kind: Option<crate::protocol::messages::data::DataKind>,
     service_request_sent: bool,
     service_responded: bool,
     sdk_port: Option<u16>,
@@ -223,6 +225,8 @@ impl LogicalConnection {
             physical: init.physical,
             #[cfg(target_os = "linux")]
             cast_sync: init.cast_sync,
+            #[cfg(target_os = "linux")]
+            sync_reply_kind: None,
             upgrade: UpgradeState::None,
             quick_request: init.quick_request,
             quick_peer_port: None,

@@ -2,9 +2,9 @@
 use super::{LogicalConnection, PhysicalActor, command::close_frame, logical::network_transport};
 use crate::{
     LinkKind, Result,
-    features::desktop::{self, Availability, DeviceSync, SyncMedium, SyncRejection},
+    features::desktop::{self, Availability, DeviceSync, SyncFrame, SyncMedium, SyncRejection},
     protocol::messages::{
-        data::NetworkingPayload,
+        data::{DataFrame, DataKind, NetworkingPayload},
         device::{
             NetworkDevice, NetworkingEnvelope, encode_networking_reply, encode_networking_sync,
         },
@@ -48,6 +48,43 @@ fn check_request(request: &ServiceRequest, query: Option<&[u8]>) -> Result<(), S
         Some([]) => Err(SyncRejection::EmptyUpgrade),
         Some(_) => Err(SyncRejection::Upgrade),
     }
+}
+
+// The peer's service request selects our transmit header, not the incoming kind.
+fn reply_kind(flag: Option<u64>, previous: Option<DataKind>) -> Result<DataKind, SyncRejection> {
+    let kind = match flag {
+        None | Some(0) => DataKind::Networking,
+        Some(1) => DataKind::Sdk,
+        _ => return Err(SyncRejection::Framing),
+    };
+    if previous.is_some_and(|prior| prior != kind) {
+        return Err(SyncRejection::Framing);
+    }
+    Ok(kind)
+}
+
+fn open_sync_frame(
+    frame: &DataFrame,
+    physical: u8,
+    admitted: bool,
+    open: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+) -> Result<(SyncFrame, Vec<u8>), SyncFrame> {
+    if physical != 1 {
+        return Err(SyncFrame::WrongLink);
+    }
+    if !admitted {
+        return Err(SyncFrame::NotReady);
+    }
+    if !frame.encrypted {
+        return Err(SyncFrame::Plaintext);
+    }
+    let (kind, invalid) = match frame.kind {
+        DataKind::Networking => (SyncFrame::Networking, SyncFrame::BadNetworkFrame),
+        DataKind::Sdk => (SyncFrame::Sdk, SyncFrame::BadSdkFrame),
+    };
+    open(&frame.payload)
+        .map(|clear| (kind, clear))
+        .map_err(|_| invalid)
 }
 
 fn direct_device(own: &NetworkDevice) -> NetworkDevice {
@@ -192,7 +229,7 @@ impl PhysicalActor {
 
     pub(super) fn admit_cast_sync_request(
         &self,
-        c: &LogicalConnection,
+        c: &mut LogicalConnection,
         request: &ServiceRequest,
         query: Option<&[u8]>,
     ) -> bool {
@@ -207,6 +244,13 @@ impl PhysicalActor {
         if let Err(reason) = check_request(request, query) {
             owner.reject_sync(reason);
             return false;
+        }
+        match reply_kind(request.flag, c.sync_reply_kind) {
+            Ok(kind) => c.sync_reply_kind = Some(kind),
+            Err(reason) => {
+                owner.reject_sync(reason);
+                return false;
+            }
         }
         owner.record_sync(DeviceSync::Accepted);
         true
@@ -226,26 +270,46 @@ impl PhysicalActor {
 
     pub(super) fn receive_cast_sync(
         &mut self,
-        c: &LogicalConnection,
-        clear: &[u8],
-        encrypted: bool,
+        full: u32,
+        physical: u8,
+        frame: &DataFrame,
     ) -> Result<()> {
-        if !encrypted || !c.service_responded || !self.cast_sync_authenticated(c) {
-            return Ok(());
-        }
-        let (Some(id), Some(owner)) = (self.session.peer_device_id(), c.cast_sync.as_ref()) else {
+        let Some(c) = self.connections.get(&full) else {
             return Ok(());
         };
+        let Some(owner) = c.cast_sync.clone() else {
+            return Ok(());
+        };
+        let admitted = c.local == frame.slot
+            && c.service_responded
+            && c.sync_reply_kind.is_some()
+            && self.cast_sync_authenticated(c);
+        let (kind, clear) =
+            match open_sync_frame(frame, physical, admitted, |data| c.auth.decrypt(data)) {
+                Ok(opened) => opened,
+                Err(problem) => {
+                    owner.record_frame(problem);
+                    return Ok(());
+                }
+            };
+        let Some(id) = self.session.peer_device_id() else {
+            return Ok(());
+        };
+        owner.record_frame(kind);
         // Do not publish Networking events or update LAN identity, services, region or routing.
         match exchange(
-            clear,
+            &clear,
             id,
             &self.peer_short,
             &self.session.account().account_id(),
         ) {
             Exchange::Reply => {
                 let reply = encode_networking_reply(0, 1, &direct_device(&self.own_device));
-                self.queue_on(c.physical, &network_transport(c, 0, &reply)?)?;
+                let packet = network_transport(c, 0, &reply)?;
+                if let Err(error) = self.queue_on(physical, &packet) {
+                    owner.record_frame(SyncFrame::SendFailed);
+                    return Err(error);
+                }
                 owner.record_sync(DeviceSync::Replied);
             }
             Exchange::Confirmed => owner.record_sync(DeviceSync::Confirmed),
@@ -254,7 +318,11 @@ impl PhysicalActor {
                 tracing::warn!(target: "session", "[desktop] Direct device sync not confirmed; stopping CAST");
                 self.stop_unverified_cast();
             }
-            Exchange::Ignore => {}
+            Exchange::Ignore => owner.record_frame(if clear.first() == Some(&0) {
+                SyncFrame::UnknownMessage
+            } else {
+                SyncFrame::OtherModule
+            }),
         }
         Ok(())
     }
@@ -367,6 +435,87 @@ mod tests {
         request.trust = Some(TRUST_PAIR);
         request.service = Some(CAST_SERVICE.into());
         assert_eq!(check_request(&request, None), Err(SyncRejection::Service));
+    }
+
+    #[test]
+    fn sync_response_header_is_negotiated_once_per_logical() {
+        for (flag, expected) in [
+            (None, DataKind::Networking),
+            (Some(0), DataKind::Networking),
+            (Some(1), DataKind::Sdk),
+        ] {
+            assert_eq!(reply_kind(flag, None), Ok(expected));
+            assert_eq!(reply_kind(flag, Some(expected)), Ok(expected));
+        }
+        for (flag, prior) in [
+            (Some(2), None),
+            (Some(u64::MAX), None),
+            (None, Some(DataKind::Sdk)),
+            (Some(1), Some(DataKind::Networking)),
+        ] {
+            assert_eq!(reply_kind(flag, prior), Err(SyncRejection::Framing));
+        }
+    }
+
+    #[test]
+    fn both_authenticated_payload_formats_deliver_the_same_scoped_device_request() {
+        let sync = NetworkingPayload {
+            module: 0,
+            body: encode_networking_sync(1, &phone()),
+        }
+        .encode();
+        for (kind, expected, bad) in [
+            (
+                DataKind::Networking,
+                SyncFrame::Networking,
+                SyncFrame::BadNetworkFrame,
+            ),
+            (DataKind::Sdk, SyncFrame::Sdk, SyncFrame::BadSdkFrame),
+        ] {
+            let packet = DataFrame {
+                slot: 3,
+                kind,
+                encrypted: true,
+                payload: vec![42, 7, 11],
+            }
+            .try_encode()
+            .unwrap();
+            let frame = DataFrame::decode(&packet).unwrap();
+            assert_eq!(frame.slot, 3);
+            let (header, data) = open_sync_frame(&frame, 1, true, |wrapped| {
+                assert_eq!(wrapped, [42, 7, 11]);
+                Ok(sync.clone())
+            })
+            .unwrap();
+            assert_eq!(header, expected);
+            assert_eq!(
+                exchange(&data, &"A".repeat(64), "AAAAAAAA", "test"),
+                Exchange::Reply
+            );
+            assert_eq!(
+                open_sync_frame(&frame, 1, true, |_| anyhow::bail!("synthetic failure")),
+                Err(bad)
+            );
+            assert_eq!(
+                open_sync_frame(&frame, 0, true, |_| panic!()),
+                Err(SyncFrame::WrongLink)
+            );
+            assert_eq!(
+                open_sync_frame(&frame, 1, false, |_| panic!()),
+                Err(SyncFrame::NotReady)
+            );
+        }
+        let frame = DataFrame {
+            slot: 3,
+            kind: DataKind::Sdk,
+            encrypted: false,
+            payload: sync,
+        };
+        let frame = DataFrame::decode(&frame.try_encode().unwrap()).unwrap();
+        assert_eq!(
+            open_sync_frame(&frame, 1, true, |_| panic!()),
+            Err(SyncFrame::Plaintext)
+        );
     }
 
     #[test]

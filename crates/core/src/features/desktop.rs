@@ -27,8 +27,8 @@ pub use incoming::{inspect_group, receive, receive_direct};
 mod player;
 mod report;
 pub use report::{
-    ControlTrace, DeviceSync, Reception, Report, Retirement, ScreenClose, SyncDetails, SyncMedium,
-    SyncRejection,
+    ControlTrace, DeviceSync, Reception, Report, Retirement, ScreenClose, SyncDetails, SyncFrame,
+    SyncMedium, SyncRejection,
 };
 #[cfg(any(target_os = "linux", test))]
 mod rtp;

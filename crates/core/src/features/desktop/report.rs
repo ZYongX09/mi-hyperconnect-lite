@@ -107,6 +107,21 @@ pub enum SyncRejection {
     PeerStatus,
     DeviceIdentity,
     DeviceCapability,
+    Framing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncFrame {
+    Networking,
+    Sdk,
+    WrongLink,
+    NotReady,
+    Plaintext,
+    BadNetworkFrame,
+    BadSdkFrame,
+    OtherModule,
+    UnknownMessage,
+    SendFailed,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +130,8 @@ pub struct SyncDetails {
     pub attempts: u8,
     pub medium: Option<SyncMedium>,
     pub rejection: Option<SyncRejection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<SyncFrame>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +223,7 @@ mod tests {
                 attempts: u8::MAX,
                 medium: Some(SyncMedium::Omitted),
                 rejection: Some(SyncRejection::InvalidDeviceMessage),
+                frame: Some(SyncFrame::BadNetworkFrame),
             };
             report.controls.observe(ControlKind::SubscreenUpdate);
             report.controls.observe(ControlKind::Other);
