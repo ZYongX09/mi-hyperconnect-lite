@@ -29,7 +29,7 @@ mod relay;
 mod report;
 pub use report::{
     ControlTrace, DeviceSync, Reception, RelayStatus, Report, Retirement, ScreenClose, SyncDetails,
-    SyncFrame, SyncMedium, SyncRejection,
+    SyncFrame, SyncMedium, SyncModules, SyncRejection,
 };
 #[cfg(any(target_os = "linux", test))]
 mod rtp;

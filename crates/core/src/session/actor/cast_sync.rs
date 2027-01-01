@@ -4,7 +4,7 @@ use crate::{
     LinkKind, Result,
     features::desktop::{self, Availability, DeviceSync, SyncFrame, SyncMedium, SyncRejection},
     protocol::messages::{
-        data::{DataFrame, DataKind, NetworkingPayload},
+        data::{DataFrame, DataKind},
         device::{
             NetworkDevice, NetworkingEnvelope, encode_networking_reply, encode_networking_sync,
         },
@@ -104,17 +104,21 @@ enum Exchange {
     Reply,
     Confirmed,
     Stop(SyncRejection),
+    SideModule(desktop::SyncModules),
     Ignore,
 }
 
 fn exchange(clear: &[u8], id: &str, short: &str, account: &str) -> Exchange {
-    let Ok(payload) = NetworkingPayload::decode(clear) else {
+    let Some((&module, body)) = clear.split_first() else {
         return Exchange::Stop(SyncRejection::InvalidDeviceMessage);
     };
-    if payload.module != 0 {
-        return Exchange::Ignore;
+    // The module byte is sufficient. Never copy or parse topic data on this route.
+    match module {
+        0 => {}
+        1 => return Exchange::SideModule(desktop::SyncModules::MessageCenter),
+        _ => return Exchange::SideModule(desktop::SyncModules::Other),
     }
-    let Ok(envelope) = NetworkingEnvelope::decode(payload.body.as_slice()) else {
+    let Ok(envelope) = NetworkingEnvelope::decode(body) else {
         return Exchange::Stop(SyncRejection::InvalidDeviceMessage);
     };
     let (device, action) = match (envelope.kind(), envelope.sync, envelope.reply) {
@@ -295,7 +299,6 @@ impl PhysicalActor {
         let Some(id) = self.session.peer_device_id() else {
             return Ok(());
         };
-        owner.record_frame(kind);
         // Do not publish Networking events or update LAN identity, services, region or routing.
         match exchange(
             &clear,
@@ -310,19 +313,16 @@ impl PhysicalActor {
                     owner.record_frame(SyncFrame::SendFailed);
                     return Err(error);
                 }
-                owner.record_sync(DeviceSync::Replied);
+                owner.record_exchange(DeviceSync::Replied, kind);
             }
-            Exchange::Confirmed => owner.record_sync(DeviceSync::Confirmed),
+            Exchange::Confirmed => owner.record_exchange(DeviceSync::Confirmed, kind),
+            Exchange::SideModule(module) => owner.record_module(module),
             Exchange::Stop(reason) => {
                 owner.reject_sync(reason);
                 tracing::warn!(target: "session", "[desktop] Direct device sync not confirmed; stopping CAST");
                 self.stop_unverified_cast();
             }
-            Exchange::Ignore => owner.record_frame(if clear.first() == Some(&0) {
-                SyncFrame::UnknownMessage
-            } else {
-                SyncFrame::OtherModule
-            }),
+            Exchange::Ignore => owner.record_frame(SyncFrame::UnknownMessage),
         }
         Ok(())
     }
@@ -347,7 +347,9 @@ impl PhysicalActor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::messages::{device::device_service, lyra::make_service_request};
+    use crate::protocol::messages::{
+        data::NetworkingPayload, device::device_service, lyra::make_service_request,
+    };
 
     fn phone() -> NetworkDevice {
         NetworkDevice {
@@ -549,8 +551,19 @@ mod tests {
         );
         assert_eq!(
             check(1, encode_networking_sync(1, &device)),
-            Exchange::Ignore
+            Exchange::SideModule(desktop::SyncModules::MessageCenter)
         );
+        for module in [2, 17, u8::MAX] {
+            assert_eq!(
+                check(module, vec![0xff]),
+                Exchange::SideModule(desktop::SyncModules::Other)
+            );
+        }
+        assert_eq!(
+            check(1, Vec::new()),
+            Exchange::SideModule(desktop::SyncModules::MessageCenter)
+        );
+        assert_eq!(check(0, vec![8, 3]), Exchange::Ignore);
         assert_eq!(
             check(0, encode_networking_reply(0, 1, &device)),
             Exchange::Confirmed

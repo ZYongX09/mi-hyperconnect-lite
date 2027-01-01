@@ -152,6 +152,14 @@ pub enum SyncFrame {
     SendFailed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncModules {
+    #[serde(rename = "Center")]
+    MessageCenter,
+    Other,
+    Both,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyncDetails {
@@ -160,6 +168,8 @@ pub struct SyncDetails {
     pub rejection: Option<SyncRejection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<SyncFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modules: Option<SyncModules>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,14 +198,17 @@ pub enum Retirement {
 #[serde(deny_unknown_fields)]
 pub struct Report {
     pub outcome: Outcome,
+    // Keep the longest report within the 512-byte IPC line, including its newline.
+    #[serde(rename = "phase", alias = "reception")]
     pub reception: Option<Reception>,
     pub sync: DeviceSync,
-    #[serde(default)]
+    #[serde(default, rename = "details", alias = "sync_details")]
     pub sync_details: SyncDetails,
     #[serde(default)]
     pub controls: ControlTrace,
     pub close: ScreenClose,
     pub retirement: Retirement,
+    #[serde(rename = "restore_warn", alias = "restore_unconfirmed")]
     pub restore_unconfirmed: bool,
 }
 
@@ -232,6 +245,20 @@ mod tests {
     use crate::protocol::messages::mirror::desktop::MediaParameters;
 
     #[test]
+    fn legacy_receive_reports_are_readable_but_new_modules_are_fixed_categories() {
+        let mut legacy = serde_json::json!({
+            "outcome":"ControlOnly", "reception":"DirectReady", "sync":"Replied",
+            "sync_details":{"attempts":1,"frame":"OtherModule"},
+            "close":"NotRequired", "retirement":"Confirmed", "restore_unconfirmed":false
+        });
+        let report: Report = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(report.sync_details.frame, Some(SyncFrame::OtherModule));
+        assert_eq!(report.sync_details.modules, None);
+        legacy["sync_details"]["modules"] = serde_json::json!("arbitrary");
+        assert!(serde_json::from_value::<Report>(legacy).is_err());
+    }
+
+    #[test]
     fn failures_remain_independent_and_the_report_is_bounded() {
         let query = Outcome::WfdQuery {
             media_parameters: MediaParameters::NonEmpty,
@@ -252,6 +279,7 @@ mod tests {
                 medium: Some(SyncMedium::Omitted),
                 rejection: Some(SyncRejection::InvalidDeviceMessage),
                 frame: Some(SyncFrame::BadNetworkFrame),
+                modules: Some(SyncModules::MessageCenter),
             };
             report.controls.relay = Some(RelayStatus::MissingType);
             report.controls.observe(ControlKind::SubscreenUpdate);
@@ -259,7 +287,7 @@ mod tests {
             report.close = ScreenClose::ChannelClosed;
             assert!(report.cleanup_unconfirmed());
             report.retirement = Retirement::ReleaseTimeout;
-            report.restore_unconfirmed = true;
+            report.restore_unconfirmed = false;
             let bytes = serde_json::to_vec(&report).unwrap();
             assert!(bytes.len() < 512);
             assert_eq!(serde_json::from_slice::<Report>(&bytes).unwrap(), report);

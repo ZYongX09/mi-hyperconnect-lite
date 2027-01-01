@@ -5,7 +5,7 @@ use mi_core::{
     features::desktop::{
         Authentication, Availability, ControlTrace, DeviceSync, Greeting, Outcome, Reception,
         RelayStatus, Report, Retirement, ScreenClose, SyncDetails, SyncFrame, SyncMedium,
-        SyncRejection,
+        SyncModules, SyncRejection,
     },
     protocol::messages::{
         mirror::desktop::{ControlKind, MediaParameters},
@@ -104,6 +104,14 @@ fn sync_description(stage: DeviceSync, details: SyncDetails) -> String {
             SyncFrame::SendFailed => "同步消息未能排队发送",
         };
         text.push_str(&format!("；最近数据帧：{label}"));
+    }
+    if let Some(modules) = details.modules {
+        let label = match modules {
+            SyncModules::MessageCenter => "消息中心（1）",
+            SyncModules::Other => "其他模块",
+            SyncModules::Both => "消息中心（1）、其他模块",
+        };
+        text.push_str(&format!("；另见：{label}，已忽略"));
     }
     text
 }
@@ -689,7 +697,7 @@ mod tests {
                 attempts: 6,
                 medium: Some(SyncMedium::Wlan),
                 rejection: Some(reason),
-                frame: None,
+                ..Default::default()
             };
             let label = sync_description(DeviceSync::Rejected, details);
             assert!(label.contains("第 6 次同步") && label.contains("WLAN"));
@@ -723,6 +731,27 @@ mod tests {
             };
             let label = sync_description(DeviceSync::Accepted, details);
             assert!(label.contains("最近数据帧") && labels.insert(label));
+        }
+    }
+
+    #[test]
+    fn ignored_modules_are_reported_separately_from_the_device_frame() {
+        for (modules, expected) in [
+            (SyncModules::MessageCenter, "消息中心（1）"),
+            (SyncModules::Other, "其他模块"),
+            (SyncModules::Both, "消息中心（1）、其他模块"),
+        ] {
+            let text = sync_description(
+                DeviceSync::Replied,
+                SyncDetails {
+                    frame: Some(SyncFrame::Sdk),
+                    modules: Some(modules),
+                    ..Default::default()
+                },
+            );
+            assert!(text.contains("SDK（5）已验证"));
+            assert!(text.contains(expected) && text.contains("排队回复"));
+            assert!(!text.contains("剪贴板"));
         }
     }
 

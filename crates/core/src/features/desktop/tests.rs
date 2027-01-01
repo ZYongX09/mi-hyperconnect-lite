@@ -463,6 +463,7 @@ async fn local_main_request_waits_for_verified_sync_and_sends_only_an_ordinary_o
             SyncDetails {
                 attempts: 1,
                 frame: Some(SyncFrame::Sdk),
+                modules: Some(SyncModules::MessageCenter),
                 ..Default::default()
             },
         ))

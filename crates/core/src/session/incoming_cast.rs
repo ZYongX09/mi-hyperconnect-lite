@@ -2,7 +2,8 @@
 use super::{Channel, Command, LinkKind, Session};
 use crate::{
     features::desktop::{
-        DeviceSync, Outcome, Retirement, SyncDetails, SyncFrame, SyncMedium, SyncRejection,
+        DeviceSync, Outcome, Retirement, SyncDetails, SyncFrame, SyncMedium, SyncModules,
+        SyncRejection,
     },
     protocol::messages::upgrade::UpgradeOffer,
 };
@@ -63,6 +64,27 @@ impl Ticket {
 
     pub(super) fn record_sync(&self, stage: DeviceSync) {
         self.0.send_modify(|state| state.0 = state.0.max(stage));
+    }
+
+    pub(super) fn record_exchange(&self, stage: DeviceSync, frame: SyncFrame) {
+        // A waiting request must never see a new header paired with an old verdict.
+        self.0.send_modify(|state| {
+            state.0 = state.0.max(stage);
+            state.1.frame = Some(frame);
+        });
+    }
+
+    pub(super) fn record_module(&self, module: SyncModules) {
+        self.0.send_if_modified(|state| {
+            let seen = &mut state.1.modules;
+            let next = match *seen {
+                None => module,
+                Some(prior) if prior == module || prior == SyncModules::Both => return false,
+                Some(_) => SyncModules::Both,
+            };
+            *seen = Some(next);
+            true
+        });
     }
 
     pub(super) fn record_medium(&self, medium: SyncMedium) {
@@ -335,6 +357,34 @@ mod tests {
             second.ticket.sync(),
             (DeviceSync::NotSeen, SyncDetails::default())
         );
+    }
+
+    #[test]
+    fn side_modules_neither_grant_nor_erase_sync_and_are_scoped_to_one_attempt() {
+        let (request, listener) = pair(Policy::AllowDirect);
+        let ticket = &request.ticket;
+        ticket.begin_sync();
+        ticket.record_module(SyncModules::MessageCenter);
+        let (stage, details) = listener.ticket.sync();
+        assert_eq!(stage, DeviceSync::Requested);
+        assert_eq!(details.frame, None);
+        assert_eq!(details.modules, Some(SyncModules::MessageCenter));
+        ticket.record_exchange(DeviceSync::Replied, SyncFrame::Sdk);
+        ticket.record_module(SyncModules::MessageCenter);
+        ticket.record_module(SyncModules::Other);
+        let (stage, details) = listener.ticket.sync();
+        assert_eq!(stage, DeviceSync::Replied);
+        assert_eq!(details.frame, Some(SyncFrame::Sdk));
+        assert_eq!(details.modules, Some(SyncModules::Both));
+        ticket.record_frame(SyncFrame::BadSdkFrame);
+        ticket.record_module(SyncModules::MessageCenter);
+        assert_eq!(listener.ticket.sync().1.frame, Some(SyncFrame::BadSdkFrame));
+        ticket.reject_sync(SyncRejection::DeviceIdentity);
+        ticket.record_module(SyncModules::Other);
+        assert_eq!(listener.ticket.sync().0, DeviceSync::Rejected);
+        ticket.begin_sync();
+        assert_eq!(listener.ticket.sync().1.modules, None);
+        assert_eq!(listener.ticket.sync().1.frame, None);
     }
 
     #[tokio::test]
