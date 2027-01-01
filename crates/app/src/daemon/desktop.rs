@@ -91,6 +91,7 @@ impl CheckSlot {
                 Check::Inspect => desktop::inspect(&session, stop).await,
                 Check::InspectGroup => desktop::inspect_group(&session, stop).await,
                 Check::RelayDirect => desktop::relay_direct(&session, stop).await,
+                Check::MainDirect => desktop::main_direct(&session, stop).await,
                 Check::Listen | Check::Receive => {
                     desktop::receive(&session, stop, check == Check::Receive).await
                 }
@@ -185,6 +186,7 @@ mod tests {
             Check::ListenDirect,
             Check::ReceiveDirect,
             Check::RelayDirect,
+            Check::MainDirect,
         ] {
             let (tx, mut rx) = tmpsc::channel(1);
             slot.start(mode, tx, &BTreeMap::new(), None, false);

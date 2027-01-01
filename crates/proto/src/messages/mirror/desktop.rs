@@ -107,6 +107,9 @@ impl AppRelay {
 
 pub enum RelayPrepare {
     App(AppRelay),
+    // These are wire shapes, not assertions about the user's intent.
+    Zero { has_session: bool },
+    Two { has_session: bool },
     MissingType,
     OtherType,
     MissingSession,
@@ -130,11 +133,18 @@ pub fn relay_prepare(mut bytes: &[u8]) -> Result<RelayPrepare> {
         *field = Some(decode_varint(&mut bytes)?);
     }
     ensure!(event == Some(16), "not a relay prepare event");
+    let session = session.and_then(std::num::NonZeroU64::new);
     Ok(match relay {
         None => RelayPrepare::MissingType,
-        Some(1) => match session.and_then(std::num::NonZeroU64::new) {
+        Some(0) => RelayPrepare::Zero {
+            has_session: session.is_some(),
+        },
+        Some(1) => match session {
             Some(id) => RelayPrepare::App(AppRelay(id)),
             None => RelayPrepare::MissingSession,
+        },
+        Some(2) => RelayPrepare::Two {
+            has_session: session.is_some(),
         },
         Some(_) => RelayPrepare::OtherType,
     })
@@ -172,6 +182,9 @@ pub enum ControlKind {
     Broadcast,
     Other,
     AppLocked,
+    RelayState,
+    SyncReply,
+    HandoffReply,
 }
 
 fn passive_kind(kind: u8, payload: &[u8]) -> ControlKind {
@@ -188,8 +201,11 @@ fn passive_kind(kind: u8, payload: &[u8]) -> ControlKind {
         {
             Some(8) => ControlKind::AppLocked,
             Some(11) => ControlKind::PhoneTimeout,
+            Some(12) => ControlKind::RelayState,
             Some(13) => ControlKind::WifiStatus,
+            Some(15) => ControlKind::SyncReply,
             Some(16) => ControlKind::HandoffPrepare,
+            Some(17) => ControlKind::HandoffReply,
             Some(36) => ControlKind::ScreenButton,
             _ => ControlKind::Simple,
         },
@@ -326,7 +342,21 @@ mod tests {
             relay_prepare(&[8, 1, 16, 16]),
             Ok(RelayPrepare::MissingType)
         ));
-        for kind in [0, 2, 6, 127] {
+        for id in [0, 42] {
+            assert!(matches!(
+                relay_prepare(&[8, id, 16, 16, 32, 0]),
+                Ok(RelayPrepare::Zero { has_session }) if has_session == (id != 0)
+            ));
+            assert!(matches!(
+                relay_prepare(&[8, id, 16, 16, 32, 2]),
+                Ok(RelayPrepare::Two { has_session }) if has_session == (id != 0)
+            ));
+        }
+        assert!(matches!(
+            relay_prepare(&[16, 16, 32, 0]),
+            Ok(RelayPrepare::Zero { has_session: false })
+        ));
+        for kind in [3, 6, 127] {
             assert!(matches!(
                 relay_prepare(&[8, 1, 16, 16, 32, kind]),
                 Ok(RelayPrepare::OtherType)
@@ -359,8 +389,11 @@ mod tests {
         use ControlKind as Kind;
         for (event, category) in [
             (11, Kind::PhoneTimeout),
+            (12, Kind::RelayState),
             (13, Kind::WifiStatus),
+            (15, Kind::SyncReply),
             (16, Kind::HandoffPrepare),
+            (17, Kind::HandoffReply),
             (36, Kind::ScreenButton),
             (99, Kind::Simple),
         ] {

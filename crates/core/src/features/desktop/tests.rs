@@ -252,6 +252,7 @@ async fn app_relay_waits_for_device_sync_and_local_ack_before_requesting_once() 
         ..Default::default()
     };
     let target = relay::Target {
+        request: relay::Request::App,
         updates,
         send: &send,
     };
@@ -329,6 +330,7 @@ async fn failed_ack_new_sync_or_revocation_cannot_open_a_relay() {
             ..Default::default()
         };
         let target = relay::Target {
+            request: relay::Request::App,
             updates,
             send: &send,
         };
@@ -383,7 +385,11 @@ fn only_a_fresh_explicit_app_prepare_can_arm_a_response() {
     use tokio::sync::watch;
     for (payload, expected) in [
         (&[8, 42, 16, 16, 32, 1][..], RelayStatus::WaitSync),
-        (&[8, 42, 16, 16, 32, 2], RelayStatus::OtherType),
+        (&[8, 42, 16, 16, 32, 0], RelayStatus::Zero),
+        (&[16, 16, 32, 0], RelayStatus::ZeroNoId),
+        (&[8, 42, 16, 16, 32, 2], RelayStatus::Two),
+        (&[16, 16, 32, 2], RelayStatus::TwoNoId),
+        (&[8, 42, 16, 16, 32, 6], RelayStatus::OtherType),
         (&[8, 42, 16, 16], RelayStatus::MissingType),
         (&[16, 16, 32, 1], RelayStatus::NoSession),
         (&[8, 42, 16, 16, 32, 1, 32, 1], RelayStatus::Invalid),
@@ -391,6 +397,7 @@ fn only_a_fresh_explicit_app_prepare_can_arm_a_response() {
         for active in [false, true] {
             let (_tx, updates) = watch::channel((DeviceSync::NotSeen, SyncDetails::default()));
             let target = active.then_some(relay::Target {
+                request: relay::Request::App,
                 updates,
                 send: &|_| panic!(),
             });
@@ -415,6 +422,130 @@ fn only_a_fresh_explicit_app_prepare_can_arm_a_response() {
             assert_eq!(control.trace.relay, Some(status));
             assert!(!control.needs_close());
         }
+    }
+}
+
+#[tokio::test]
+async fn local_main_request_waits_for_verified_sync_and_sends_only_an_ordinary_open() {
+    use tokio::sync::{mpsc, oneshot, watch};
+    let (tx, mut rx) = broadcast::channel(8);
+    let (sync, updates) = watch::channel((DeviceSync::Accepted, SyncDetails::default()));
+    let (write, mut sent) = mpsc::unbounded_channel();
+    let send = |data: &[u8]| {
+        write.send(data.to_vec()).unwrap();
+        Ok(oneshot::channel().1)
+    };
+    let target = relay::Target {
+        request: relay::Request::Main,
+        updates,
+        send: &send,
+    };
+    let mut control = Control {
+        incoming: true,
+        ..Default::default()
+    };
+    let prepare = frame(18, &[8, 42, 16, 16, 32, 0]);
+    for part in prepare.chunks(4) {
+        tx.send(ChannelEvent::Data(part.to_vec())).unwrap();
+    }
+    let run = negotiate_with_relay(
+        &mut rx,
+        |_, _| async { panic!() },
+        || panic!(),
+        &mut control,
+        Some(target),
+    );
+    let phone = async {
+        tokio::task::yield_now().await;
+        assert!(sent.try_recv().is_err());
+        sync.send((
+            DeviceSync::Replied,
+            SyncDetails {
+                attempts: 1,
+                frame: Some(SyncFrame::Sdk),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        let open = sent.recv().await.unwrap();
+        assert_eq!(open[0], 12);
+        assert_eq!(open[5], 8);
+        let mut bytes = &open[6..];
+        let clock = prost::encoding::decode_varint(&mut bytes).unwrap();
+        assert!(clock > 42);
+        assert_eq!(open, desktop::open(clock));
+        tx.send(ChannelEvent::Data(prepare)).unwrap();
+    };
+    let (outcome, ()) =
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run, phone) })
+            .await
+            .unwrap();
+    assert_eq!(outcome, Outcome::RelayEnded);
+    assert!(sent.try_recv().is_err());
+    assert_eq!(control.trace.relay, Some(RelayStatus::MainQueued));
+    assert!(control.needs_close());
+    assert!(!control.created);
+}
+
+#[tokio::test]
+async fn main_request_does_not_fall_back_to_app_ack_or_open_on_ambiguous_input() {
+    use tokio::sync::watch;
+    let zero = frame(18, &[8, 42, 16, 16, 32, 0]);
+    let lock = frame(15, &[8, 2]);
+    for packets in [
+        vec![frame(18, &[8, 42, 16, 16, 32, 1])],
+        vec![frame(18, &[8, 42, 16, 16, 32, 2])],
+        vec![frame(18, &[8, 42, 16, 16, 32, 7])],
+        vec![frame(18, &[8, 42, 16, 16])],
+        vec![frame(18, &[16, 16, 32, 0])],
+        vec![frame(18, &[8, 42, 16, 16, 32, 0, 32, 1])],
+        vec![frame(64, &[]), zero.clone()],
+        vec![zero.clone(), zero.clone()],
+        vec![zero.clone(), frame(56, &[24, 1])],
+        vec![zero.clone(), frame(56, &[24, 4])],
+        vec![zero.clone(), frame(15, &[8, 4])],
+        vec![zero.clone(), frame(18, &[16, 8])],
+        vec![zero.clone(), frame(18, &[16, 11])],
+        vec![zero.clone(), frame(22, &[])],
+        vec![
+            [zero.clone(), lock[..6].to_vec()].concat(),
+            lock[6..].to_vec(),
+        ],
+    ] {
+        let (tx, mut rx) = broadcast::channel(8);
+        let (_sync, updates) = watch::channel((
+            DeviceSync::Confirmed,
+            SyncDetails {
+                attempts: 1,
+                frame: Some(SyncFrame::Sdk),
+                ..Default::default()
+            },
+        ));
+        let mut control = Control {
+            incoming: true,
+            ..Default::default()
+        };
+        let target = relay::Target {
+            request: relay::Request::Main,
+            updates,
+            send: &|_| panic!("unauthorized frame"),
+        };
+        for packet in packets {
+            tx.send(ChannelEvent::Data(packet)).unwrap();
+        }
+        let run = negotiate_with_relay(
+            &mut rx,
+            |_, _| async { panic!() },
+            || panic!(),
+            &mut control,
+            Some(target),
+        );
+        let disconnect = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            drop(tx);
+        };
+        let (_outcome, ()) = tokio::join!(run, disconnect);
+        assert!(!control.needs_close());
     }
 }
 
@@ -456,6 +587,7 @@ async fn queued_or_fragmented_revocation_and_invalid_prepares_block_relay() {
             },
         ));
         let target = relay::Target {
+            request: relay::Request::App,
             updates,
             send: &|_| panic!("revocation must win"),
         };

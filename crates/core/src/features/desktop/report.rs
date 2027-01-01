@@ -6,6 +6,14 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RelayStatus {
     App,
+    Zero,
+    ZeroNoId,
+    Two,
+    TwoNoId,
+    MainWait,
+    MainBlocked,
+    MainQueued,
+    MainFailed,
     OtherType,
     MissingType,
     NoSession,
@@ -68,9 +76,12 @@ impl ControlTrace {
             Broadcast,
             Other,
             AppLocked,
+            RelayState,
+            SyncReply,
+            HandoffReply,
         ];
         const {
-            assert!((AppLocked as u8) < 32);
+            assert!((HandoffReply as u8) < 32);
         }
         categories
             .into_iter()
@@ -244,7 +255,7 @@ mod tests {
             };
             report.controls.relay = Some(RelayStatus::MissingType);
             report.controls.observe(ControlKind::SubscreenUpdate);
-            report.controls.observe(ControlKind::AppLocked);
+            report.controls.observe(ControlKind::HandoffReply);
             report.close = ScreenClose::ChannelClosed;
             assert!(report.cleanup_unconfirmed());
             report.retirement = Retirement::ReleaseTimeout;

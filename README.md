@@ -200,6 +200,7 @@ Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-rende
 - `mi-hyperconnect --desktop-check listen` / `receive`（Linux 实验性）：等手机发起一次新请求，分别为只诊断和尝试显示主屏，不主动开屏或切换 Wi-Fi。
 - `mi-hyperconnect --desktop-check inspect-group`：请手机发起一次妙享桌面并创建临时组，只在现有 LAN 上检查建组通知。电脑不扫描、不切网、不请求画面。
 - `mi-hyperconnect --desktop-check listen-direct` / `receive-direct`：仅本次允许加入已认证手机创建的 Wi-Fi Direct 临时网络，分别为只诊断和尝试显示。**单网卡可能暂时断网**，请先结束互传，退出后等待原网络恢复。未通过真机直连验收。
+- `mi-hyperconnect --desktop-check main-direct` / `relay-direct`：**可能切网并向手机申请镜像**，只诊断、不播放。前者显式申请复用手机新建的 Direct 通道打开主屏（仅限带会话的类型 0 准备）；后者仅应答应用接力。两者不会互相回退，手机端仍须本人授权。详见[试验边界](docs/shared-desktop.md)。
 - `mi-hyperconnect --desktop-check status`（Linux 实验性）：只读查询唯一已认证手机的妙享桌面能力。`probe`、`inspect` 和 `view` 都会真实申请主屏；分别用于检查 WFD 首包、查看匿名能力查询、使用可选播放器接收单连接 TCP 交织视频。主屏附加参数非空时，诊断只读首包且不回复，观看命令不连接媒体端口。**仅通过合成视频环回，尚未真机验收。** 构建方法和限制见[妙享桌面](docs/shared-desktop.md)。
 - `mi-hyperconnect --ble-scan <秒数>`：扫描附近小米 Lyra 蓝牙（BLE）广播设备（Windows）
 - `mi-hyperconnect --send <文件...>`：直发文件到局域网首个小米设备（无界面 CLI）

@@ -1,5 +1,5 @@
-//! Phone-initiated screens never claim an old SDK channel. Only the separate
-//! relay probe can respond to an app handoff and request its mirror.
+//! Phone-initiated screens never claim an old SDK channel. Passive reception,
+//! app handoff and a local main-screen request are separate permissions.
 use super::{
     Availability, Control, ControlTrace, DesktopGate, Mode, Outcome, Reception, Report,
     ScreenClose, close_screen, connect_media, desktop, negotiate_with_relay, relay, same_lan, show,
@@ -43,6 +43,19 @@ pub async fn receive_direct(
 
 /// Explicit, single-use app handoff on the initiating phone's Direct channel.
 pub async fn relay_direct(session: &Session, cancelled: impl Future<Output = ()>) -> Report {
+    request_direct(session, cancelled, relay::Request::App).await
+}
+
+/// A local main-screen request restricted to a fresh phone-initiated Direct channel.
+pub async fn main_direct(session: &Session, cancelled: impl Future<Output = ()>) -> Report {
+    request_direct(session, cancelled, relay::Request::Main).await
+}
+
+async fn request_direct(
+    session: &Session,
+    cancelled: impl Future<Output = ()>,
+    request: relay::Request,
+) -> Report {
     run(
         session,
         async {
@@ -51,7 +64,7 @@ pub async fn relay_direct(session: &Session, cancelled: impl Future<Output = ()>
         },
         Mode::Inspect,
         Policy::AllowDirect,
-        true,
+        Some(request),
     )
     .await
 }
@@ -73,7 +86,7 @@ async fn receive_once(
         },
         Mode::Inspect,
         policy,
-        false,
+        None,
     )
     .await
 }
@@ -198,7 +211,7 @@ pub(super) async fn run(
     cancelled: impl Future<Output = Outcome>,
     mode: Mode,
     policy: Policy,
-    respond_to_relay: bool,
+    request: Option<relay::Request>,
 ) -> Report {
     let gate = session.extension::<DesktopGate>();
     let Ok(_owner) = gate.0.try_lock() else {
@@ -272,7 +285,7 @@ pub(super) async fn run(
                 Ok(channel) => channel,
                 Err(e) => return e,
             };
-            if respond_to_relay && (channel.link_kind() != LinkKind::Direct || receiver.route.is_none()) {
+            if request.is_some() && (!allow_direct || channel.link_kind() != LinkKind::Direct || receiver.route.is_none()) {
                 return Outcome::RelayNeedsDirect;
             }
             let local = channel.local_ip();
@@ -297,7 +310,8 @@ pub(super) async fn run(
                     "inactive Direct receiver");
                 channel.try_send_tracked(data)
             };
-            let target = (respond_to_relay && allow_direct).then(|| relay::Target {
+            let target = request.map(|request| relay::Target {
+                request,
                 updates: listener.sync_updates(),
                 send: &send,
             });

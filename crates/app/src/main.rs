@@ -144,6 +144,7 @@ fn desktop_checks_are_explicit_and_cannot_run_in_preview() {
         "listen-direct",
         "receive-direct",
         "relay-direct",
+        "main-direct",
     ] {
         assert!(Cli::try_parse_from(["mi-hyperconnect", "--desktop-check", action]).is_ok());
         for other in [
@@ -184,6 +185,7 @@ fn desktop_trial_is_linux_only_and_cannot_request_a_screen() {
         "--desktop-check=listen-direct",
         "--desktop-check=receive-direct",
         "--desktop-check=relay-direct",
+        "--desktop-check=main-direct",
     ] {
         assert!(Cli::try_parse_from(trial.into_iter().chain([other])).is_err());
     }

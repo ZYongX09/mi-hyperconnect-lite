@@ -22,7 +22,7 @@ use tokio::{sync::broadcast, time::timeout};
 #[cfg(target_os = "linux")]
 mod incoming;
 #[cfg(target_os = "linux")]
-pub use incoming::{inspect_group, receive, receive_direct, relay_direct};
+pub use incoming::{inspect_group, main_direct, receive, receive_direct, relay_direct};
 #[cfg(target_os = "linux")]
 mod player;
 mod relay;
@@ -216,7 +216,11 @@ enum Step {
 impl Control {
     #[cfg(any(target_os = "linux", test))]
     fn needs_close(&self) -> bool {
-        self.created || self.trace.relay == Some(RelayStatus::OpenQueued)
+        self.created
+            || matches!(
+                self.trace.relay,
+                Some(RelayStatus::OpenQueued | RelayStatus::MainQueued)
+            )
     }
 
     fn timed_out(&self, incomplete: bool) -> Outcome {
@@ -569,7 +573,7 @@ async fn show(
         }
     };
     if let Some(policy) = incoming {
-        incoming::run(session, stop, Mode::View(player), policy, false).await
+        incoming::run(session, stop, Mode::View(player), policy, None).await
     } else {
         run(session, stop, Mode::View(player)).await
     }

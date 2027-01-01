@@ -1,4 +1,5 @@
-//! Optional response to a fresh, phone-initiated app handoff, not a generic CAST greeting.
+//! A new Direct channel may carry either an explicit local desktop request or an
+//! app-specific response. A phone greeting alone never authorizes either.
 use super::{Control, DeviceSync, Outcome, RelayStatus, SyncDetails, SyncFrame};
 use crate::protocol::messages::mirror::{
     desktop::{AppRelay, ControlKind, RelayPrepare, relay_prepare},
@@ -12,12 +13,22 @@ use tokio::{
 type Receipt = oneshot::Receiver<crate::Result<()>>;
 type SendFrame<'a> = dyn Fn(&[u8]) -> crate::Result<Receipt> + Sync + 'a;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Request {
+    App,
+    Main,
+}
+
 pub(super) struct Target<'a> {
+    pub request: Request,
     pub updates: watch::Receiver<(DeviceSync, SyncDetails)>,
     pub send: &'a SendFrame<'a>,
 }
 
 enum Pending {
+    Main {
+        attempt: u8,
+    },
     Acknowledge {
         app: AppRelay,
         attempt: u8,
@@ -54,6 +65,18 @@ impl<'a> Responder<'a> {
         if self.target.is_some() && kind == ControlKind::PhoneTimeout {
             return Err(Outcome::RelayEnded);
         }
+        if matches!(self.pending, Some(Pending::Main { .. }))
+            && matches!(
+                kind,
+                ControlKind::Relay
+                    | ControlKind::HandoffReply
+                    | ControlKind::ScreenCommand
+                    | ControlKind::SubscreenUpdate
+                    | ControlKind::UnknownConfig
+            )
+        {
+            return Err(Outcome::RelayEnded);
+        }
         if kind != ControlKind::HandoffPrepare || control.created {
             return Ok(());
         }
@@ -63,27 +86,38 @@ impl<'a> Responder<'a> {
             }
             return Ok(());
         }
+        let fresh = control.incoming
+            && !control.waiting
+            && control.trace.first == Some(ControlKind::HandoffPrepare);
+        let request = self.target.as_ref().map(|t| t.request);
+        let attempt = self
+            .target
+            .as_ref()
+            .map(|t| t.updates.borrow().1.attempts.max(1));
         let status = match relay_prepare(payload) {
             Err(_) => RelayStatus::Invalid,
             Ok(RelayPrepare::MissingType) => RelayStatus::MissingType,
             Ok(RelayPrepare::OtherType) => RelayStatus::OtherType,
             Ok(RelayPrepare::MissingSession) => RelayStatus::NoSession,
-            Ok(RelayPrepare::App(_)) if self.target.is_none() => RelayStatus::App,
-            Ok(RelayPrepare::App(app))
-                if control.incoming
-                    && !control.waiting
-                    && control.trace.first == Some(ControlKind::HandoffPrepare) =>
-            {
-                let attempt = self
-                    .target
-                    .as_ref()
-                    .ok_or(Outcome::RelayEnded)?
-                    .updates
-                    .borrow()
-                    .1
-                    .attempts
-                    .max(1);
-                self.pending = Some(Pending::Acknowledge { app, attempt });
+            Ok(RelayPrepare::Two { has_session: false }) => RelayStatus::TwoNoId,
+            Ok(RelayPrepare::Two { has_session: true }) => RelayStatus::Two,
+            Ok(RelayPrepare::Zero { has_session: false }) => RelayStatus::ZeroNoId,
+            Ok(RelayPrepare::Zero { has_session: true }) if request != Some(Request::Main) => {
+                RelayStatus::Zero
+            }
+            Ok(RelayPrepare::Zero { .. }) if fresh => {
+                self.pending = Some(Pending::Main {
+                    attempt: attempt.ok_or(Outcome::RelayEnded)?,
+                });
+                RelayStatus::MainWait
+            }
+            Ok(RelayPrepare::Zero { .. }) => RelayStatus::MainBlocked,
+            Ok(RelayPrepare::App(_)) if request != Some(Request::App) => RelayStatus::App,
+            Ok(RelayPrepare::App(app)) if fresh => {
+                self.pending = Some(Pending::Acknowledge {
+                    app,
+                    attempt: attempt.ok_or(Outcome::RelayEnded)?,
+                });
                 RelayStatus::WaitSync
             }
             Ok(RelayPrepare::App(_)) => RelayStatus::Blocked,
@@ -93,8 +127,10 @@ impl<'a> Responder<'a> {
     }
 
     pub fn cancel(&mut self, control: &mut Control) {
-        if self.pending.take().is_some() && control.trace.relay == Some(RelayStatus::WaitSync) {
-            control.trace.relay = Some(RelayStatus::Blocked);
+        match self.pending.take() {
+            Some(Pending::Main { .. }) => control.trace.relay = Some(RelayStatus::MainBlocked),
+            Some(Pending::Acknowledge { .. }) => control.trace.relay = Some(RelayStatus::Blocked),
+            _ => {}
         }
     }
 
@@ -108,7 +144,7 @@ impl<'a> Responder<'a> {
         let target = self.target.as_mut().ok_or(Outcome::RelayEnded)?;
         tokio::task::yield_now().await;
         match self.pending.as_mut() {
-            Some(Pending::Acknowledge { attempt, .. }) => {
+            Some(Pending::Acknowledge { attempt, .. } | Pending::Main { attempt }) => {
                 let _ready = target
                     .updates
                     .wait_for(|(stage, details)| {
@@ -149,6 +185,14 @@ impl<'a> Responder<'a> {
             return Err(Outcome::RelayEnded);
         }
         match self.pending.take() {
+            Some(Pending::Main { attempt }) if attempt == details.attempts => {
+                let open = crate::protocol::messages::mirror::ScreenCommand::Desktop.encode();
+                if (target.send)(&open).is_err() {
+                    control.trace.relay = Some(RelayStatus::MainFailed);
+                    return Err(Outcome::RelayFailed);
+                }
+                control.trace.relay = Some(RelayStatus::MainQueued);
+            }
             Some(Pending::Acknowledge { app, attempt }) if attempt == details.attempts => {
                 let Ok(ack) = (target.send)(&app.acknowledgement()) else {
                     control.trace.relay = Some(RelayStatus::SendFailed);

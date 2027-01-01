@@ -138,6 +138,9 @@ fn control_label(kind: ControlKind) -> &'static str {
         FunctionStatus => "功能可用性",
         Broadcast => "广播通知",
         AppLocked => "应用已锁定",
+        RelayState => "接力状态更新",
+        SyncReply => "应用数据同步响应",
+        HandoffReply => "接力连接准备响应",
         Other => "未分类消息",
     }
 }
@@ -157,6 +160,14 @@ fn control_description(trace: ControlTrace) -> Option<String> {
     if let Some(relay) = trace.relay {
         let label = match relay {
             RelayStatus::App => "应用接力，未启用接力应答",
+            RelayStatus::Zero => "非应用准备（类型 0），有会话，未应答",
+            RelayStatus::ZeroNoId => "非应用准备（类型 0），无有效会话，不应答",
+            RelayStatus::Two => "非应用准备（类型 2），有会话，不应答",
+            RelayStatus::TwoNoId => "非应用准备（类型 2），无有效会话，不应答",
+            RelayStatus::MainWait => "类型 0，设备核对前检查已结束，未申请主屏",
+            RelayStatus::MainBlocked => "类型 0，未满足本次主屏申请条件",
+            RelayStatus::MainQueued => "类型 0，电脑主屏申请已排队，未发送应用接力应答",
+            RelayStatus::MainFailed => "类型 0，电脑主屏申请未能排队",
             RelayStatus::OtherType => "非应用接力，不应答",
             RelayStatus::MissingType => "未提供接力类型，不应答",
             RelayStatus::NoSession => "缺少有效接力会话，不应答",
@@ -258,13 +269,15 @@ pub(crate) enum Check {
     ReceiveDirect,
     /// Reply to one verified Direct app handoff and request its mirror; no playback.
     RelayDirect,
+    /// Request one main screen on a new phone-initiated Direct channel; no app ACK or playback.
+    MainDirect,
 }
 
 impl Check {
     pub(crate) fn allows_direct(self) -> bool {
         matches!(
             self,
-            Self::ListenDirect | Self::ReceiveDirect | Self::RelayDirect
+            Self::ListenDirect | Self::ReceiveDirect | Self::RelayDirect | Self::MainDirect
         )
     }
 
@@ -298,7 +311,7 @@ pub(super) async fn serve(
     let budget = match check {
         Check::View | Check::Receive | Check::ReceiveDirect => 1920,
         Check::InspectGroup => 90,
-        Check::ListenDirect | Check::RelayDirect => 180,
+        Check::ListenDirect | Check::RelayDirect | Check::MainDirect => 180,
         Check::Listen => 140,
         Check::Inspect => 65,
         Check::Status | Check::Probe => 55,
@@ -330,7 +343,7 @@ fn request(ep: &IpcEndpoint, action: Check) -> Result<Report> {
         Check::Inspect => 70,
         Check::View | Check::Receive | Check::ReceiveDirect => 1930,
         Check::InspectGroup => 100,
-        Check::ListenDirect | Check::RelayDirect => 190,
+        Check::ListenDirect | Check::RelayDirect | Check::MainDirect => 190,
         Check::Listen => 150,
     };
     stream.set_read_timeout(Some(Duration::from_secs(seconds)))?;
@@ -388,6 +401,8 @@ pub(crate) fn run(action: Check) -> Result<()> {
             match action {
                 Check::RelayDirect =>
                     "仅在核对同一手机发起的应用接力后，应答一次并申请镜像。请在手机上确认授权；只检查，不播放。",
+                Check::MainDirect =>
+                    "仅在带会话的类型 0 准备和同一手机同步通过后，由电脑申请一次主屏，不发应用接力应答。请在手机上确认授权；只检查，不播放。",
                 Check::ListenDirect => "只检查，不播放。",
                 _ => "等播放器准备窗口出现后再操作，按 Esc 退出。",
             }
@@ -450,7 +465,11 @@ fn print_outcome(action: Check, result: Outcome) -> Result<()> {
             || (media_parameters == MediaParameters::NonEmpty
                 && matches!(
                     action,
-                    Check::Inspect | Check::Listen | Check::ListenDirect | Check::RelayDirect
+                    Check::Inspect
+                        | Check::Listen
+                        | Check::ListenDirect
+                        | Check::RelayDirect
+                        | Check::MainDirect
                 )) =>
         {
             let category = match greeting {
@@ -484,7 +503,11 @@ fn print_outcome(action: Check, result: Outcome) -> Result<()> {
             offer,
         } if matches!(
             action,
-            Check::Inspect | Check::Listen | Check::ListenDirect | Check::RelayDirect
+            Check::Inspect
+                | Check::Listen
+                | Check::ListenDirect
+                | Check::RelayDirect
+                | Check::MainDirect
         ) =>
         {
             println!(
@@ -753,6 +776,7 @@ mod tests {
             (Check::ListenDirect, "listen-direct"),
             (Check::ReceiveDirect, "receive-direct"),
             (Check::RelayDirect, "relay-direct"),
+            (Check::MainDirect, "main-direct"),
         ] {
             assert!(mode.allows_direct());
             assert_eq!(serde_json::to_value(mode).unwrap(), name);
@@ -808,6 +832,7 @@ mod tests {
             Check::ListenDirect,
             Check::ReceiveDirect,
             Check::RelayDirect,
+            Check::MainDirect,
         ] {
             let client = ep.clone();
             let result = tokio::task::spawn_blocking(move || request(&client, mode));
@@ -828,7 +853,7 @@ mod tests {
                 }
             } else if matches!(
                 mode,
-                Check::Probe | Check::ListenDirect | Check::RelayDirect
+                Check::Probe | Check::ListenDirect | Check::RelayDirect | Check::MainDirect
             ) {
                 Outcome::WfdOptions {
                     media_parameters: MediaParameters::NonEmpty,
@@ -847,12 +872,16 @@ mod tests {
                 Outcome::NoPhone
             };
             let mut report = Report::from(response);
-            if mode == Check::RelayDirect {
+            if matches!(mode, Check::RelayDirect | Check::MainDirect) {
                 report.reception = Some(Reception::DirectReady);
                 report.sync = DeviceSync::Replied;
                 report.sync_details.frame = Some(SyncFrame::Sdk);
                 report.controls.first = Some(ControlKind::HandoffPrepare);
-                report.controls.relay = Some(RelayStatus::OpenQueued);
+                report.controls.relay = Some(if mode == Check::MainDirect {
+                    RelayStatus::MainQueued
+                } else {
+                    RelayStatus::OpenQueued
+                });
             }
             if mode == Check::ListenDirect {
                 report.reception = Some(Reception::DirectReady);
