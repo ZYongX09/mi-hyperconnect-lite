@@ -569,8 +569,16 @@ fn print_outcome(action: Check, result: Outcome) -> Result<()> {
                 Outcome::DirectRejected(reason) => direct_rejection(reason),
                 Outcome::DirectPrepareFailed =>
                     "已收到手机建组通知，但未找到可用的临时网络，或扫描期间连接已改变。未切网。",
+                Outcome::DirectActivationFailed =>
+                    "未能确认 NetworkManager 已激活本次临时连接，可能已被取消或替换。未开始播放。",
+                Outcome::DirectAssociationFailed =>
+                    "手机临时网络的无线关联未完成或连接已中断，未确认取得地址。未开始播放。",
+                Outcome::DirectWifiAuthFailed =>
+                    "手机临时网络的无线认证阶段未完成。iwd 连接超时也可能产生此提示，不能据此判断密码错误。未开始播放。",
+                Outcome::DirectDhcpFailed =>
+                    "已进入临时网络的 IPv4 配置阶段，DHCP 未完成或地址分配失败。未开始播放。",
                 Outcome::DirectAddressFailed =>
-                    "已申请加入手机临时网络，但没有取得可用的同网段地址。未开始播放。",
+                    "临时网络已激活，但无线网卡没有取得可用的同网段地址，或路由校验失败。未开始播放。",
                 Outcome::DirectAttachFailed =>
                     "已取得临时网络地址，但 Direct 通道认证或路由复核未完成。未开始播放。",
                 Outcome::DirectFailed => "手机取消或未完成 Direct 链路协商。未回退到局域网播放。",
@@ -731,6 +739,25 @@ mod tests {
             };
             let label = sync_description(DeviceSync::Accepted, details);
             assert!(label.contains("最近数据帧") && labels.insert(label));
+        }
+    }
+
+    #[test]
+    fn wifi_join_failures_do_not_blame_dhcp_before_address_configuration() {
+        let mut labels = std::collections::BTreeSet::new();
+        for (failure, stage) in [
+            (Outcome::DirectActivationFailed, "NetworkManager"),
+            (Outcome::DirectAssociationFailed, "无线关联"),
+            (Outcome::DirectWifiAuthFailed, "不能据此判断密码错误"),
+            (Outcome::DirectDhcpFailed, "DHCP"),
+            (Outcome::DirectAddressFailed, "同网段"),
+        ] {
+            let text = print_outcome(Check::ListenDirect, failure)
+                .unwrap_err()
+                .to_string();
+            assert!(text.contains(stage));
+            assert_eq!(text.contains("DHCP"), failure == Outcome::DirectDhcpFailed);
+            assert!(labels.insert(text));
         }
     }
 

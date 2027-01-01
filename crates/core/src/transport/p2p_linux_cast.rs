@@ -78,7 +78,7 @@ impl CastLink {
                 let _ = tx.send(Err(Outcome::DirectUnavailable));
                 return true;
             };
-            let channel = Channel::Cast(direct);
+            let channel = Channel::Cast(direct.clone());
             let iface = &adapter.interface_name;
             let mac = &adapter.mac_address;
             let wifi = &offer.wifi;
@@ -92,23 +92,35 @@ impl CastLink {
                 let _ = tx.send(Err(Outcome::DirectPrepareFailed));
                 return true;
             };
-            if stop.try_recv() != Err(oneshot::error::TryRecvError::Empty)
-                || !channel.pending(&session).await
+            let changes = tokio::select! {
+                biased;
+                _ = &mut stop => return true,
+                checked = timeout_at(deadline, prepared.check_cast(wifi)) => match checked {
+                    Ok(Ok(changes)) => changes,
+                    _ => {
+                        let _ = tx.send(Err(Outcome::DirectPrepareFailed));
+                        return true;
+                    }
+                },
+            };
+            if !matches!(
+                timeout_at(deadline, direct.pending(&session, prepared.displaced_lan)).await,
+                Ok(true)
+            ) || stop.try_recv() != Err(oneshot::error::TryRecvError::Empty)
+                || Instant::now() >= deadline
             {
                 let _ = tx.send(Err(Outcome::ChannelClosed));
                 return true;
             }
             // Never cancel AddAndActivateConnection2 in flight: its reply identifies the profile to restore.
             let Ok(lease) = prepared.start(iface, wifi).await else {
-                let _ = tx.send(Err(Outcome::RestoreUnconfirmed));
+                let _ = tx.send(Err(Outcome::DirectActivationFailed));
                 return false;
             };
             let join = async {
-                let Ok(Ok(local)) =
-                    timeout_at(deadline, lease.wait_for_ip(iface, wifi.kcp_ip)).await
-                else {
-                    return Err(Outcome::DirectAddressFailed);
-                };
+                let local = lease
+                    .wait_for_cast_ip(iface, wifi.kcp_ip, changes, deadline)
+                    .await?;
                 let route = CastRoute {
                     interface: iface.clone(),
                     local,

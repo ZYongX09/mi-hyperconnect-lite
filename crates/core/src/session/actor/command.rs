@@ -25,8 +25,18 @@ impl PhysicalActor {
                 let _ = reply.send(());
             }
             #[cfg(target_os = "linux")]
-            Command::CheckCastUpgrade { direct, reply } => {
-                let _ = reply.send(self.pending_cast_upgrade(&direct));
+            Command::CheckCastUpgrade {
+                direct,
+                displacing_lan,
+                reply,
+            } => {
+                let pending = self.pending_cast_upgrade(&direct)
+                    && self.transport.is_active()
+                    && self.transport.kind() == crate::session::LinkKind::Lan;
+                if reply.send(pending).is_ok() && pending && displacing_lan {
+                    // Activation can displace the LAN before a secondary transport exists.
+                    self.mark_lan_displaced();
+                }
             }
             #[cfg(target_os = "linux")]
             Command::CheckInboundMiShareUpgrade {
@@ -337,12 +347,7 @@ impl PhysicalActor {
             && self.transport.kind() == crate::session::LinkKind::Lan
             && self.transport.is_active()
         {
-            self.lan_handoff = super::LanHandoff::Displaced;
-            self.session
-                .inner
-                .cast
-                .awaiting_lan
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.mark_lan_displaced();
         }
         self.secondary = Some(secondary);
         self.upgrade = Some(PendingPhysical {
@@ -357,6 +362,16 @@ impl PhysicalActor {
             reply,
         });
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mark_lan_displaced(&mut self) {
+        self.lan_handoff = super::LanHandoff::Displaced;
+        self.session
+            .inner
+            .cast
+            .awaiting_lan
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     fn open_logical(

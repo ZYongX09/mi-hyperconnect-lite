@@ -77,6 +77,23 @@ mod tests {
     }
 
     #[test]
+    fn aborted_association_without_a_secondary_still_needs_new_lan_traffic() {
+        let before = Instant::now();
+        let abort = before + Duration::from_secs(1);
+        let mut failed = LanHandoff::Displaced;
+        assert!(!failed.resumed(Some(before)));
+        failed.secondary_ended(abort);
+        assert!(failed.defers_idle(abort, before, false));
+        assert!(!failed.resumed(Some(abort)));
+        failed.secondary_ended(abort + Duration::from_secs(10));
+        assert!(!failed.defers_idle(abort + RESTORE_GRACE, before, false));
+        assert!(failed.resumed(Some(abort + Duration::from_secs(1))));
+        let mut wired = LanHandoff::Normal;
+        wired.secondary_ended(abort);
+        assert!(!wired.defers_idle(abort, before, false));
+    }
+
+    #[test]
     fn return_to_lan_is_bounded_and_new_traffic_ends_grace() {
         let start = Instant::now();
         for seconds in [14, 120] {

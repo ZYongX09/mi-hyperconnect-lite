@@ -289,32 +289,69 @@ async fn refresh_wifi(wireless: &Proxy<'_>) -> zbus::Result<()> {
     wireless.call("RequestScan", &(Properties::new(),)).await
 }
 
-async fn find_go(bus: &Connection, path: &str, ssid: &[u8]) -> Result<OwnedObjectPath> {
+async fn matches_go(ap: &Proxy<'_>, ssid: &[u8]) -> bool {
+    ap.get_property::<Vec<u8>>("Ssid")
+        .await
+        .is_ok_and(|s| s == ssid)
+        && ap
+            .get_property::<u32>("RsnFlags")
+            .await
+            .is_ok_and(|f| f & RSN_PSK != 0)
+}
+
+async fn group_candidate(
+    bus: &Connection,
+    wireless: &Proxy<'_>,
+    ssid: &[u8],
+    unique: bool,
+) -> Result<Option<OwnedObjectPath>> {
+    let aps: Vec<OwnedObjectPath> = wireless.call("GetAllAccessPoints", &()).await?;
+    let mut candidate = None;
+    for path in aps {
+        let ap = proxy(bus, path.as_str(), AP).await?;
+        if matches_go(&ap, ssid).await {
+            if !unique {
+                return Ok(Some(path));
+            }
+            ensure!(candidate.is_none(), "ambiguous desktop group");
+            candidate = Some(path);
+        }
+    }
+    Ok(candidate)
+}
+
+async fn find_go(
+    bus: &Connection,
+    path: &str,
+    ssid: &[u8],
+    desktop: bool,
+) -> Result<OwnedObjectPath> {
     let wireless = proxy(bus, path, WIRELESS).await?;
     let mut next_scan = tokio::time::Instant::now();
+    let mut refresh = if desktop {
+        Some(join::Scan::new(wireless.get_property("LastScan").await?))
+    } else {
+        None
+    };
     loop {
         // The offer can arrive before the first beacon. A busy scanner may also
         // reject RequestScan while still updating the cache, so keep polling it.
-        if tokio::time::Instant::now() >= next_scan {
+        let now = tokio::time::Instant::now();
+        if now >= next_scan && refresh.as_ref().is_none_or(|scan| !scan.settling()) {
             if refresh_wifi(&wireless).await.is_err() {
                 tracing::debug!("[p2p] Wi-Fi refresh unavailable; checking NetworkManager cache");
             }
-            next_scan = tokio::time::Instant::now() + Duration::from_secs(3);
+            next_scan = now + Duration::from_secs(3);
         }
-        let aps: Vec<OwnedObjectPath> = wireless.call("GetAllAccessPoints", &()).await?;
-        for path in aps {
-            let ap = proxy(bus, path.as_str(), AP).await?;
-            if ap
-                .get_property::<Vec<u8>>("Ssid")
-                .await
-                .is_ok_and(|s| s == ssid)
-                && ap
-                    .get_property::<u32>("RsnFlags")
-                    .await
-                    .is_ok_and(|f| f & RSN_PSK != 0)
-            {
-                return Ok(path);
-            }
+        let candidate = group_candidate(bus, &wireless, ssid, desktop).await?;
+        let ready = if let Some(scan) = &mut refresh {
+            let last = wireless.get_property("LastScan").await?;
+            scan.observe(last, candidate, tokio::time::Instant::now())
+        } else {
+            candidate
+        };
+        if let Some(path) = ready {
+            return Ok(path);
         }
         sleep(Duration::from_millis(400)).await;
     }
@@ -326,6 +363,19 @@ fn on_link(ip: Ipv4Addr, mask: Ipv4Addr, peer: Ipv4Addr) -> bool {
         && crate::discovery::same_ipv4_subnet(ip, mask, peer)
         && host != 0
         && host != !u32::from(mask)
+}
+
+fn local_address(iface: &str, peer: Ipv4Addr) -> Result<Option<Ipv4Addr>> {
+    Ok(if_addrs::get_if_addrs()?.into_iter().find_map(|addr| {
+        if addr.name == iface
+            && let if_addrs::IfAddr::V4(v4) = addr.addr
+            && on_link(v4.ip, v4.netmask, peer)
+        {
+            Some(v4.ip)
+        } else {
+            None
+        }
+    }))
 }
 
 struct Lease {
@@ -343,13 +393,8 @@ impl Lease {
             match active.get_property::<u32>("State").await? {
                 0 | 1 => (),
                 2 => {
-                    for addr in if_addrs::get_if_addrs()? {
-                        if addr.name == iface
-                            && let if_addrs::IfAddr::V4(v4) = addr.addr
-                            && on_link(v4.ip, v4.netmask, peer)
-                        {
-                            return Ok(v4.ip);
-                        }
+                    if let Some(local) = local_address(iface, peer)? {
+                        return Ok(local);
                     }
                 }
                 _ => bail!("phone GO activation failed"),
@@ -409,7 +454,7 @@ impl Channel {
                     .pending_mishare_upgrade(*full, *local, *remote)
                     .await
             }
-            Self::Cast(direct) => direct.pending(session).await,
+            Self::Cast(direct) => direct.pending(session, false).await,
         }
     }
 
@@ -429,6 +474,7 @@ impl Channel {
 struct Activation {
     bus: Connection,
     device: OwnedObjectPath,
+    original: OwnedObjectPath,
     previous: Option<OwnedObjectPath>,
     displaced_lan: bool,
     ap: OwnedObjectPath,
@@ -454,7 +500,12 @@ async fn prepare_activation(
     }
     let ap = timeout(
         Duration::from_secs(6),
-        find_go(&bus, device.as_str(), wifi.ssid.as_bytes()),
+        find_go(
+            &bus,
+            device.as_str(),
+            wifi.ssid.as_bytes(),
+            matches!(channel, Channel::Cast(_)),
+        ),
     )
     .await
     .context("phone GO not visible")??;
@@ -495,6 +546,7 @@ async fn prepare_activation(
     Ok(Activation {
         bus,
         device,
+        original: current,
         previous,
         displaced_lan,
         ap,
@@ -509,6 +561,7 @@ impl Activation {
             previous,
             displaced_lan,
             ap,
+            ..
         } = self;
         let nm = proxy(&bus, MANAGER, NM).await?;
         let (_, active, _): (
@@ -618,6 +671,8 @@ async fn handle_offer(
 
 #[path = "p2p_linux_cast.rs"]
 mod cast;
+#[path = "p2p_linux_join.rs"]
+mod join;
 pub(crate) use cast::{CastLink, CastRoute};
 
 #[cfg(test)]

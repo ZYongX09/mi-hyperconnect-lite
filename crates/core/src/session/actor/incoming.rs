@@ -403,6 +403,10 @@ impl PhysicalActor {
         {
             let _ = self.retire_secondary("CAST receiver finished").await;
         }
+        if owned_direct && self.secondary.is_none() {
+            // A failed Wi-Fi association has no secondary transport to retire.
+            self.lan_handoff.secondary_ended(std::time::Instant::now());
+        }
     }
 }
 

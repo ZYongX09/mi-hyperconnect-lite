@@ -116,10 +116,11 @@ pub(crate) struct Direct {
 }
 
 impl Direct {
-    pub async fn pending(&self, session: &Session) -> bool {
+    pub async fn pending(&self, session: &Session, displacing_lan: bool) -> bool {
         let (reply, ack) = oneshot::channel();
         let command = Command::CheckCastUpgrade {
             direct: self.clone(),
+            displacing_lan,
             reply,
         };
         session.inner.commands.try_send(command).is_ok()

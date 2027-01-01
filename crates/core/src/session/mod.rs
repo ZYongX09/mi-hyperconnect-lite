@@ -238,6 +238,7 @@ enum Command {
     #[cfg(target_os = "linux")]
     CheckCastUpgrade {
         direct: incoming_cast::Direct,
+        displacing_lan: bool,
         reply: oneshot::Sender<bool>,
     },
     #[cfg(target_os = "linux")]
