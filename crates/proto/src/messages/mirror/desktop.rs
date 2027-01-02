@@ -4,6 +4,8 @@ use crate::Result;
 use anyhow::ensure;
 use prost::Message;
 
+mod controls;
+
 const HANDSHAKE: u8 = 1;
 const VALUE_CHANGED: u8 = 15;
 const PERMISSION: u8 = 56;
@@ -185,6 +187,23 @@ pub enum ControlKind {
     RelayState,
     SyncReply,
     HandoffReply,
+    // Bit 31 was reserved in the original IPC bitmap.
+    RunApp = 32,
+    GetAppData,
+    RunCloud,
+    FilesTitle,
+    NotesTitle,
+    RecentFiles,
+    Wallpaper,
+    RunFailed,
+    RunAppV2,
+    QueryHotspot,
+    MccTips,
+    NoEvent,
+    BadEvent,
+    DragCapability,
+    MirrorFeatures,
+    BadFeatures,
 }
 
 fn passive_kind(kind: u8, payload: &[u8]) -> ControlKind {
@@ -195,20 +214,7 @@ fn passive_kind(kind: u8, payload: &[u8]) -> ControlKind {
     match kind {
         TYPE_SCREEN_COMMAND => ControlKind::ScreenCommand,
         16 => ControlKind::PhoneInfo,
-        TYPE_SIMPLE_EVENT => match pb::DesktopSimpleEvent::decode(payload)
-            .ok()
-            .and_then(|msg| msg.event)
-        {
-            Some(8) => ControlKind::AppLocked,
-            Some(11) => ControlKind::PhoneTimeout,
-            Some(12) => ControlKind::RelayState,
-            Some(13) => ControlKind::WifiStatus,
-            Some(15) => ControlKind::SyncReply,
-            Some(16) => ControlKind::HandoffPrepare,
-            Some(17) => ControlKind::HandoffReply,
-            Some(36) => ControlKind::ScreenButton,
-            _ => ControlKind::Simple,
-        },
+        TYPE_SIMPLE_EVENT => controls::simple(payload),
         TYPE_RELAY_APP
         | TYPE_RELAY_APP_INTENT
         | TYPE_RELAY_BROWSER
@@ -216,7 +222,7 @@ fn passive_kind(kind: u8, payload: &[u8]) -> ControlKind {
         | 21
         | 27 => ControlKind::Relay,
         38 => ControlKind::Broadcast,
-        64 => ControlKind::FunctionStatus,
+        64 => controls::features(payload).unwrap_or(ControlKind::BadFeatures),
         _ => ControlKind::Other,
     }
 }
@@ -406,10 +412,10 @@ mod tests {
         }
         for (kind, category) in [
             (16, Kind::PhoneInfo),
-            (18, Kind::Simple),
+            (18, Kind::BadEvent),
             (22, Kind::Relay),
             (38, Kind::Broadcast),
-            (64, Kind::FunctionStatus),
+            (64, Kind::BadFeatures),
             (255, Kind::Other),
         ] {
             assert_eq!(

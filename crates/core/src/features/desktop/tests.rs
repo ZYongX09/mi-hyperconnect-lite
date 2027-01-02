@@ -237,6 +237,49 @@ async fn passive_controls_never_open_or_reply_and_only_precreation_categories_ar
 }
 
 #[tokio::test]
+async fn type_two_and_capabilities_stay_passive_and_hide_their_contents() {
+    use crate::protocol::messages::mirror::desktop::ControlKind as Kind;
+    let (tx, mut rx) = broadcast::channel(8);
+    let mut bytes = frame(18, &[8, 99, 16, 16, 32, 2]);
+    bytes.extend(frame(
+        18,
+        &[16, 14, 26, 6, b'h', b'i', b'd', b'd', b'e', b'n'],
+    ));
+    bytes.extend(frame(
+        64,
+        b"\x0a\x22\x0a\x11com.xiaomi.mirror\x12\x0dapp_drag_drop",
+    ));
+    bytes.extend(frame(18, &[16, 10]));
+    for chunk in bytes.chunks(16) {
+        tx.send(ChannelEvent::Data(chunk.to_vec())).unwrap();
+    }
+    drop(tx);
+    let mut control = Control {
+        incoming: true,
+        ..Default::default()
+    };
+    let outcome = negotiate(
+        &mut rx,
+        |_, _| async { panic!() },
+        || panic!(),
+        &mut control,
+    )
+    .await;
+    assert_eq!(outcome, Outcome::ChannelClosed);
+    assert_eq!(control.trace.first, Some(Kind::HandoffPrepare));
+    assert_eq!(control.trace.relay, Some(RelayStatus::Two));
+    assert_eq!(control.trace.kinds().count(), 4);
+    for kind in [Kind::MccTips, Kind::QueryHotspot, Kind::DragCapability] {
+        assert!(control.trace.contains(kind));
+    }
+    assert!(!control.needs_close());
+    let serialized = serde_json::to_string(&control.trace).unwrap();
+    for marker in ["hidden", "com.xiaomi.mirror", "app_drag_drop"] {
+        assert!(!serialized.contains(marker));
+    }
+}
+
+#[tokio::test]
 async fn app_relay_waits_for_device_sync_and_local_ack_before_requesting_once() {
     use tokio::sync::{mpsc, oneshot, watch};
     let (tx, mut rx) = broadcast::channel(8);
@@ -506,6 +549,7 @@ async fn main_request_does_not_fall_back_to_app_ack_or_open_on_ambiguous_input()
         vec![zero.clone(), frame(56, &[24, 4])],
         vec![zero.clone(), frame(15, &[8, 4])],
         vec![zero.clone(), frame(18, &[16, 8])],
+        vec![zero.clone(), frame(18, &[16, 8, 16, 14])],
         vec![zero.clone(), frame(18, &[16, 11])],
         vec![zero.clone(), frame(22, &[])],
         vec![

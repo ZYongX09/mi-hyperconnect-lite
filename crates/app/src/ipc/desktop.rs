@@ -149,6 +149,22 @@ fn control_label(kind: ControlKind) -> &'static str {
         RelayState => "接力状态更新",
         SyncReply => "应用数据同步响应",
         HandoffReply => "接力连接准备响应",
+        RunApp => "启动手机应用",
+        GetAppData => "获取应用数据请求",
+        RunCloud => "电脑端云服务启动请求",
+        FilesTitle => "文件管理标题更新",
+        NotesTitle => "笔记标题更新",
+        RecentFiles => "最近文件更新",
+        Wallpaper => "壁纸更新",
+        RunFailed => "手机应用启动失败",
+        RunAppV2 => "启动手机应用（新版）",
+        QueryHotspot => "热点信息查询",
+        MccTips => "MCC 提示",
+        NoEvent => "简单事件未指定类别",
+        BadEvent => "简单事件格式异常",
+        DragCapability => "功能可用性（应用拖放）",
+        MirrorFeatures => "功能可用性（其他镜像能力）",
+        BadFeatures => "功能可用性（格式未识别）",
         Other => "未分类消息",
     }
 }
@@ -679,6 +695,22 @@ mod tests {
         assert!(
             serde_json::from_value::<ControlTrace>(serde_json::json!({"first":"bogus","seen":0}))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn control_labels_only_include_recognized_capabilities_and_event_categories() {
+        let trace: ControlTrace = serde_json::from_value(serde_json::json!({
+            "first": "HandoffPrepare", "relay":"Two",
+            "seen": (1u64 << ControlKind::HandoffPrepare as u8)
+                | (1u64 << ControlKind::QueryHotspot as u8)
+                | (1u64 << ControlKind::DragCapability as u8) | (1u64 << 63)
+        }))
+        .unwrap();
+        let text = control_description(trace).unwrap();
+        assert_eq!(
+            text,
+            "首个 CAST 控制消息：接力连接准备；另见：热点信息查询、功能可用性（应用拖放）；接力：非应用准备（类型 2），有会话，不应答"
         );
     }
 

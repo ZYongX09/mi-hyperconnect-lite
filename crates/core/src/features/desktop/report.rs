@@ -32,7 +32,7 @@ pub struct ControlTrace {
     pub first: Option<ControlKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<RelayStatus>,
-    seen: u32,
+    seen: u64,
 }
 
 impl ControlTrace {
@@ -79,9 +79,25 @@ impl ControlTrace {
             RelayState,
             SyncReply,
             HandoffReply,
+            RunApp,
+            GetAppData,
+            RunCloud,
+            FilesTitle,
+            NotesTitle,
+            RecentFiles,
+            Wallpaper,
+            RunFailed,
+            RunAppV2,
+            QueryHotspot,
+            MccTips,
+            NoEvent,
+            BadEvent,
+            DragCapability,
+            MirrorFeatures,
+            BadFeatures,
         ];
         const {
-            assert!((HandoffReply as u8) < 32);
+            assert!((BadFeatures as u8) < 64);
         }
         categories
             .into_iter()
@@ -204,11 +220,12 @@ pub struct Report {
     pub sync: DeviceSync,
     #[serde(default, rename = "details", alias = "sync_details")]
     pub sync_details: SyncDetails,
-    #[serde(default)]
+    #[serde(default, rename = "ctrl", alias = "controls")]
     pub controls: ControlTrace,
     pub close: ScreenClose,
+    #[serde(rename = "ret", alias = "retirement")]
     pub retirement: Retirement,
-    #[serde(rename = "restore_warn", alias = "restore_unconfirmed")]
+    #[serde(rename = "warn", alias = "restore_warn", alias = "restore_unconfirmed")]
     pub restore_unconfirmed: bool,
 }
 
@@ -283,7 +300,8 @@ mod tests {
             };
             report.controls.relay = Some(RelayStatus::MissingType);
             report.controls.observe(ControlKind::SubscreenUpdate);
-            report.controls.observe(ControlKind::HandoffReply);
+            report.controls.observe(ControlKind::BadFeatures);
+            report.controls.seen = u64::MAX;
             report.close = ScreenClose::ChannelClosed;
             assert!(report.cleanup_unconfirmed());
             report.retirement = Retirement::ReleaseTimeout;

@@ -62,6 +62,9 @@ impl<'a> Responder<'a> {
         if kind == ControlKind::AppLocked {
             return Err(Outcome::AppLocked);
         }
+        if kind == ControlKind::BadEvent {
+            return Err(Outcome::InvalidResponse);
+        }
         if self.target.is_some() && kind == ControlKind::PhoneTimeout {
             return Err(Outcome::RelayEnded);
         }

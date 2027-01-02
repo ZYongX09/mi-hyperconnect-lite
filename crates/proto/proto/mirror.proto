@@ -26,10 +26,6 @@ message DesktopHandshake {
   optional uint32 app_version = 6;
 }
 
-message DesktopSimpleEvent {
-  optional uint32 event = 2;
-}
-
 message ScreenPermission {
   optional uint32 state = 3;
 }
